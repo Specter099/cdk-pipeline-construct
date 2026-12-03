@@ -105,7 +105,6 @@ class PullRequestChecks(Construct):
                     repo=repo_name,
                     webhook=True,
                     report_build_status=True,
-                    build_status_context=f"specter/{gate.name}",
                     webhook_filters=[
                         codebuild.FilterGroup.in_event_of(
                             codebuild.EventAction.PULL_REQUEST_CREATED,

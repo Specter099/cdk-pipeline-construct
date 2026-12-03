@@ -640,3 +640,11 @@ def test_python_prelude_gives_jsii_a_private_package_cache():
             "python3 -m venv /tmp/venv"
         )
     assert not any("jsii" in c for c in prelude(Runtime.NODE))
+
+
+def test_pr_checks_report_under_codebuilds_own_status_name():
+    """With a custom context, "pending" was posted under it but the result under CodeBuild's default
+    name, so every PR kept statuses that never finished."""
+    sources = [p["Properties"]["Source"] for p in _pr_projects(build()).values()]
+    assert sources
+    assert all(s["ReportBuildStatus"] and "BuildStatusConfig" not in s for s in sources)

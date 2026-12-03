@@ -138,12 +138,26 @@ class TerraformDriftChecks(Construct):
                 *root.plan_policy_statements,
                 *state_read_policy(state_bucket, root),
                 *secrets_policy(root),
-                iam.PolicyStatement(
-                    actions=["codeconnections:GetConnectionToken", "codeconnections:GetConnection"],
-                    resources=[connection_arn],
-                ),
             ):
                 project.add_to_role_policy(statement)
+            # The connection grant is its own policy so the project can be ordered
+            # after it: CodeBuild checks the grant at CreateProject time, and the
+            # role's DefaultPolicy cannot be a prerequisite because it names the
+            # project (a cycle). Without this the project can be created first
+            # and fail with "User is not authorized to access connection".
+            assert project.role is not None
+            grant = iam.Policy(
+                self,
+                f"ConnectionGrant-{root.name}",
+                roles=[project.role],
+                statements=[
+                    iam.PolicyStatement(
+                        actions=["codeconnections:GetConnectionToken", "codeconnections:GetConnection"],
+                        resources=[connection_arn],
+                    )
+                ],
+            )
+            cfn.node.add_dependency(grant)
             # One schedule rule per root: an EventBridge rule takes at most 5 targets.
             events.Rule(
                 self, f"Schedule-{root.name}", schedule=events.Schedule.expression(schedule),

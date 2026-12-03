@@ -160,15 +160,30 @@ class PullRequestChecks(Construct):
                     ],
                 },
             )
-            project.add_to_role_policy(
-                iam.PolicyStatement(
-                    actions=[
-                        "codeconnections:GetConnectionToken",
-                        "codeconnections:GetConnection",
-                    ],
-                    resources=[connection_arn],
-                )
+            # CodeBuild checks this grant at CreateProject time. CloudFormation
+            # orders a project after its Role but not after the role's
+            # DefaultPolicy, so a grant added there can arrive after the project
+            # is created and the project fails with "User is not authorized to
+            # access connection". The DefaultPolicy cannot be made a
+            # prerequisite either: it names the project (report-group ARNs), so
+            # that is a cycle. A separate policy that names only the role and
+            # the connection can be ordered first.
+            assert project.role is not None
+            grant = iam.Policy(
+                self,
+                f"ConnectionGrant-{gate.name}",
+                roles=[project.role],
+                statements=[
+                    iam.PolicyStatement(
+                        actions=[
+                            "codeconnections:GetConnectionToken",
+                            "codeconnections:GetConnection",
+                        ],
+                        resources=[connection_arn],
+                    )
+                ],
             )
+            cfn_project.node.add_dependency(grant)
             projects[gate.name] = project
 
         self.projects = projects

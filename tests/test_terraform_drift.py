@@ -31,6 +31,17 @@ def test_contract_passes(tpl):
     c.assert_standard_contract(tpl, post_deploy=[POST], repo=REPO, gates=GATES, terraform=ROOTS, drift=True)
 
 
+def test_drift_projects_are_created_after_their_connection_grant(tpl):
+    from test_pipeline import _depends_on, _grant_policies_for
+
+    drift = {k: v for k, v in c.projects(tpl).items() if "drift" in json.dumps(v["Properties"].get("Name"))}
+    assert drift
+    for lid, project in drift.items():
+        grants = _grant_policies_for(tpl, project)
+        assert len(grants) == 1, (lid, grants)
+        assert set(grants) <= _depends_on(project), (lid, grants)
+
+
 def test_one_drift_check_per_root_on_a_schedule(tpl):
     names = sorted(r["Properties"]["Name"] for r in c.projects(tpl).values()
                    if "-drift-" in r["Properties"].get("Name", ""))

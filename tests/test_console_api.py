@@ -1,0 +1,154 @@
+"""The pipeline console's read API and the model behind it (console/lambda)."""
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "console" / "lambda"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import console_fixtures as fx
+from pipeline_console_api import handler, model
+
+CLAIMS = {"token_use": "access", "client_id": "client", "cognito:groups": "[approvers]"}
+
+
+def view(**kwargs):
+    kwargs.setdefault("state", fx.state())
+    kwargs.setdefault("executions", fx.EXECUTIONS)
+    return model.build_view(
+        kwargs.get("definition", fx.definition()),
+        kwargs["state"],
+        kwargs["executions"],
+        kwargs.get("actions", fx.ACTIONS),
+        kwargs.get("get_execution", lambda i: pytest.fail(f"fetched {i}")),
+    )
+
+
+# --- the commit being approved ----------------------------------------------------------------
+
+
+def test_the_waiting_approval_names_its_commit_and_the_newer_one_behind_it():
+    (waiting,) = view()["waiting"]
+    assert waiting["commit"]["short"] == fx.OLD[:7]
+    assert waiting["commit"]["title"] == "chore: bump construct (#12)"
+    assert waiting["commit"]["url"] == "https://github.com/owner/demo/pull/12"
+    # listed once although two executions carry it
+    assert [c["pr"] for c in waiting["newer"]] == [13]
+    assert waiting["newerUnknown"] is False
+
+
+def test_the_newest_commit_waiting_has_nothing_newer():
+    (waiting,) = view(state=fx.state(waiting="restart"))["waiting"]
+    assert waiting["commit"]["pr"] == 13
+    assert waiting["newer"] == []
+
+
+def test_an_execution_too_old_to_be_listed_is_fetched_and_newer_is_unknown_not_none():
+    old = {"artifactRevisions": [{"revisionId": "c" * 40, "revisionSummary": "old work"}]}
+    (waiting,) = view(state=fx.state(waiting="ancient"), get_execution=lambda i: old)["waiting"]
+    assert waiting["commit"]["sha"] == "c" * 40
+    assert waiting["newerUnknown"] is True
+
+
+@pytest.mark.parametrize(("minutes", "hours"), [(2880, 48), (None, 168)])
+def test_expiry_follows_the_actions_timeout(minutes, hours):
+    (waiting,) = view(definition=fx.definition(timeout=minutes))["waiting"]
+    assert waiting["expires"] == fx.at(26 + hours * 60).isoformat()
+
+
+@pytest.mark.parametrize(
+    ("message", "number"),
+    [
+        ("feat: x (#12)", 12),
+        ("Merge pull request #7 from a/b\n\nx", 7),
+        ("fix: closes (#3) halfway", None),
+        ("no pr here", None),
+        ("title\n\nbody (#9)", None),
+    ],
+)
+def test_pr_numbers_are_read_and_never_guessed(message, number):
+    assert model.pr_number(message) == number
+
+
+def test_without_a_pr_number_the_link_goes_to_the_commit():
+    run = fx.execution("x", fx.OLD, "hand push", 0)
+    assert model.commit_of(run, "o/r")["url"] == f"https://github.com/o/r/commit/{fx.OLD}"
+
+
+def test_live_is_the_last_successful_deploy_not_the_latest_execution():
+    assert view()["live"]["sha"] == fx.OLD
+    assert view(actions=[])["live"] is None
+
+
+def test_history_is_one_row_per_commit_with_restarts_marked():
+    rows = view()["history"]
+    assert [r["commit"]["sha"] for r in rows] == [fx.NEW, fx.OLD]
+    assert [run["restarted"] for run in rows[0]["runs"]] == [True, False]
+
+
+def test_a_closed_stage_shows_what_is_parked_in_front_of_it():
+    deploy = view(state=fx.state(closed=True))["stages"][1]
+    assert deploy["closed"] and deploy["closedReason"] == "held"
+    assert [c["pr"] for c in deploy["queued"]] == [13]
+
+
+def test_the_approval_token_never_leaves_the_model():
+    assert fx.TOKEN not in json.dumps(view())
+
+
+# --- the API ----------------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def environment(monkeypatch):
+    monkeypatch.setenv("CLIENT_ID", "client")
+    monkeypatch.setenv("APPROVERS_GROUP", "approvers")
+    handler._cache.clear()
+
+
+def call(path, claims=CLAIMS, client=None):
+    event = {"rawPath": path, "requestContext": {"authorizer": {"jwt": {"claims": claims}}}}
+    response = handler.handler(event, None, client=client or fx.FakeCodePipeline())
+    return response["statusCode"], response["body"]
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {},
+        {**CLAIMS, "cognito:groups": "[admins approvers-not]"},
+        {**CLAIMS, "client_id": "another-app-in-the-shared-pool"},
+        {**CLAIMS, "token_use": "id"},
+    ],
+)
+def test_only_this_apps_access_token_with_the_group_may_read(claims):
+    fake = fx.FakeCodePipeline()
+    status, _ = call("/api/overview", claims=claims, client=fake)
+    assert status == 403
+    assert fake.calls == []
+
+
+def test_group_claim_forms():
+    for groups in ("[approvers]", "[admins approvers]", ["approvers"]):
+        assert handler.allowed({**CLAIMS, "cognito:groups": groups}, "client", "approvers")
+
+
+def test_overview_never_contains_the_token_and_is_stamped():
+    status, body = call("/api/overview")
+    assert status == 200
+    assert fx.TOKEN not in body
+    assert json.loads(body)["asOf"]
+
+
+def test_one_unreadable_pipeline_is_unknown_and_the_rest_still_load():
+    fake = fx.FakeCodePipeline(names=("a", "b"), broken=("a",))
+    _, body = call("/api/overview", client=fake)
+    assert [p["status"] for p in json.loads(body)["pipelines"]] == ["unknown", "waiting"]
+
+
+@pytest.mark.parametrize("path", ["/api/pipelines/nope", "/api/pipelines/../x", "/api/approve"])
+def test_unknown_paths_are_not_found(path):
+    assert call(path)[0] == 404

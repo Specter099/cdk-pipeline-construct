@@ -5,3 +5,5 @@ cdk.out/
 .pytest_cache/
 build/
 dist/
+# CDK lookup cache: holds account and hosted zone ids, and this repo is public
+cdk.context.json

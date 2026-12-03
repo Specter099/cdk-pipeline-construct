@@ -253,6 +253,37 @@ def _pr_projects(t):
     }
 
 
+def _grant_policies_for(t, project):
+    """Logical ids of the policies on this project's role that carry the connection grant."""
+    role = project["Properties"]["ServiceRole"]["Fn::GetAtt"][0]
+    out = []
+    for lid, pol in t.find_resources("AWS::IAM::Policy").items():
+        if role not in {r["Ref"] for r in pol["Properties"]["Roles"]}:
+            continue
+        for stmt in pol["Properties"]["PolicyDocument"]["Statement"]:
+            acts = stmt["Action"] if isinstance(stmt["Action"], list) else [stmt["Action"]]
+            if "codeconnections:GetConnection" in acts:
+                out.append(lid)
+    return out
+
+
+def _depends_on(resource):
+    deps = resource.get("DependsOn", [])
+    return {deps} if isinstance(deps, str) else set(deps)
+
+
+def test_pr_projects_are_created_after_their_connection_grant(tpl):
+    # CodeBuild checks the grant when the project is created. Ordered only after
+    # its Role, the project can be created before the policy holding the grant
+    # and fail with "User is not authorized to access connection".
+    pr = _pr_projects(tpl)
+    assert pr
+    for lid, project in pr.items():
+        grants = _grant_policies_for(tpl, project)
+        assert len(grants) == 1, (lid, grants)
+        assert set(grants) <= _depends_on(project), (lid, grants, _depends_on(project))
+
+
 def test_one_pr_project_per_gate_with_webhook_and_status(tpl):
     prs = _pr_projects(tpl)
     assert len(prs) == len(GATES)

@@ -4,7 +4,7 @@ import aws_cdk as cdk
 import pytest
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_sns as sns
-from aws_cdk.assertions import Match, Template
+from aws_cdk.assertions import Annotations, Match, Template
 
 from specter_pipeline import (
     Gate,
@@ -234,11 +234,16 @@ def test_post_deploy_step_gets_its_policy(tpl):
     )
 
 
-def test_failure_notification_rule_and_encrypted_topic(tpl):
+def test_one_notification_rule_for_failures_and_waiting_approvals(tpl):
     tpl.resource_count_is("AWS::CodeStarNotifications::NotificationRule", 1)
     tpl.has_resource_properties(
         "AWS::CodeStarNotifications::NotificationRule",
-        {"EventTypeIds": ["codepipeline-pipeline-pipeline-execution-failed"]},
+        {
+            "EventTypeIds": [
+                "codepipeline-pipeline-pipeline-execution-failed",
+                "codepipeline-pipeline-manual-approval-needed",
+            ]
+        },
     )
 
 
@@ -640,3 +645,109 @@ def test_python_prelude_gives_jsii_a_private_package_cache():
             "python3 -m venv /tmp/venv"
         )
     assert not any("jsii" in c for c in prelude(Runtime.NODE))
+
+
+# --- approvals: loud, commit-first, short-lived ----------------------------------------------
+
+
+def _pipeline_stages(t: Template) -> list[dict]:
+    (pipeline,) = t.find_resources("AWS::CodePipeline::Pipeline").values()
+    return pipeline["Properties"]["Stages"]
+
+
+def _actions(t: Template) -> list[dict]:
+    return [a for stage in _pipeline_stages(t) for a in stage["Actions"]]
+
+
+def _approval(t: Template) -> dict:
+    (approval,) = [a for a in _actions(t) if a["ActionTypeId"]["Category"] == "Approval"]
+    return approval
+
+
+def _notified_events(t: Template) -> set[str]:
+    (rule,) = t.find_resources("AWS::CodeStarNotifications::NotificationRule").values()
+    return set(rule["Properties"]["EventTypeIds"])
+
+
+def test_a_waiting_approval_is_published_as_well_as_a_failure():
+    assert _notified_events(build()) == {
+        "codepipeline-pipeline-pipeline-execution-failed",
+        "codepipeline-pipeline-manual-approval-needed",
+    }
+
+
+# recorded before the approval event was added: consumers have confirmed subscriptions on this topic
+BASELINE_TOPIC_ID = "PNotifications26739D75"
+
+
+def test_adding_the_approval_event_keeps_the_topic_that_people_are_subscribed_to():
+    """Replacing the topic would silently drop every confirmed subscription."""
+    topics = [k for k in build().find_resources("AWS::SNS::Topic") if k.startswith("PNotifications")]
+    assert topics == [BASELINE_TOPIC_ID]
+
+
+def test_the_approval_names_the_commit_and_links_to_it():
+    t = build()
+    source = _pipeline_stages(t)[0]["Actions"][0]
+    namespace = source["Namespace"]
+    config = _approval(t)["Configuration"]
+    assert f"#{{{namespace}.CommitId}}" in config["CustomData"]
+    assert f"#{{{namespace}.CommitMessage}}" in config["CustomData"]
+    assert config["ExternalEntityLink"] == (
+        f"https://github.com/Specter099/demo/commit/#{{{namespace}.CommitId}}"
+    )
+    # the approval's own SNS option publishes the approval token: never used
+    assert "NotificationArn" not in config
+
+
+def test_the_approval_expires_after_48_hours_by_default_and_nothing_else_has_a_timeout():
+    t = build()
+    assert _approval(t)["TimeoutInMinutes"] == 48 * 60
+    assert [a["Name"] for a in _actions(t) if "TimeoutInMinutes" in a] == [_approval(t)["Name"]]
+
+
+def test_the_approval_timeout_can_be_changed():
+    t = build(approval_timeout=cdk.Duration.hours(5))
+    assert _approval(t)["TimeoutInMinutes"] == 300
+
+
+@pytest.mark.parametrize("minutes", [4, 86401])
+def test_an_approval_timeout_codepipeline_would_reject_fails_at_synth(minutes):
+    with pytest.raises(ValueError, match="approval_timeout"):
+        build(approval_timeout=cdk.Duration.minutes(minutes))
+
+
+def test_without_an_approval_there_is_nothing_to_time_out():
+    t = build(require_approval=False)
+    assert not [a for a in _actions(t) if "TimeoutInMinutes" in a]
+
+
+def test_a_shared_topic_replaces_the_pipelines_own():
+    app = cdk.App()
+    stack = cdk.Stack(app, "PipelineStack", env=ENV)
+    arn = f"arn:aws:sns:{TEST_REGION}:{TEST_ACCOUNT}:shared-alerts"
+    construct = StandardPipeline(
+        stack,
+        "P",
+        repo="Specter099/demo",
+        connection_arn=CONN,
+        application_stage=AppStage(app, "Prod", env=ENV),
+        gates=GATES,
+        synth_commands=["cdk synth"],
+        notification_topic=sns.Topic.from_topic_arn(stack, "Shared", arn),
+    )
+    t = Template.from_stack(stack)
+    t.resource_count_is("AWS::SNS::Topic", 0)
+    (rule,) = t.find_resources("AWS::CodeStarNotifications::NotificationRule").values()
+    assert rule["Properties"]["Targets"] == [{"TargetAddress": arn, "TargetType": "SNS"}]
+    assert construct.notification_topic.topic_arn == arn
+    # CDK cannot write an imported topic's policy, so say so at synth
+    warnings = Annotations.from_stack(stack).find_warning("*", Match.string_like_regexp("codestar"))
+    assert warnings
+
+
+def test_a_shared_topic_and_per_pipeline_emails_cannot_be_combined():
+    app = cdk.App()
+    other = cdk.Stack(app, "Other", env=ENV)
+    with pytest.raises(ValueError, match="notification_emails"):
+        build(notification_topic=sns.Topic(other, "T"), notification_emails=["a@example.com"])

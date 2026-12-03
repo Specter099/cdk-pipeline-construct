@@ -197,7 +197,7 @@ def test_artifact_bucket_uses_the_account_regional_namespace_and_is_hardened(tpl
 
 
 def test_bucket_purpose_length_guard():
-    assert artifact_bucket_purpose("cloud-buddy") == "cloud-buddy-pipeline"
+    assert artifact_bucket_purpose("demo-app") == "demo-app-pipeline"
     with pytest.raises(ValueError, match="too long"):
         artifact_bucket_purpose("x" * 40)
 

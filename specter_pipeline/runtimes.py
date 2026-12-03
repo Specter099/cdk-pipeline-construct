@@ -23,7 +23,7 @@ from collections.abc import Sequence
 from aws_cdk import aws_codebuild as codebuild
 
 #: Node used for ``Runtime.PYTHON_NODE``. Must satisfy the frontends' engines
-#: field (cloud-buddy requires >=22.22).
+#: field (a consumer requires >=22.22).
 DEFAULT_NODE_VERSION = "v22.22.0"
 
 #: Pinned so every run uses the same CLI (an unpinned CLI deploys with whatever

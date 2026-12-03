@@ -141,6 +141,9 @@ def _codebuild_step(
     )
 
 
+DEFAULT_APPROVAL_TIMEOUT = cdk.Duration.hours(48)
+
+
 class StandardPipeline(Construct):
     def __init__(
         self,
@@ -163,6 +166,8 @@ class StandardPipeline(Construct):
         deploy_enabled: bool = False,
         notification_emails: Sequence[str] = (),
         require_approval: bool = True,
+        approval_timeout: cdk.Duration | None = None,
+        notification_topic: sns.ITopic | None = None,
         pull_request_checks: bool = True,
         synth_output_dir: str = "cdk.out",
         synth_memory_gb: int = 4,
@@ -172,6 +177,18 @@ class StandardPipeline(Construct):
         drift_schedule: str | None = None,
     ) -> None:
         super().__init__(scope, construct_id)
+        approval_minutes = int(
+            (approval_timeout or DEFAULT_APPROVAL_TIMEOUT).to_minutes()
+        )
+        if not 5 <= approval_minutes <= 86400:
+            raise ValueError(
+                f"approval_timeout must be 5 to 86400 minutes (CodePipeline's range), got {approval_minutes}"
+            )
+        if notification_topic is not None and notification_emails:
+            raise ValueError(
+                "notification_emails subscribes to the pipeline's own topic; with notification_topic "
+                "subscribe to that topic instead"
+            )
         if drift_schedule is not None and terraform is None:
             raise ValueError("drift_schedule checks Terraform roots; this pipeline has none")
         if drift_schedule is not None and not (
@@ -425,7 +442,19 @@ class StandardPipeline(Construct):
         # --- deploy stage: approval -> deploy -> post-deploy -----------------
         pre: list[pipelines.Step] = []
         if require_approval:
-            pre.append(pipelines.ManualApprovalStep(f"Approve-{deploy_stage_name}"))
+            # The approver sees which commit this is. CodePipeline resolves the variables, so
+            # an approval for an older execution shows the older commit.
+            commit = source.source_attribute("CommitId")
+            pre.append(
+                pipelines.ManualApprovalStep(
+                    f"Approve-{deploy_stage_name}",
+                    comment=(
+                        f"{repo} commit {commit}\n{source.source_attribute('CommitMessage')}\n"
+                        "Check that this is the commit you expect: a newer one may be waiting behind it."
+                    ),
+                    review_url=f"https://github.com/{repo}/commit/{commit}",
+                )
+            )
 
         post: list[pipelines.Step] = [
             _codebuild_step(
@@ -548,6 +577,17 @@ class StandardPipeline(Construct):
 
         self.pipeline.build_pipeline()
 
+        # --- an unanswered approval expires ---------------------------------
+        # CDK exposes no timeout for the approval step. CodePipeline's default is 7 days, long
+        # enough for a forgotten approval of an old commit to still be waiting.
+        for stage_index, stage in enumerate(cp_pipeline.stages):
+            for action_index, action in enumerate(stage.actions):
+                if action.action_properties.category == codepipeline.ActionCategory.APPROVAL:
+                    cp_pipeline.node.default_child.add_property_override(
+                        f"Stages.{stage_index}.Actions.{action_index}.TimeoutInMinutes",
+                        approval_minutes,
+                    )
+
         # --- hold the deploy stage closed unless explicitly enabled ----------
         if not deploy_enabled:
             cfn_pipeline = cp_pipeline.node.default_child
@@ -561,19 +601,29 @@ class StandardPipeline(Construct):
                 ],
             )
 
-        # --- failure notifications ------------------------------------------
+        # --- failure and approval notifications -----------------------------
         # Not KMS-encrypted on purpose: CodeStar Notifications cannot publish to a
         # topic encrypted with the AWS-managed SNS key.
-        self.notification_topic = sns.Topic(self, "Notifications", enforce_ssl=True)
-        for email in notification_emails:
-            self.notification_topic.add_subscription(
-                subscriptions.EmailSubscription(email)
-            )
-        cp_pipeline.notify_on(
-            "Failed",
-            self.notification_topic,
-            events=[codepipeline.PipelineNotificationEvents.PIPELINE_EXECUTION_FAILED],
-        )
+        if notification_topic is None:
+            self.notification_topic = sns.Topic(self, "Notifications", enforce_ssl=True)
+            for email in notification_emails:
+                self.notification_topic.add_subscription(
+                    subscriptions.EmailSubscription(email)
+                )
+        else:
+            self.notification_topic = notification_topic
+            if not isinstance(notification_topic, sns.Topic):
+                cdk.Annotations.of(self).add_warning(
+                    "notification_topic is imported, so CDK cannot edit its policy: it must already "
+                    "allow codestar-notifications.amazonaws.com (and events.amazonaws.com with "
+                    "drift_schedule) to sns:Publish, or notifications are silently dropped"
+                )
+        # A rule through the CodeStar service, not the approval action's own SNS option, whose
+        # message carries the approval token. The id stays "Failed": renaming replaces the rule.
+        events_to_publish = [codepipeline.PipelineNotificationEvents.PIPELINE_EXECUTION_FAILED]
+        if require_approval:
+            events_to_publish.append(codepipeline.PipelineNotificationEvents.MANUAL_APPROVAL_NEEDED)
+        cp_pipeline.notify_on("Failed", self.notification_topic, events=events_to_publish)
 
         # --- Terraform drift (scheduled, read-only) ----------------------------
         self.drift_checks: TerraformDriftChecks | None = None

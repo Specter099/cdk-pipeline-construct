@@ -106,6 +106,7 @@ def test_the_approval_token_never_leaves_the_model():
 def environment(monkeypatch):
     monkeypatch.setenv("CLIENT_ID", "client")
     monkeypatch.setenv("APPROVERS_GROUP", "approvers")
+    monkeypatch.setenv("CACHE_SECONDS", "10")
     handler._cache.clear()
 
 
@@ -134,6 +135,13 @@ def test_only_this_apps_access_token_with_the_group_may_read(claims):
 def test_group_claim_forms():
     for groups in ("[approvers]", "[admins approvers]", ["approvers"]):
         assert handler.allowed({**CLAIMS, "cognito:groups": groups}, "client", "approvers")
+
+
+@pytest.mark.parametrize(
+    "groups", ["[x,approvers]", "[[approvers]]", "[approvers]x", "approvers", "[ap provers]"]
+)
+def test_a_lookalike_group_name_does_not_pass(groups):
+    assert not handler.allowed({**CLAIMS, "cognito:groups": groups}, "client", "approvers")
 
 
 def test_overview_never_contains_the_token_and_is_stamped():

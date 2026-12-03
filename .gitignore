@@ -7,3 +7,5 @@ build/
 dist/
 # CDK lookup cache: holds account and hosted zone ids, and this repo is public
 cdk.context.json
+# the console's real parameters; settings.example.toml is the committed template
+console/settings.toml

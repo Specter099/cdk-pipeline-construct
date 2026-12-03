@@ -2,7 +2,7 @@
 
 Sign-in reuses an existing Cognito user pool: this stack adds only its own app client, that
 client's managed-login branding and one group. It never changes the pool's settings. Everything
-specific to an account comes from CDK context, because this repository is public.
+specific to an account comes from a git-ignored settings file, because this repository is public.
 """
 
 from __future__ import annotations
@@ -26,6 +26,8 @@ from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_s3_deployment as s3deploy
 from constructs import Construct
 
+from console.settings import Settings
+
 HERE = Path(__file__).parent
 
 #: Everything the API may do. Reads only: approving is a later milestone with its own role.
@@ -38,22 +40,26 @@ READ_ACTIONS = [
 ]
 
 
+def _retention(days: int) -> logs.RetentionDays:
+    return {
+        1: logs.RetentionDays.ONE_DAY,
+        3: logs.RetentionDays.THREE_DAYS,
+        5: logs.RetentionDays.FIVE_DAYS,
+        7: logs.RetentionDays.ONE_WEEK,
+        14: logs.RetentionDays.TWO_WEEKS,
+        30: logs.RetentionDays.ONE_MONTH,
+        60: logs.RetentionDays.TWO_MONTHS,
+        90: logs.RetentionDays.THREE_MONTHS,
+        180: logs.RetentionDays.SIX_MONTHS,
+        365: logs.RetentionDays.ONE_YEAR,
+    }[days]
+
+
 class PipelineConsoleStack(cdk.Stack):
-    def __init__(
-        self,
-        scope: Construct,
-        construct_id: str,
-        *,
-        user_pool_id: str,
-        auth_domain: str,
-        approvers_group: str = "approvers",
-        domain_name: str | None = None,
-        hosted_zone_name: str | None = None,
-        **kwargs,
-    ) -> None:
+    def __init__(self, scope: Construct, construct_id: str, *, config: Settings, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
-        if bool(domain_name) != bool(hosted_zone_name):
-            raise ValueError("domain_name and hosted_zone_name go together")
+        user_pool_id, auth_domain = config.user_pool_id, config.auth_domain
+        approvers_group, domain_name = config.approvers_group, config.domain_name or None
 
         bucket = s3.Bucket(
             self,
@@ -80,7 +86,7 @@ class PipelineConsoleStack(cdk.Stack):
             log_group=logs.LogGroup(
                 self,
                 "ReadLogs",
-                retention=logs.RetentionDays.ONE_MONTH,
+                retention=_retention(config.log_retention_days),
                 removal_policy=cdk.RemovalPolicy.DESTROY,
             ),
         )
@@ -104,14 +110,21 @@ class PipelineConsoleStack(cdk.Stack):
             http_api=api,
             stage_name="$default",
             auto_deploy=True,
-            throttle=apigw.ThrottleSettings(rate_limit=5, burst_limit=10),
+            throttle=apigw.ThrottleSettings(rate_limit=config.throttle_rate, burst_limit=config.throttle_burst
+        ),
         )
 
         # --- site ------------------------------------------------------------
         certificate = zone = None
         if domain_name:
-            zone = route53.HostedZone.from_lookup(self, "Zone", domain_name=hosted_zone_name)
-            # CloudFront needs us-east-1, which app.py pins
+            # by id, not lookup: no AWS call at synth and no cdk.context.json
+            zone = route53.HostedZone.from_hosted_zone_attributes(
+                self,
+                "Zone",
+                hosted_zone_id=config.hosted_zone_id,
+                zone_name=config.hosted_zone_name,
+            )
+            # CloudFront needs us-east-1, which Settings enforces
             certificate = acm.Certificate(
                 self,
                 "Certificate",
@@ -189,8 +202,8 @@ class PipelineConsoleStack(cdk.Stack):
                 logout_urls=[url],
             ),
             supported_identity_providers=[cognito.UserPoolClientIdentityProvider.COGNITO],
-            access_token_validity=cdk.Duration.minutes(15),
-            id_token_validity=cdk.Duration.minutes(15),
+            access_token_validity=cdk.Duration.minutes(config.access_token_minutes),
+            id_token_validity=cdk.Duration.minutes(config.access_token_minutes),
             refresh_token_validity=cdk.Duration.hours(1),  # never stored by the page
             prevent_user_existence_errors=True,
         )
@@ -225,6 +238,7 @@ class PipelineConsoleStack(cdk.Stack):
             )
         function.add_environment("CLIENT_ID", client.user_pool_client_id)
         function.add_environment("APPROVERS_GROUP", approvers_group)
+        function.add_environment("CACHE_SECONDS", str(config.cache_seconds))
 
         s3deploy.BucketDeployment(
             self,
@@ -238,6 +252,8 @@ class PipelineConsoleStack(cdk.Stack):
                         "clientId": client.user_pool_client_id,
                         "authDomain": auth_domain,
                         "region": self.region,
+                        "pollSeconds": config.poll_seconds,
+                        "staleSeconds": config.stale_seconds,
                     },
                 ),
             ],

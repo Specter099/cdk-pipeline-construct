@@ -1,8 +1,6 @@
 // Read-only console. Everything from the API is rendered as text, never as HTML.
 import { accessToken, forgetToken, signIn } from "./auth.js";
 
-const POLL_MS = 15000;
-const STALE_MS = 30000;
 const main = document.getElementById("main");
 const banner = document.getElementById("banner");
 let config;
@@ -107,7 +105,7 @@ function detail(p) {
 }
 
 function showStale() {
-  const stale = lastGood && Date.now() - lastGood > STALE_MS;
+  const stale = lastGood && Date.now() - lastGood > config.staleSeconds * 1000;
   document.body.classList.toggle("stale", Boolean(stale));
   if (stale) {
     banner.hidden = false;
@@ -144,7 +142,7 @@ async function refresh() {
     banner.textContent = error.message;
     showStale();
   }
-  if (!document.hidden) timer = setTimeout(refresh, POLL_MS);
+  if (!document.hidden) timer = setTimeout(refresh, config.pollSeconds * 1000);
 }
 
 async function start() {

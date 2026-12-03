@@ -15,19 +15,22 @@ stack.py  S3 + CloudFront + HTTP API + Lambda, signing in through an existing Co
 
 ## Deploy
 
+Every parameter lives in `console/settings.toml`. It is git-ignored, because this repository is
+public; [`settings.example.toml`](settings.example.toml) is the template and describes each one.
 From the repository root, with credentials for the account whose pipelines you want to see:
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt -c constraints-dev.txt
-cdk -a "python3 console/app.py" deploy \
-  -c user_pool_id=<existing pool id> -c auth_domain=<the pool's sign-in domain> \
-  -c domain_name=<console host> -c hosted_zone_name=<its Route 53 zone>
+cp console/settings.example.toml console/settings.toml   # then fill it in
+cdk -a "python3 console/app.py" deploy
 ```
 
-Leave out the two domain settings to use the CloudFront address. The pool must use managed login
-with MFA. The stack adds an app client, its login style and the `approvers` group to the pool and
-changes nothing else. Then add yourself to the group, which the stack deliberately does not do:
+Use `-c settings=<path>` to read another file. Leave the three domain settings empty to use the
+CloudFront address. The pool must use managed login with MFA. The stack adds an app client, its
+login style and the approvers group to the pool and changes nothing else.
+
+Then add yourself to the group, which the stack deliberately does not do:
 
 ```bash
 aws cognito-idp admin-add-user-to-group --user-pool-id <pool id> --username <you> --group-name approvers

@@ -13,7 +13,6 @@ from . import model
 
 log = logging.getLogger(__name__)
 
-CACHE_SECONDS = 10
 _NAME = re.compile(r"^[A-Za-z0-9.@_-]{1,100}$")
 _cache: dict[str, tuple[float, int, dict]] = {}
 _client = None
@@ -30,9 +29,12 @@ def _codepipeline():
 
 def allowed(claims: dict, client_id: str, group: str) -> bool:
     """The user pool is shared, so a valid sign-in is not enough: this app's token and group."""
-    groups = claims.get("cognito:groups", "")
-    if isinstance(groups, str):  # API Gateway flattens the list to "[a b]"
-        groups = re.split(r"[\s,]+", groups.strip("[] "))
+    groups = claims.get("cognito:groups", [])
+    if isinstance(groups, str):
+        # API Gateway flattens the list to "[a b]". Group names cannot hold whitespace but can
+        # hold commas and brackets: remove one pair only and split on whitespace only.
+        wrapped = groups.startswith("[") and groups.endswith("]")
+        groups = groups[1:-1].split() if wrapped else []
     return (
         claims.get("token_use") == "access"
         and claims.get("client_id") == client_id
@@ -103,7 +105,7 @@ def handler(event: dict, context: object, client=None) -> dict:
         return _response(403, {"error": "your account is not allowed to use this console"})
     path = event.get("rawPath", "")
     cached = _cache.get(path)
-    if cached and time.monotonic() - cached[0] < CACHE_SECONDS:
+    if cached and time.monotonic() - cached[0] < int(os.environ["CACHE_SECONDS"]):
         return _response(cached[1], cached[2])
     try:
         status, body = route(client or _codepipeline(), path)

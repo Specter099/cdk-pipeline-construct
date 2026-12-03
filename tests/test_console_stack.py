@@ -1,28 +1,33 @@
 """Infrastructure guards for the pipeline console."""
 
+import dataclasses
 import json
 
 import aws_cdk as cdk
 import pytest
 from aws_cdk.assertions import Template
 
+from console.settings import Settings
 from console.stack import PipelineConsoleStack
 
-ACCOUNT = "0" * 12
-ENV = cdk.Environment(account=ACCOUNT, region="us-east-1")
+BASE = Settings(
+    account="0" * 12,
+    region="us-east-1",
+    user_pool_id="us-east-1_TestPool",
+    auth_domain="auth.example.com",
+)
+DOMAIN = {
+    "domain_name": "x.example.com",
+    "hosted_zone_name": "example.com",
+    "hosted_zone_id": "Z0000000000000",
+}
 
 
-def synth(**kwargs) -> Template:
+def synth(**changes) -> Template:
+    config = dataclasses.replace(BASE, **changes)
     app = cdk.App()
-    stack = PipelineConsoleStack(
-        app,
-        "Console",
-        user_pool_id="us-east-1_TestPool",
-        auth_domain="auth.example.com",
-        env=ENV,
-        **kwargs,
-    )
-    return Template.from_stack(stack)
+    env = cdk.Environment(account=config.account, region=config.region)
+    return Template.from_stack(PipelineConsoleStack(app, "Console", config=config, env=env))
 
 
 @pytest.fixture(scope="module")
@@ -95,12 +100,15 @@ def test_scripts_only_from_the_site_itself(tpl):
     assert "script-src 'self';" in csp and "unsafe" not in csp
 
 
-def test_a_domain_needs_its_zone():
-    with pytest.raises(ValueError, match="hosted_zone_name"):
-        synth(domain_name="x.example.com")
-
-
 def test_a_domain_adds_a_certificate_and_records():
-    t = synth(domain_name="x.example.com", hosted_zone_name="example.com")
+    t = synth(**DOMAIN)
     t.resource_count_is("AWS::CertificateManager::Certificate", 1)
     t.resource_count_is("AWS::Route53::RecordSet", 2)
+
+
+def test_tuning_settings_reach_the_resources():
+    t = synth(access_token_minutes=30, throttle_rate=2, log_retention_days=7, cache_seconds=3)
+    t.has_resource_properties("AWS::Cognito::UserPoolClient", {"AccessTokenValidity": 30})
+    t.has_resource_properties("AWS::Logs::LogGroup", {"RetentionInDays": 7})
+    assert '"ThrottlingRateLimit": 2' in json.dumps(t.to_json())
+    assert '"CACHE_SECONDS": "3"' in json.dumps(t.to_json())

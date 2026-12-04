@@ -1,6 +1,7 @@
 from .compute import Ec2
 from .connection import GitHubConnectionStack
 from .gate import Assembly, DeployStep, Gate, PostDeployStep
+from .notifications import PipelineEmails
 from .pipeline import StandardPipeline, artifact_bucket_purpose
 from .pull_request import PullRequestChecks
 from .runtimes import Runtime
@@ -15,6 +16,7 @@ __all__ = [
     "Ec2",
     "Gate",
     "GitHubConnectionStack",
+    "PipelineEmails",
     "PostDeployStep",
     "PullRequestChecks",
     "Runtime",

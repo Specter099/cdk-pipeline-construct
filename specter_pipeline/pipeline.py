@@ -58,6 +58,7 @@ from .gate import (
     names_path,
     snapshot_commands,
 )
+from .notifications import DEFAULT_TIME_ZONE, PipelineEmails
 from .pull_request import PullRequestChecks
 from .runtimes import (
     DEFAULT_CDK_CLI_VERSION,
@@ -194,6 +195,8 @@ class StandardPipeline(Construct):
         commit_statuses: bool = True,
         status_app_key: str = DEFAULT_APP_KEY,
         console_url: str | None = None,
+        readable_emails: bool = True,
+        email_time_zone: str = DEFAULT_TIME_ZONE,
     ) -> None:
         super().__init__(scope, construct_id)
         approval_minutes = int(
@@ -669,8 +672,8 @@ class StandardPipeline(Construct):
             )
 
         # --- failure and approval notifications -----------------------------
-        # Not KMS-encrypted on purpose: CodeStar Notifications cannot publish to a
-        # topic encrypted with the AWS-managed SNS key.
+        # Not KMS-encrypted on purpose: CodeStar Notifications (readable_emails=False) and
+        # EventBridge (drift) cannot publish to a topic encrypted with the AWS-managed SNS key.
         if notification_topic is None:
             self.notification_topic = sns.Topic(self, "Notifications", enforce_ssl=True)
             for email in notification_emails:
@@ -679,18 +682,42 @@ class StandardPipeline(Construct):
                 )
         else:
             self.notification_topic = notification_topic
-            if not isinstance(notification_topic, sns.Topic):
+            if not isinstance(notification_topic, sns.Topic) and (
+                drift_schedule is not None or not readable_emails
+            ):
+                publishers = " and ".join(
+                    ([] if readable_emails else ["codestar-notifications.amazonaws.com"])
+                    + (["events.amazonaws.com"] if drift_schedule is not None else [])
+                )
                 cdk.Annotations.of(self).add_warning(
                     "notification_topic is imported, so CDK cannot edit its policy: it must already "
-                    "allow codestar-notifications.amazonaws.com (and events.amazonaws.com with "
-                    "drift_schedule) to sns:Publish, or notifications are silently dropped"
+                    f"allow {publishers} to sns:Publish, or notifications are silently dropped"
                 )
-        # A rule through the CodeStar service, not the approval action's own SNS option, whose
-        # message carries the approval token. The id stays "Failed": renaming replaces the rule.
-        events_to_publish = [codepipeline.PipelineNotificationEvents.PIPELINE_EXECUTION_FAILED]
-        if require_approval:
-            events_to_publish.append(codepipeline.PipelineNotificationEvents.MANUAL_APPROVAL_NEEDED)
-        cp_pipeline.notify_on("Failed", self.notification_topic, events=events_to_publish)
+        # Not the approval action's own SNS option either way: its message carries the approval
+        # token.
+        self.emails: PipelineEmails | None = None
+        if readable_emails:
+            # Plain-text emails written by a small function (see notifications.PipelineEmails).
+            self.emails = PipelineEmails(
+                self,
+                "Emails",
+                pipeline_name=f"{name}-pipeline",
+                topic=self.notification_topic,
+                repo=repo,
+                approvals=require_approval,
+                approval_minutes=approval_minutes,
+                console_url=console_url,
+                time_zone=email_time_zone,
+            )
+        else:
+            # The CodeStar rule (raw JSON emails; the format AWS Chatbot reads). The id stays
+            # "Failed": renaming replaces the rule.
+            events_to_publish = [codepipeline.PipelineNotificationEvents.PIPELINE_EXECUTION_FAILED]
+            if require_approval:
+                events_to_publish.append(
+                    codepipeline.PipelineNotificationEvents.MANUAL_APPROVAL_NEEDED
+                )
+            cp_pipeline.notify_on("Failed", self.notification_topic, events=events_to_publish)
 
         # --- Terraform drift (scheduled, read-only) ----------------------------
         self.drift_checks: TerraformDriftChecks | None = None

@@ -234,9 +234,15 @@ def test_post_deploy_step_gets_its_policy(tpl):
     )
 
 
-def test_one_notification_rule_for_failures_and_waiting_approvals(tpl):
-    tpl.resource_count_is("AWS::CodeStarNotifications::NotificationRule", 1)
-    tpl.has_resource_properties(
+def test_readable_emails_replace_the_codestar_rule_by_default(tpl):
+    """CodeStar rules email raw JSON; PipelineEmails sends the same two events as text."""
+    tpl.resource_count_is("AWS::CodeStarNotifications::NotificationRule", 0)
+
+
+def test_codestar_rule_for_failures_and_waiting_approvals_when_asked_for():
+    t = build(readable_emails=False)
+    t.resource_count_is("AWS::CodeStarNotifications::NotificationRule", 1)
+    t.has_resource_properties(
         "AWS::CodeStarNotifications::NotificationRule",
         {
             "EventTypeIds": [
@@ -670,7 +676,7 @@ def _notified_events(t: Template) -> set[str]:
 
 
 def test_a_waiting_approval_is_published_as_well_as_a_failure():
-    assert _notified_events(build()) == {
+    assert _notified_events(build(readable_emails=False)) == {
         "codepipeline-pipeline-pipeline-execution-failed",
         "codepipeline-pipeline-manual-approval-needed",
     }
@@ -735,6 +741,7 @@ def test_a_shared_topic_replaces_the_pipelines_own():
         gates=GATES,
         synth_commands=["cdk synth"],
         notification_topic=sns.Topic.from_topic_arn(stack, "Shared", arn),
+        readable_emails=False,
     )
     t = Template.from_stack(stack)
     t.resource_count_is("AWS::SNS::Topic", 0)

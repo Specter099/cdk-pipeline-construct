@@ -115,6 +115,8 @@ def test_secrets_reach_only_their_roots_plan_and_deploy(tpl):
 
 def test_secret_grants_are_exactly_the_secret_arns(tpl):
     for pol in tpl.find_resources("AWS::IAM::Policy").values():
+        if "CommitStatuses" in json.dumps(pol["Properties"]["Roles"]):
+            continue  # the GitHub status token, not a root's secret (test_commit_status.py)
         for st in pol["Properties"]["PolicyDocument"]["Statement"]:
             if "secretsmanager" in json.dumps(st["Action"]):
                 assert all(r in {GH, "arn:aws:secretsmanager:us-east-1:000000000000:secret:equinix-XyZ789"}

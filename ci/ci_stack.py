@@ -1,7 +1,8 @@
 """This repo's own CI: the library's PullRequestChecks, pointed at itself.
 
 Every pull request to Specter099/cdk-pipeline-construct gets a commit status per check, from the
-same webhook path that consuming repos use. Nothing here deploys anything, and the PR-check roles
+same webhook path that consuming repos use: ``specter/<check>`` from ``CommitStatusReporter`` (with
+the token secret in place) and CodeBuild's own. Nothing here deploys anything, and the PR-check roles
 hold only CloudWatch Logs and the GitHub connection token.
 
 The ``ec2-smoke`` check doubles as the live test of EC2 compute: on the Amazon Linux 2023 standard
@@ -13,7 +14,7 @@ from __future__ import annotations
 import aws_cdk as cdk
 from constructs import Construct
 
-from specter_pipeline import Ec2, Gate, PullRequestChecks, Runtime
+from specter_pipeline import CommitStatusReporter, Ec2, Gate, PullRequestChecks, Runtime
 from specter_pipeline.presets import PIP_AUDIT
 
 REPO = "Specter099/cdk-pipeline-construct"
@@ -58,4 +59,12 @@ class LibraryCiStack(cdk.Stack):
             connection_arn=connection_arn,
             gates=CI_GATES,
             name_prefix=NAME_PREFIX,
+        )
+        # Results as specter/<check>: CodeBuild reports its own under its default name only.
+        self.statuses = CommitStatusReporter(
+            self,
+            "CommitStatuses",
+            repo=REPO,
+            pipeline_name=None,
+            pr_checks=self.checks.gate_by_project,
         )

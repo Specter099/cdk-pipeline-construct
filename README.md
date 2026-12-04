@@ -101,7 +101,7 @@ there fails unless your own `policy_statements` grant CloudFormation access.
   Try it once with `deploy_enabled=False`, then enable the deploy.
 
 Pull requests are validated by **`PullRequestChecks`**: one CodeBuild project per
-gate, triggered by a webhook, reporting a commit status per gate. This is a
+gate, triggered by a webhook, reporting a commit status per gate (see "Results on GitHub"). This is a
 separate path on purpose. A CodePipeline V2 pull-request trigger runs the whole
 pipeline including self-mutation, which would let a PR branch rewrite the
 production pipeline before any approval.
@@ -463,6 +463,52 @@ Gate("tf-plan", ["terraform plan -out=tfplan"], ec2=Ec2(size="medium", timeout_m
   with a clear message otherwise. This is from the image's published Dockerfile, not yet from a live
   build.
 
+## Results on GitHub: commit statuses
+
+Every pipeline run and PR check is posted back to the commit it ran on, so anyone who can read the
+repo (a person, a bot, an agent with no AWS access) can tell whether a deploy worked, as they could
+with GitHub Actions:
+
+| Context | What it reports |
+| --- | --- |
+| `specter/deploy` | the whole execution: pending, then success (every stage, so the deploy and post-deploy steps, succeeded), failure or error |
+| `specter/deploy/<Stage>` | each stage: Source, Build, UpdatePipeline, Assets, Gates, Deploy. The deploy stage says "Waiting for approval" while it waits |
+| `specter/<gate>` | each PR check (CodeBuild also posts its own `AWS CodeBuild <region> (<project>)` status) |
+
+Every status ends in success, failure or error. A run that is superseded by a newer one, stopped,
+cancelled, or rejected or expired at approval resolves whatever it left pending; a late event cannot
+turn a result back into pending (only a retry can); an older run of the same commit that ends early
+does not hide a newer run. Each description ends with `[run <id>]`, the first 8 characters of the
+execution or build id. Statuses link to `console_url` (for example your pipeline console,
+`https://<host>/#pipeline/<name>`) or, without it, to the execution in the AWS console.
+
+Read them with:
+
+```bash
+gh api repos/OWNER/REPO/commits/SHA/status --jq '.state, (.statuses[] | [.context, .state, .description] | @tsv)'
+```
+
+**Set-up, once per account.** The function posts as a GitHub App of your own, with only "Commit
+statuses: write" and "Pull requests: read". Its private key is imported into a KMS signing key
+(alias `alias/specter-pipeline-github-status`, `status_app_key=` to change it, tagged
+`GitHubAppId=<id>`): the function asks KMS to sign a 9-minute JWT, swaps it for an installation
+token limited to that one repo and those two permissions, and keeps the token for 50 minutes.
+Nobody can read the key back out of KMS, and there is no long-lived token anywhere.
+
+One script does all of it: creates the app from a manifest (you click "Create" on GitHub), imports
+its key into KMS without writing it to disk, and opens the page to install the app on your repos:
+
+```bash
+cd /tmp && curl -fsSLO https://raw.githubusercontent.com/Specter099/cdk-pipeline-construct/main/scripts/create_status_app.py && python3 create_status_app.py --owner <github-owner> --region <region>
+```
+
+Until the key exists, or while the app is not installed on a repo, the function logs an error per
+event and posts nothing; the pipeline is unaffected. Its own app is needed because CodePipeline has
+no GitHub reporting, CodeBuild's covers only webhook builds (and posts its result under its default
+name, not a custom one), and the CodeConnections app's token cannot be obtained by a Lambda function
+(GetConnectionToken is an IAM permission, not an API). The KMS key costs $1 a month.
+`commit_statuses=False` leaves the reporter out.
+
 ## Approvals and notifications
 
 * The pipeline's notification topic receives failed executions and, when `require_approval` is on,
@@ -480,8 +526,9 @@ Gate("tf-plan", ["terraform plan -out=tfplan"], ec2=Ec2(size="medium", timeout_m
 
 ## This repo's own CI
 
-`ci_app.py` deploys the library's own `PullRequestChecks` for this repo. Every PR gets four commit
-statuses:
+`ci_app.py` deploys the library's own `PullRequestChecks` for this repo, with a
+`CommitStatusReporter`. Every PR gets four commit statuses, `specter/<check>` (with the GitHub
+App set up) and CodeBuild's own:
 * `lint`: ruff over the whole repo;
 * `tests`: pytest, on Python+Node because the tests import `aws_cdk`, on EC2 (30 minutes): the
   suite synthesizes hundreds of pipelines and would come close to Lambda's 15-minute limit;

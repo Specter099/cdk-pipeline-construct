@@ -1574,6 +1574,53 @@ def assert_no_wildcard_resources(
             assert permitted, f"{owner}: wildcard resource for {action}"
 
 
+def assert_commit_statuses(
+    template: Template, name: str, pull_request_checks: bool = True
+) -> None:
+    """Results reach GitHub: an enabled rule sends the pipeline's execution and stage changes
+    (and, with PR checks, their CodeBuild results) to the commit-status function, which knows the
+    repo and its GitHub App key."""
+    functions = {
+        k: r["Properties"]
+        for k, r in template.find_resources("AWS::Lambda::Function").items()
+        if r["Properties"].get("Handler") == "handler.handler"
+        and {"REPO", "APP_KEY", "PR_CHECKS"}
+        <= set(r["Properties"].get("Environment", {}).get("Variables", {}))
+    }
+    assert len(functions) == 1, "no commit-status function: deploy results would not reach GitHub"
+    (lid,) = functions
+    rules = [
+        r["Properties"]
+        for r in template.find_resources("AWS::Events::Rule").values()
+        if r["Properties"].get("State", "ENABLED") == "ENABLED"
+        and any(
+            t.get("Arn", {}).get("Fn::GetAtt", [None])[0] == lid
+            for t in r["Properties"].get("Targets", [])
+        )
+    ]
+    pipeline_events = {
+        t
+        for p in rules
+        if p["EventPattern"].get("detail", {}).get("pipeline") == [f"{name}-pipeline"]
+        for t in p["EventPattern"].get("detail-type", [])
+    }
+    assert {
+        "CodePipeline Pipeline Execution State Change",
+        "CodePipeline Stage Execution State Change",
+    } <= pipeline_events, "the pipeline's execution and stage results are not reported"
+    if pull_request_checks:
+        reported = {
+            n
+            for p in rules
+            if p["EventPattern"].get("source") == ["aws.codebuild"]
+            for n in p["EventPattern"].get("detail", {}).get("project-name", [])
+        }
+        expected = {
+            r["Properties"]["Name"] for r in pr_projects(template, name).values()
+        }
+        assert expected <= reported, f"PR checks not reported: {sorted(expected - reported)}"
+
+
 # --- the whole contract -------------------------------------------------------------
 
 
@@ -1595,6 +1642,7 @@ def assert_standard_contract(
     post_deploy: Sequence[PostDeployStep] = (),
     terraform: TerraformRoot | Sequence[TerraformRoot] | None = None,
     drift: bool = False,
+    commit_statuses: bool = True,
 ) -> None:
     """Every invariant a StandardPipeline must satisfy. Repo-specific checks go alongside.
 
@@ -1713,6 +1761,8 @@ def assert_standard_contract(
         builds_once = bool(_assembly_actions(template)) or any(g.uses_assembly for g in gates)
     if builds_once:
         assert_builds_once(template, gates, deploy_stage)
+    if commit_statuses:
+        assert_commit_statuses(template, name, pull_request_checks)
 
 
 __all__ = [
@@ -1721,6 +1771,7 @@ __all__ = [
     "assert_artifact_bucket",
     "assert_builds_once",
     "assert_ci_env_on_repo_command_projects",
+    "assert_commit_statuses",
     "assert_deploy_closed",
     "assert_deploy_open",
     "assert_deploy_ordering",

@@ -5,7 +5,8 @@ trigger runs the *whole* pipeline, including the self-mutation step that
 rewrites the pipeline from the checked-out revision. A pull-request branch
 would then be able to rewrite the production pipeline before any approval.
 Plain CodeBuild webhook projects have no self-mutation and no deploy rights,
-and they report a commit status back to the PR (one per gate), which a
+and they report a commit status back to the PR (one per gate, under CodeBuild's
+default name; ``CommitStatusReporter`` adds ``specter/<gate>``), which a
 CodePipeline PR trigger does not.
 
 Authorization uses the shared CodeConnections connection through the project
@@ -68,6 +69,10 @@ class PullRequestChecks(Construct):
 
         self.projects: Mapping[str, codebuild.Project] = {}
         projects: dict[str, codebuild.Project] = {}
+        #: project name -> gate name, for reporting results under the gate's name
+        self.gate_by_project: Mapping[str, str] = {
+            f"{name_prefix}-pr-{gate.name}": gate.name for gate in gates
+        }
 
         for gate in gates:
             if gate.uses_assembly and not assembly_commands:
@@ -104,8 +109,10 @@ class PullRequestChecks(Construct):
                     owner=owner,
                     repo=repo_name,
                     webhook=True,
+                    # Under CodeBuild's default name: with a custom context CodeBuild posted
+                    # "started" under it but the result under the default name, so the custom
+                    # status never left pending. ``CommitStatusReporter`` posts specter/<gate>.
                     report_build_status=True,
-                    build_status_context=f"specter/{gate.name}",
                     webhook_filters=[
                         codebuild.FilterGroup.in_event_of(
                             codebuild.EventAction.PULL_REQUEST_CREATED,

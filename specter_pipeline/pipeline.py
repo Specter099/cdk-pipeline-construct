@@ -17,6 +17,10 @@ Design rules baked in:
   the pipeline's definition and its live state cannot disagree. (CloudFormation
   only acts on a property *diff*, so a manual console change is not reliably
   reverted by a later no-change update.)
+* Results go back to GitHub (``commit_statuses``, on by default): ``specter/deploy`` for the
+  whole run, ``specter/deploy/<Stage>`` per stage and ``specter/<gate>`` per PR check, each
+  ending in success, failure or error (see ``status.CommitStatusReporter``; needs the GitHub App's
+  key in KMS under ``status_app_key``). ``console_url`` is where they link.
 * The artifact bucket has an explicit ``{purpose}-{account}-{region}-an`` name.
 * Build once: the cloud assembly that is deployed is the one the gates inspect. With
   ``application_stage`` that is the Synth output; with ``deploy_step`` an ``Assembly`` step
@@ -64,6 +68,7 @@ from .runtimes import (
     join,
     prelude,
 )
+from .status import DEFAULT_APP_KEY, CommitStatusReporter
 from .terraform import (
     APPROVED_PLAN_ENV,
     PLAN_SHA256_VAR,
@@ -178,6 +183,9 @@ class StandardPipeline(Construct):
         node_version: str = DEFAULT_NODE_VERSION,
         terraform_version: str = DEFAULT_TERRAFORM_VERSION,
         drift_schedule: str | None = None,
+        commit_statuses: bool = True,
+        status_app_key: str = DEFAULT_APP_KEY,
+        console_url: str | None = None,
     ) -> None:
         super().__init__(scope, construct_id)
         approval_minutes = int(
@@ -677,4 +685,21 @@ class StandardPipeline(Construct):
                 assembly_env=(assembly.env if assembly else dict(synth_env or {})),
                 assembly_memory_gb=assembly.memory_gb if assembly else synth_memory_gb,
                 assembly_ec2=assembly.ec2 if assembly else None,
+            )
+
+        # --- results on GitHub: every stage, the whole deploy, each PR check --
+        self.commit_statuses: CommitStatusReporter | None = None
+        if commit_statuses:
+            self.commit_statuses = CommitStatusReporter(
+                self,
+                "CommitStatuses",
+                repo=repo,
+                pipeline_name=f"{name}-pipeline",
+                app_key=status_app_key,
+                console_url=console_url,
+                pr_checks=(
+                    self.pull_request_checks.gate_by_project
+                    if self.pull_request_checks is not None
+                    else None
+                ),
             )

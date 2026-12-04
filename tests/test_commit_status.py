@@ -279,6 +279,14 @@ def test_a_late_stage_start_keeps_the_approval_wait(gh):
     assert gh.description("specter/deploy/Deploy").startswith("Waiting for approval")
 
 
+def test_a_lost_execution_start_is_covered_by_the_first_stage(gh):
+    h.handler(stage_event("Source", "SUCCEEDED"))
+    assert gh.state()["specter/deploy"] == "pending"
+    h.handler(pipeline_event("SUCCEEDED"))
+    h.handler(stage_event("Deploy", "SUCCEEDED"))  # late: must not reopen the run
+    assert gh.state()["specter/deploy"] == "success"
+
+
 def test_a_retry_goes_back_to_pending(gh):
     gh.pipeline.actions[RUN] = [action("Build", "Synth", "Failed")]
     h.handler(stage_event("Build", "FAILED"))

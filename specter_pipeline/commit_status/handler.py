@@ -333,6 +333,9 @@ def on_pipeline(event: dict) -> None:
 
     if kind == "CodePipeline Stage Execution State Change":
         context = f"{DEPLOY}/{detail['stage']}"
+        # The run's overall status, if its own STARTED event never made it (seen live once):
+        # whoever watches specter/deploy sees the run from its first stage on.
+        commit.post(DEPLOY, PENDING, "Running", url, execution_id, first=True)
         if state in ("STARTED", "RESUMED", "STOPPING"):
             text = {"STARTED": "Running", "RESUMED": "Retrying", "STOPPING": "Stopping"}[state]
             commit.post(

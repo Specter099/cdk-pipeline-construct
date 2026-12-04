@@ -44,6 +44,12 @@ PLAN_FILE = "tfplan"
 PLAN_JSON = "tfplan.json"
 PLAN_TEXT = "tfplan.txt"
 
+#: Exported by ``Plan-<name>``: the saved plan's SHA-256, and a one-line summary for the approver.
+PLAN_SHA256_VAR = "TF_PLAN_SHA256"
+PLAN_SUMMARY_VAR = "TF_PLAN_SUMMARY"
+#: ``Deploy-<name>`` gets Plan's hash under this name and applies no other file.
+APPROVED_PLAN_ENV = "TF_APPROVED_PLAN_SHA256"
+
 #: Checkov for the plan checks; the same pin as the static gate.
 CHECKOV = "checkov==3.4.4"
 
@@ -216,6 +222,27 @@ def backend_check(root: TerraformRoot) -> str:
     return f"python3 -I -c {shlex.quote('exec(' + repr(script) + ')')}"
 
 
+#: One line for the approver, counted as Terraform's own "Plan:" line counts (a replace is one add
+#: and one destroy): ``infra: 3 to add, 1 to change, 0 to destroy (plan 1a2b3c4d5e6f)``.
+_SUMMARY = r"""
+import json, sys
+plan = json.load(open(sys.argv[1]))
+n = {"add": 0, "change": 0, "destroy": 0, "import": 0, "forget": 0}
+for rc in plan.get("resource_changes", []):
+    change = rc.get("change", {})
+    actions = change.get("actions", [])
+    n["add"] += "create" in actions
+    n["change"] += "update" in actions
+    n["destroy"] += "delete" in actions
+    n["forget"] += "forget" in actions
+    n["import"] += bool(change.get("importing"))
+parts = [f"{n[k]} to {k}" for k in ("add", "change", "destroy")]
+parts += [f"{n[k]} to {k}" for k in ("import", "forget") if n[k]]
+what = ", ".join(parts) if any(n.values()) else "no changes"
+print(f"{sys.argv[2]}: {what} (plan {sys.argv[3][:12]})")
+""".strip()
+
+
 def plan_commands(root: TerraformRoot) -> list[str]:
     var_files = " ".join(f"-var-file={shlex.quote(v)}" for v in root.var_files)
     lock = shlex.quote(
@@ -233,6 +260,17 @@ def plan_commands(root: TerraformRoot) -> list[str]:
         # Not `| tee`: a pipe would hide a failing show.
         f"terraform show -no-color {PLAN_FILE} > {PLAN_TEXT}",
         f"cat {PLAN_TEXT}",
+        # For the approval and Deploy: the plan's hash and what it does. An assignment fails
+        # with its command substitution; `export VAR=$(...)` would not.
+        f"{PLAN_SHA256_VAR}=$(sha256sum {PLAN_FILE})",
+        f'{PLAN_SHA256_VAR}="${{{PLAN_SHA256_VAR}%% *}}"; export {PLAN_SHA256_VAR}',
+        f'test "${{#{PLAN_SHA256_VAR}}}" -eq 64',
+        (
+            f"{PLAN_SUMMARY_VAR}=$(python3 -I -c {shlex.quote('exec(' + repr(_SUMMARY) + ')')} "
+            f'{PLAN_JSON} {shlex.quote(root.name)} "${PLAN_SHA256_VAR}")'
+        ),
+        f"export {PLAN_SUMMARY_VAR}",
+        f'echo "${PLAN_SUMMARY_VAR}"',
         # Providers are re-fetched at apply against the lock file; keep the artifact small.
         "rm -rf .terraform",
     ]
@@ -240,6 +278,9 @@ def plan_commands(root: TerraformRoot) -> list[str]:
 
 def apply_commands(root: TerraformRoot) -> list[str]:
     """Exactly: into the root, re-initialise, apply the saved plan."""
+    mismatch = shlex.quote(
+        f"{PLAN_FILE} is not the plan this execution made and the approver saw; refusing to apply"
+    )
     stale = shlex.quote(
         "apply failed. 'Saved plan is stale' means another run changed the state since this plan: "
         "release again to plan afresh"
@@ -247,6 +288,12 @@ def apply_commands(root: TerraformRoot) -> list[str]:
     return [
         f"cd {shlex.quote(root.path)}",
         f"test -f {PLAN_FILE} || {{ echo 'no saved plan in the artifact'; exit 1; }}",
+        # Exactly the plan this execution made and the approver saw: its hash came from Plan
+        # through CodePipeline, not through the artifact bucket.
+        (
+            f'test -n "${APPROVED_PLAN_ENV}" && test "$(sha256sum {PLAN_FILE} | cut -d " " -f 1)" = '
+            f'"${APPROVED_PLAN_ENV}" || {{ echo {mismatch}; exit 1; }}'
+        ),
         init_command(root),
         backend_check(root),
         # Only an errored.tfstate written by this apply may be pushed.

@@ -215,10 +215,16 @@ class Commit:
         run_id: str,
         *,
         resumed: bool = False,
+        first: bool = False,
     ) -> bool:
+        """``first``: only the run's first status for this context (a stage's STARTED, which can
+        arrive after the approval action's more telling "Waiting for approval")."""
         current = self.latest().get(context)
         if current is not None:
             same_run = run_tag(run_id) in (current.get("description") or "")
+            if first and same_run:
+                LOG.info("%s: this run already reported %s", context, current["state"])
+                return False
             if same_run and current["state"] == state and current.get("description") == describe(
                 description, run_id
             ):
@@ -329,7 +335,9 @@ def on_pipeline(event: dict) -> None:
         context = f"{DEPLOY}/{detail['stage']}"
         if state in ("STARTED", "RESUMED", "STOPPING"):
             text = {"STARTED": "Running", "RESUMED": "Retrying", "STOPPING": "Stopping"}[state]
-            commit.post(context, PENDING, text, url, execution_id, resumed=resumed)
+            commit.post(
+                context, PENDING, text, url, execution_id, resumed=resumed, first=state == "STARTED"
+            )
         elif state == "SUCCEEDED":
             commit.post(context, SUCCESS, "Succeeded", url, execution_id)
         elif state == "FAILED":

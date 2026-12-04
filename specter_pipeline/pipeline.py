@@ -64,8 +64,10 @@ from .runtimes import (
     join,
     prelude,
 )
-from .terraform import CHECKOV as TF_CHECKOV
 from .terraform import (
+    APPROVED_PLAN_ENV,
+    PLAN_SHA256_VAR,
+    PLAN_SUMMARY_VAR,
     TerraformRoot,
     apply_commands,
     plan_check_commands,
@@ -74,6 +76,7 @@ from .terraform import (
     secrets_policy,
     state_policy,
 )
+from .terraform import CHECKOV as TF_CHECKOV
 
 #: Pipeline stage name used when deploying through a ``DeployStep`` (with an
 #: ``application_stage`` the stage's own name is used instead).
@@ -442,6 +445,10 @@ class StandardPipeline(Construct):
         # --- deploy stage: approval -> deploy -> post-deploy -----------------
         pre: list[pipelines.Step] = []
         if require_approval:
+            # For Terraform, what the plan does comes first: "infra: 3 to add, ... (plan 1a2b..)".
+            plan_lines = "".join(
+                f"{plans[root.name].exported_variable(PLAN_SUMMARY_VAR)}\n" for root in roots
+            )
             # The approver sees which commit this is. CodePipeline resolves the variables, so
             # an approval for an older execution shows the older commit.
             commit = source.source_attribute("CommitId")
@@ -449,7 +456,7 @@ class StandardPipeline(Construct):
                 pipelines.ManualApprovalStep(
                     f"Approve-{deploy_stage_name}",
                     comment=(
-                        f"{repo} commit {commit}\n{source.source_attribute('CommitMessage')}\n"
+                        f"{plan_lines}{repo} commit {commit}\n{source.source_attribute('CommitMessage')}\n"
                         "Check that this is the commit you expect: a newer one may be waiting behind it."
                     ),
                     review_url=f"https://github.com/{repo}/commit/{commit}",
@@ -478,7 +485,12 @@ class StandardPipeline(Construct):
                         prelude(Runtime.TERRAFORM, node_version, terraform_version, ec2=True),
                         apply_commands(root),
                     ),
-                    env={**root.environment, "TF_STATE_BUCKET": self.state_bucket.bucket_name},
+                    env={
+                        **root.environment,
+                        "TF_STATE_BUCKET": self.state_bucket.bucket_name,
+                        # The hash Plan recorded in this execution: apply refuses any other file.
+                        APPROVED_PLAN_ENV: plans[root.name].exported_variable(PLAN_SHA256_VAR),
+                    },
                     role_policy_statements=[
                         *root.apply_policy_statements,
                         *state_policy(self.state_bucket.bucket_arn, root, write_state=True),

@@ -49,8 +49,10 @@ from .runtimes import (
     python_prelude,
     terraform_prelude,
 )
-from .terraform import CHECKOV as TF_CHECKOV
 from .terraform import (
+    APPROVED_PLAN_ENV,
+    PLAN_SHA256_VAR,
+    PLAN_SUMMARY_VAR,
     TerraformRoot,
     apply_commands,
     plan_check_commands,
@@ -58,6 +60,7 @@ from .terraform import (
     secret_base_arn,
     secrets_buildspec,
 )
+from .terraform import CHECKOV as TF_CHECKOV
 
 #: The exact actions a PR-check role may hold (measured on a synthesized pipeline): its own
 #: logs, the report permissions CodeBuild adds for the project's own report group, and the
@@ -1047,9 +1050,26 @@ def assert_applies_plan(
 
     deploys = {a["Name"]: a for a in _stage(template, "Deploy")["Actions"]}
     assert deploy_name in deploys, f"no {deploy_name} action in Deploy"
-    for name_, action_ in ((plan_name, gates[plan_name]), (check_name, check), (deploy_name, deploys[deploy_name])):
+    for name_, action_ in ((plan_name, gates[plan_name]), (check_name, check)):
         assert not action_.get("Configuration", {}).get("EnvironmentVariables"), (
             f"{name_} sets action-level environment variables"
+        )
+    # Deploy's one action-level variable is the hash Plan exported in this execution: it
+    # applies no file but that one. Plan's namespace is what the approval names too.
+    namespace = gates[plan_name].get("Namespace")
+    assert namespace, f"{plan_name} exports no variables: Deploy cannot check the approved plan"
+    deploy_vars = deploys[deploy_name].get("Configuration", {}).get("EnvironmentVariables")
+    expected_vars = [{"name": APPROVED_PLAN_ENV, "type": "PLAINTEXT",
+                      "value": f"#{{{namespace}.{PLAN_SHA256_VAR}}}"}]
+    assert isinstance(deploy_vars, str) and json.loads(deploy_vars) == expected_vars, (
+        f"{deploy_name} must get exactly {APPROVED_PLAN_ENV} from {plan_name}'s {PLAN_SHA256_VAR}: "
+        f"{deploy_vars}"
+    )
+    approvals = [a for a in deploys.values() if a["ActionTypeId"]["Category"] == "Approval"]
+    for approval in approvals:
+        summary = f"#{{{namespace}.{PLAN_SUMMARY_VAR}}}"
+        assert summary in json.dumps(approval.get("Configuration", {}).get("CustomData", "")), (
+            f"{approval['Name']} does not show {plan_name}'s summary to the approver"
         )
     reads = [i["Name"] for i in deploys[deploy_name].get("InputArtifacts", [])]
     assert reads == [artifact], f"{deploy_name} reads {reads}: it must read the plan artifact only"
@@ -1081,8 +1101,17 @@ def assert_applies_plan(
         [*python_prelude(ec2=True), *terraform_prelude(v)] for v in TERRAFORM_LINUX_SHA256
     ]
     # The plan's output is the whole checkout (relative module paths) plus the saved plan.
+    # Plan exports exactly the plan's hash, and its summary when someone approves it (CDK
+    # exports only what a later action reads), besides the root's secrets.
+    plan_extra = secrets_buildspec(root)
+    exported = _step_buildspec(template, plan_name).get("env", {}).get("exported-variables")
+    wanted = [PLAN_SHA256_VAR, *([PLAN_SUMMARY_VAR] if approvals else [])]
+    assert sorted(exported or []) == sorted(wanted), (
+        f"{plan_name} exports {exported}, not exactly the plan's hash and summary"
+    )
+    plan_env = {**plan_extra.get("env", {}), "exported-variables": exported}
     exact(plan_name, [[*p, *plan_commands(root)] for p in tf_preludes],
-          artifacts={"base-directory": ".", "files": "**/*"}, extra=secrets_buildspec(root))
+          artifacts={"base-directory": ".", "files": "**/*"}, extra={**plan_extra, "env": plan_env})
     exact(deploy_name, [[*p, *apply_commands(root)] for p in tf_preludes], extra=secrets_buildspec(root))
     exact(check_name, [[*python_prelude(), f"pip install {TF_CHECKOV}",
                         *plan_check_commands(root, root.path)]])

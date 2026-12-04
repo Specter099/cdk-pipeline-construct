@@ -249,6 +249,20 @@ Deploy: Approve -> Deploy-main (EC2: terraform apply tfplan) -> post-deploy step
 * `Deploy-<name>` belongs to the construct. Its only input is the plan artifact. It re-initialises
   against the committed lock file and runs exactly `terraform apply tfplan`. Only this role can
   write state.
+* **The approval shows the plan.** `Plan-<name>` exports the saved plan's SHA-256 and a one-line
+  summary, counted as Terraform's own `Plan:` line counts (a replace is one add and one destroy).
+  The approval message, and so the approval email and the console, lists one line per root before
+  the commit:
+
+  ```
+  infra: 3 to add, 1 to change, 0 to destroy (plan 1a2b3c4d5e6f)
+  Specter099/my-repo commit 0c4f...
+  ```
+
+  `Deploy-<name>` receives Plan's hash through CodePipeline's variables, not through the artifact
+  bucket, and refuses to apply a `tfplan` whose SHA-256 differs. So what is applied is the plan
+  this execution made and the approver was shown, even if the artifact object were rewritten in
+  between. With `require_approval=False` the hash check still runs.
 * Plan and apply run on EC2 (`plan_ec2`, `apply_ec2`; defaults are small with 60 and 120 minutes),
   so a long apply is not killed half-way.
 * `TerraformRoot.env` and `secrets` may not set variables that redirect Terraform, the AWS SDK or
@@ -257,8 +271,9 @@ Deploy: Approve -> Deploy-main (EC2: terraform apply tfplan) -> post-deploy step
   (`AWS_MAX_ATTEMPTS`, `AWS_RETRY_MODE`), `CODEBUILD_*`, `PATH`, `HOME` and `CI`. The backend's
   region is the stack's; a provider that needs another region sets it in its own block.
 * `assert_standard_contract(..., terraform=ROOT)` checks all of this, via `assert_applies_plan` and
-  `assert_state_bucket`: exact command lists, environment variables, artifact wiring, and IAM with
-  wildcards taken into account.
+  `assert_state_bucket`: exact command lists, environment variables, artifact wiring, that Deploy's
+  only action-level variable is its own Plan's hash and that the approval shows each Plan's
+  summary, and IAM with wildcards taken into account.
   * The Plan, plan-check and Deploy roles are read strictly: no managed policies, no `NotAction`.
   * Every other role, user and group, and any policy attached to a principal outside the
     template, is read leniently. That covers inline and managed policies of the template,

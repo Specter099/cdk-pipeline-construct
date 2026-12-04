@@ -384,3 +384,27 @@ def test_a_named_template_secret_by_its_id_is_caught(resource):
             {"Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": resource})
     with pytest.raises(AssertionError, match="can read github's secret"):
         c.assert_applies_plan(mutated(change), GITHUB, "demo", ROOTS)
+
+
+
+def test_the_approval_shows_every_roots_plan_in_apply_order(tpl):
+    data = actions(tpl, "Deploy")["Approve-Deploy"]["Configuration"]["CustomData"]
+    assert data.split("\n")[:3] == [f"#{{Gates@Plan-{r.name}.TF_PLAN_SUMMARY}}" for r in ROOTS]
+
+
+def test_each_deploy_checks_its_own_roots_plan(tpl):
+    deploy = actions(tpl, "Deploy")
+    for r in ROOTS:
+        env = json.loads(deploy[f"Deploy-{r.name}"]["Configuration"]["EnvironmentVariables"])
+        assert env == [{"name": "TF_APPROVED_PLAN_SHA256", "type": "PLAINTEXT",
+                        "value": f"#{{Gates@Plan-{r.name}.TF_PLAN_SHA256}}"}]
+
+
+def test_a_deploy_checking_another_roots_plan_fails_the_contract():
+    doc = copy.deepcopy(tf_build().to_json())
+    pipe = next(r for r in doc["Resources"].values() if r["Type"] == "AWS::CodePipeline::Pipeline")
+    deploy = {a["Name"]: a for s in pipe["Properties"]["Stages"] if s["Name"] == "Deploy" for a in s["Actions"]}
+    deploy["Deploy-github"]["Configuration"]["EnvironmentVariables"] = json.dumps(
+        [{"name": "TF_APPROVED_PLAN_SHA256", "type": "PLAINTEXT", "value": "#{Gates@Plan-network.TF_PLAN_SHA256}"}])
+    with pytest.raises(AssertionError, match="Deploy-github must get exactly"):
+        c.assert_applies_plan(Template.from_json(doc), GITHUB, roots=ROOTS)

@@ -103,9 +103,15 @@ def test_apply_is_exactly_the_saved_plan():
 # --- the destroy check, on real Terraform plans -------------------------------------------------
 
 
+def _destroy_check(root):
+    """The plan check's destroy guard: the command right after it fetches the plan JSON."""
+    (cmd,) = [x for x in plan_check_commands(root, ".") if x.startswith("python3 -I -c")]
+    return cmd
+
+
 def _check(fixture, allow, tmp_path):
     shutil.copy(FIXTURES / fixture, tmp_path / "tfplan.json")
-    cmd = plan_check_commands(TerraformRoot(".", allow_destroy=allow), ".")[0]
+    cmd = _destroy_check(TerraformRoot(".", allow_destroy=allow))
     return subprocess.run(["bash", "-c", cmd], check=False, cwd=tmp_path, capture_output=True, text=True)
 
 
@@ -341,7 +347,7 @@ def test_destroy_check_on_more_real_plans(tmp_path, fixture, ok, says):
 @pytest.mark.parametrize("doc", ["{}", '{"resource_changes": []}', "[]"])
 def test_destroy_check_refuses_what_is_not_a_plan(tmp_path, doc):
     (tmp_path / "tfplan.json").write_text(doc)
-    cmd = plan_check_commands(TerraformRoot("."), ".")[0]
+    cmd = _destroy_check(TerraformRoot("."))
     r = subprocess.run(["bash", "-c", cmd], check=False, cwd=tmp_path, capture_output=True, text=True)
     assert r.returncode != 0
 
@@ -692,6 +698,15 @@ def _state_object(res):
     return {"Fn::Join": ["", [{"Fn::GetAtt": [_state_lid(res), "Arn"]}, "/*"]]}
 
 
+def _plan_lid(res):
+    return next(k for k, r in res.items() if r["Type"] == "AWS::S3::Bucket"
+                and r["Properties"].get("BucketNamePrefix") == "demo-tfplan")
+
+
+def _plan_object(res):
+    return {"Fn::Join": ["", [{"Fn::GetAtt": [_plan_lid(res), "Arn"]}, "/*"]]}
+
+
 @pytest.mark.parametrize(
     "attach",
     [
@@ -778,10 +793,13 @@ def test_a_sub_built_post_deploy_resource_is_not_a_false_positive():
     "stmts",
     [
         lambda res: [{"Effect": "Allow", "Action": "s3:*", "NotResource": [
-            {"Fn::GetAtt": [_state_lid(res), "Arn"]}, _state_object(res)]}],
+            {"Fn::GetAtt": [_state_lid(res), "Arn"]}, _state_object(res),
+            {"Fn::GetAtt": [_plan_lid(res), "Arn"]}, _plan_object(res)]}],
         lambda res: [{"Effect": "Allow", "Action": "s3:*", "Resource": "*"},
                      {"Effect": "Deny", "Action": "s3:*", "Resource": _state_object(res)},
-                     {"Effect": "Deny", "Action": "s3:*", "Resource": {"Fn::GetAtt": [_state_lid(res), "Arn"]}}],
+                     {"Effect": "Deny", "Action": "s3:*", "Resource": {"Fn::GetAtt": [_state_lid(res), "Arn"]}},
+                     {"Effect": "Deny", "Action": "s3:*", "Resource": _plan_object(res)},
+                     {"Effect": "Deny", "Action": "s3:*", "Resource": {"Fn::GetAtt": [_plan_lid(res), "Arn"]}}],
     ],
     ids=["not-resource-excludes-state", "explicit-deny"],
 )
@@ -1106,7 +1124,27 @@ def test_the_contract_ties_the_approval_and_deploy_to_the_plan(change, message):
         c.assert_applies_plan(mutated(change), ROOT)
 
 
+def _fake_aws(tmp_path):
+    """An `aws` that serves `s3 cp` from a directory standing in for the plan bucket."""
+    bin_ = tmp_path / "awsbin"
+    bin_.mkdir(exist_ok=True)
+    (tmp_path / "bucket").mkdir(exist_ok=True)
+    (bin_ / "aws").write_text(
+        "#!/bin/sh\n"
+        '[ "$1 $2 $3" = "s3 cp --only-show-errors" ] || exit 2\n'
+        f'src=$(printf %s "$4" | sed "s#^s3://[^/]*/#{tmp_path}/bucket/#")\n'
+        f'dst=$(printf %s "$5" | sed "s#^s3://[^/]*/#{tmp_path}/bucket/#")\n'
+        'mkdir -p "$(dirname "$dst")" && cp "$src" "$dst"\n'
+    )
+    (bin_ / "aws").chmod(0o755)
+    return bin_
+
+
 def _run(cmds, cwd, env=None):
+    import os
+    env = dict(os.environ if env is None else env)
+    env["PATH"] = f"{_fake_aws(pathlib.Path(cwd))}:{env.get('PATH', '/usr/bin:/bin')}"
+    env.setdefault("TF_PLAN_BUCKET", "plans")
     return subprocess.run(["bash", "-c", "\n".join(["set -e", *cmds])], check=False, cwd=cwd,
                           capture_output=True, text=True, env=env)
 
@@ -1159,7 +1197,7 @@ def test_a_missing_plan_fails_instead_of_exporting_an_empty_hash(tmp_path):
 
 
 def _hash_check_command(root=ROOT):
-    return next(x for x in apply_commands(root) if APPROVED_PLAN_ENV in x)
+    return next(x for x in apply_commands(root) if APPROVED_PLAN_ENV in x and "sha256sum" in x)
 
 
 def test_deploy_checks_the_hash_before_it_initialises():
@@ -1187,3 +1225,136 @@ def test_deploy_applies_only_the_approved_plan(tmp_path, approved, ok):
     assert ("APPLYING" in r.stdout) is ok, r.stdout + r.stderr
     if not ok:
         assert "not the plan this execution made and the approver saw" in r.stdout
+
+
+# --- the saved plan stays out of the artifact bucket ------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("sha256sum") is None,
+                    reason="needs bash and sha256sum")
+def test_plan_moves_the_saved_plan_to_the_plan_bucket(tmp_path):
+    import hashlib
+    shutil.copy(FIXTURES / "create.json", tmp_path / "tfplan.json")
+    (tmp_path / "tfplan").write_bytes(b"a saved plan")
+    (tmp_path / "tfplan.txt").write_text("redacted rendering")
+    digest = hashlib.sha256(b"a saved plan").hexdigest()
+    r = _run(_hash_and_summary_commands(TerraformRoot("infra", name="infra")), tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    # neither clear-text file is left for the artifact; the redacted rendering is
+    assert not (tmp_path / "tfplan").exists() and not (tmp_path / "tfplan.json").exists()
+    assert (tmp_path / "tfplan.txt").exists()
+    assert (tmp_path / "bucket" / "infra" / digest / "tfplan").read_bytes() == b"a saved plan"
+    assert (tmp_path / "bucket" / "infra" / digest / "tfplan.json").exists()
+
+
+def _deploy_until_init(root=ROOT):
+    cmds = apply_commands(root)
+    return cmds[1:next(i for i, x in enumerate(cmds) if x.startswith("terraform init"))]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("sha256sum") is None,
+                    reason="needs bash and sha256sum")
+@pytest.mark.parametrize("in_artifact", [None, b"a plan someone put in the artifact"])
+def test_deploy_fetches_the_approved_plan_from_the_plan_bucket(tmp_path, in_artifact):
+    import hashlib
+    import os
+    digest = hashlib.sha256(b"the approved plan").hexdigest()
+    (tmp_path / "bucket" / "main" / digest).mkdir(parents=True)
+    (tmp_path / "bucket" / "main" / digest / "tfplan").write_bytes(b"the approved plan")
+    if in_artifact is not None:
+        (tmp_path / "tfplan").write_bytes(in_artifact)
+    env = {**os.environ, APPROVED_PLAN_ENV: digest}
+    r = _run([*_deploy_until_init(), "echo APPLYING"], tmp_path, env=env)
+    assert "APPLYING" in r.stdout, r.stdout + r.stderr
+    assert (tmp_path / "tfplan").read_bytes() == b"the approved plan"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize("bad", ["../../other/" + "0" * 52, "0" * 63, "A" * 64, "0" * 64 + "\nx", ""])
+def test_a_hash_that_is_not_a_sha256_never_becomes_an_s3_key(tmp_path, bad):
+    import os
+    for cmds, var in ((_deploy_until_init(), APPROVED_PLAN_ENV),
+                      (plan_check_commands(ROOT, "infra")[:3], "TF_CHECK_PLAN_SHA256")):
+        r = _run([*cmds, "echo FETCHED"], tmp_path, env={**os.environ, var: bad})
+        assert r.returncode != 0 and "FETCHED" not in r.stdout
+        assert "is not the SHA-256" in r.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_the_plan_check_reads_the_json_plan_made(tmp_path):
+    import hashlib
+    import os
+    digest = hashlib.sha256(b"x").hexdigest()
+    (tmp_path / "bucket" / "main" / digest).mkdir(parents=True)
+    shutil.copy(FIXTURES / "delete.json", tmp_path / "bucket" / "main" / digest / "tfplan.json")
+    (tmp_path / "infra").mkdir()
+    (tmp_path / "infra" / "tfplan.json").write_text('{"format_version": "1.2", "resource_changes": []}')
+    cmds = plan_check_commands(TerraformRoot("infra"), "infra")
+    fetch_and_check = [*cmds[:3], next(x for x in cmds if x.startswith("python3 -I -c"))]
+    r = _run(fetch_and_check, tmp_path, env={**os.environ, "TF_CHECK_PLAN_SHA256": digest})
+    assert r.returncode != 0 and "delete: terraform_data.b" in r.stdout, r.stdout + r.stderr
+
+
+def test_plan_bucket(tpl):
+    (res,) = [r for r in tpl.find_resources("AWS::S3::Bucket").values()
+              if r["Properties"].get("BucketNamePrefix") == "demo-tfplan"]
+    rules = res["Properties"]["LifecycleConfiguration"]["Rules"]
+    # 48-hour default approval timeout: kept 2 days, plus one
+    assert [r["ExpirationInDays"] for r in rules] == [3]
+    c.assert_plan_bucket(tpl, "demo")
+
+
+def test_plan_retention_outlasts_a_long_approval():
+    from aws_cdk import Duration
+    t = tf_build(approval_timeout=Duration.days(10))
+    (res,) = [r for r in t.find_resources("AWS::S3::Bucket").values()
+              if r["Properties"].get("BucketNamePrefix") == "demo-tfplan"]
+    assert [r["ExpirationInDays"] for r in res["Properties"]["LifecycleConfiguration"]["Rules"]] == [11]
+
+
+def test_who_can_reach_the_saved_plan(tpl):
+    plan, apply, check = (policies_of(tpl, s) for s in ("Plan-main", "Deploy-main", "Gate-tf-plan-check-main"))
+    assert "TerraformPlans" in plan and "TerraformPlans" in apply and "TerraformPlans" in check
+    assert "TerraformState" not in check
+    for step in ("Gate-tf-fmt", "Gate-tf-validate", "Gate-tf-checkov"):
+        assert "TerraformPlans" not in policies_of(tpl, step)
+
+
+@pytest.mark.parametrize(
+    "change,message",
+    [
+        (lambda r: _role_policy(r, "Gate-tf-validate").append(
+            {"Effect": "Allow", "Action": "s3:GetObject", "Resource": _plan_object(r)}),
+         "Gate-tf-validate can read main's saved plan"),
+        (lambda r: _role_policy(r, "Deploy-main").append(
+            {"Effect": "Allow", "Action": "s3:PutObject", "Resource": _plan_object(r)}),
+         "Deploy-main can write main's saved plan"),
+        (lambda r: _role_policy(r, "Plan-main").append(
+            {"Effect": "Allow", "Action": "s3:DeleteObject", "Resource": _plan_object(r)}),
+         "can delete main's saved plan"),
+        (lambda r: _role_policy(r, "Plan-main").append(
+            {"Effect": "Allow", "Action": "s3:PutLifecycleConfiguration",
+             "Resource": {"Fn::GetAtt": [_plan_lid(r), "Arn"]}}),
+         "can change the Terraform plan bucket"),
+        (lambda r: _stage_actions(r, "Gates")["Gate-tf-plan-check-main"]["Configuration"].pop(
+            "EnvironmentVariables"), "must get exactly TF_CHECK_PLAN_SHA256"),
+        (_edit_cmds("Plan-main", lambda cmds: cmds.remove("rm -f tfplan tfplan.json")), "runs more or other"),
+    ],
+)
+def test_the_contract_guards_the_saved_plan(change, message):
+    with pytest.raises(AssertionError, match=message):
+        c.assert_applies_plan(mutated(change), ROOT)
+
+
+@pytest.mark.parametrize(
+    "change,message",
+    [
+        (lambda r: r[_plan_lid(r)]["Properties"].pop("LifecycleConfiguration"), "never expire"),
+        (lambda r: r[_plan_lid(r)]["Properties"]["PublicAccessBlockConfiguration"].update(
+            {"BlockPublicPolicy": False}), "does not set BlockPublicPolicy"),
+        (lambda r: r[_plan_lid(r)].update({"DeletionPolicy": "Delete"}), "not retained"),
+    ],
+)
+def test_assert_plan_bucket_rejects(change, message):
+    with pytest.raises(AssertionError, match=message):
+        c.assert_plan_bucket(mutated(change), "demo")

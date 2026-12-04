@@ -66,10 +66,13 @@ from .runtimes import (
 )
 from .terraform import (
     APPROVED_PLAN_ENV,
+    CHECK_PLAN_ENV,
+    PLAN_BUCKET_ENV,
     PLAN_SHA256_VAR,
     PLAN_SUMMARY_VAR,
     TerraformRoot,
     apply_commands,
+    plan_bucket_policy,
     plan_check_commands,
     plan_commands,
     secrets_buildspec,
@@ -85,6 +88,11 @@ DEPLOY_WAVE = "Deploy"
 # S3 bucket names are max 63 chars: purpose + "-" + 12 (account) + "-" + <=14
 # (longest region, ap-southeast-N) + "-an".
 _MAX_PURPOSE_LEN = 63 - len("-an") - 1 - 14 - 1 - 12
+
+
+def plan_retention_days(approval_minutes: int) -> int:
+    """Days a saved plan is kept: past the longest an approval can wait for it, plus a day."""
+    return -(-approval_minutes // 1440) + 1
 
 
 def artifact_bucket_purpose(name: str) -> str:
@@ -317,6 +325,30 @@ class StandardPipeline(Construct):
                 removal_policy=cdk.RemovalPolicy.RETAIN,
             )
 
+        # --- saved Terraform plans (only for terraform pipelines) --------------
+        # A saved plan and its JSON hold the prior state and every sensitive value in clear
+        # text. They never go into the artifact bucket, which every step can read: Plan writes
+        # them here under <root>/<sha256>/, and only that root's plan check and Deploy may read
+        # them. They expire once no approval can still be waiting for them.
+        self.plan_bucket: s3.Bucket | None = None
+        if roots:
+            self.plan_bucket = s3.Bucket(
+                self,
+                "TerraformPlans",
+                bucket_name_prefix=artifact_bucket_purpose(name).removesuffix("-pipeline") + "-tfplan",
+                bucket_namespace=s3.BucketNamespace.ACCOUNT_REGIONAL,
+                encryption=s3.BucketEncryption.S3_MANAGED,
+                enforce_ssl=True,
+                block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+                lifecycle_rules=[
+                    s3.LifecycleRule(
+                        expiration=cdk.Duration.days(plan_retention_days(approval_minutes)),
+                        abort_incomplete_multipart_upload_after=cdk.Duration.days(1),
+                    )
+                ],
+                removal_policy=cdk.RemovalPolicy.RETAIN,
+            )
+
         # --- source ----------------------------------------------------------
         source = pipelines.CodePipelineSource.connection(
             repo, branch, connection_arn=connection_arn, trigger_on_push=True
@@ -402,7 +434,7 @@ class StandardPipeline(Construct):
         ]
         plans: dict[str, pipelines.CodeBuildStep] = {}
         for root in roots:
-            assert self.state_bucket is not None
+            assert self.state_bucket is not None and self.plan_bucket is not None
             # Plan once. Reads state and holds the lock; cannot write state.
             plans[root.name] = pipelines.CodeBuildStep(
                 f"Plan-{root.name}",
@@ -412,17 +444,22 @@ class StandardPipeline(Construct):
                     prelude(Runtime.TERRAFORM, node_version, terraform_version, ec2=True),
                     plan_commands(root),
                 ),
-                env={**root.environment, "TF_STATE_BUCKET": self.state_bucket.bucket_name},
+                env={
+                    **root.environment,
+                    "TF_STATE_BUCKET": self.state_bucket.bucket_name,
+                    PLAN_BUCKET_ENV: self.plan_bucket.bucket_name,
+                },
                 role_policy_statements=[
                     *root.plan_policy_statements,
                     *state_policy(self.state_bucket.bucket_arn, root, write_state=False),
+                    *plan_bucket_policy(self.plan_bucket.bucket_arn, root, write=True),
                     *secrets_policy(root),
                 ],
                 build_environment=_environment(Runtime.TERRAFORM, 2, root.plan_ec2),
                 partial_build_spec=_secrets_spec(root),
                 timeout=build_timeout(root.plan_ec2),
             )
-            # Check the plan with no AWS access: destroys, then Checkov's plan policies.
+            # Check the plan with no other AWS access: destroys, then Checkov's plan policies.
             gate_steps.append(
                 pipelines.CodeBuildStep(
                     f"Gate-tf-plan-check-{root.name}",
@@ -432,7 +469,15 @@ class StandardPipeline(Construct):
                         [f"pip install {TF_CHECKOV}"],
                         plan_check_commands(root, root.path),
                     ),
-                    env=dict(BASE_ENV),
+                    env={
+                        **BASE_ENV,
+                        PLAN_BUCKET_ENV: self.plan_bucket.bucket_name,
+                        # The hash Plan recorded in this execution: the JSON it fetches and checks.
+                        CHECK_PLAN_ENV: plans[root.name].exported_variable(PLAN_SHA256_VAR),
+                    },
+                    role_policy_statements=plan_bucket_policy(
+                        self.plan_bucket.bucket_arn, root, write=False
+                    ),
                     build_environment=_environment(Runtime.PYTHON, 2),
                 )
             )
@@ -474,7 +519,7 @@ class StandardPipeline(Construct):
             for step in post_deploy
         ]
         if roots:
-            assert self.state_bucket is not None
+            assert self.state_bucket is not None and self.plan_bucket is not None
             # Apply exactly each saved plan, one root after another in the order given.
             # Construct-only: each apply's only input is its own plan artifact.
             applies = [
@@ -488,12 +533,14 @@ class StandardPipeline(Construct):
                     env={
                         **root.environment,
                         "TF_STATE_BUCKET": self.state_bucket.bucket_name,
+                        PLAN_BUCKET_ENV: self.plan_bucket.bucket_name,
                         # The hash Plan recorded in this execution: apply refuses any other file.
                         APPROVED_PLAN_ENV: plans[root.name].exported_variable(PLAN_SHA256_VAR),
                     },
                     role_policy_statements=[
                         *root.apply_policy_statements,
                         *state_policy(self.state_bucket.bucket_arn, root, write_state=True),
+                        *plan_bucket_policy(self.plan_bucket.bucket_arn, root, write=False),
                         *secrets_policy(root),
                     ],
                     build_environment=_environment(Runtime.TERRAFORM, 2, root.apply_ec2),

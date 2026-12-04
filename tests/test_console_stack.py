@@ -192,6 +192,22 @@ def test_approving_is_one_post_route_behind_the_token(approving):
     assert all(r["Properties"]["AuthorizationType"] == "JWT" for r in routes)
 
 
+def _api_behavior(t: Template) -> dict:
+    (dist,) = t.find_resources("AWS::CloudFront::Distribution").values()
+    behaviors = dist["Properties"]["DistributionConfig"]["CacheBehaviors"]
+    (api,) = [b for b in behaviors if b["PathPattern"] == "/api/*"]
+    return api
+
+
+def test_cloudfront_lets_the_approve_post_through(approving):
+    # regression: the default GET/HEAD made CloudFront answer POST /api/approve with a 403
+    assert "POST" in _api_behavior(approving)["AllowedMethods"]
+
+
+def test_read_only_console_allows_only_get_and_head(tpl):
+    assert sorted(_api_behavior(tpl).get("AllowedMethods", ["GET", "HEAD"])) == ["GET", "HEAD"]
+
+
 def test_approval_emails_link_to_the_console_and_never_carry_a_token():
     t = synth(notification_emails=("me@example.com",))
     (rule,) = t.find_resources("AWS::Events::Rule").values()

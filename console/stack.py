@@ -190,6 +190,13 @@ class PipelineConsoleStack(cdk.Stack):
                         f"{api.api_id}.execute-api.{self.region}.{self.url_suffix}"
                     ),
                     viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
+                    # CloudFront answers any other method with its own 403 before the API sees
+                    # it, so approving needs POST through; read-only keeps GET and HEAD only
+                    allowed_methods=(
+                        cloudfront.AllowedMethods.ALLOW_ALL
+                        if config.approvable_pipelines
+                        else cloudfront.AllowedMethods.ALLOW_GET_HEAD
+                    ),
                     cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
                     # forwards Authorization
                     origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,

@@ -19,8 +19,8 @@ Design rules baked in:
   reverted by a later no-change update.)
 * Results go back to GitHub (``commit_statuses``, on by default): ``specter/deploy`` for the
   whole run, ``specter/deploy/<Stage>`` per stage and ``specter/<gate>`` per PR check, each
-  ending in success, failure or error (see ``status.CommitStatusReporter``; needs a token in
-  Secrets Manager under ``status_token_secret``). ``console_url`` is where they link.
+  ending in success, failure or error (see ``status.CommitStatusReporter``; needs the GitHub App's
+  key in KMS under ``status_app_key``). ``console_url`` is where they link.
 * The artifact bucket has an explicit ``{purpose}-{account}-{region}-an`` name.
 * Build once: the cloud assembly that is deployed is the one the gates inspect. With
   ``application_stage`` that is the Synth output; with ``deploy_step`` an ``Assembly`` step
@@ -68,7 +68,7 @@ from .runtimes import (
     join,
     prelude,
 )
-from .status import DEFAULT_TOKEN_SECRET, CommitStatusReporter
+from .status import DEFAULT_APP_KEY, CommitStatusReporter
 from .terraform import (
     APPROVED_PLAN_ENV,
     PLAN_SHA256_VAR,
@@ -184,7 +184,7 @@ class StandardPipeline(Construct):
         terraform_version: str = DEFAULT_TERRAFORM_VERSION,
         drift_schedule: str | None = None,
         commit_statuses: bool = True,
-        status_token_secret: str = DEFAULT_TOKEN_SECRET,
+        status_app_key: str = DEFAULT_APP_KEY,
         console_url: str | None = None,
     ) -> None:
         super().__init__(scope, construct_id)
@@ -695,7 +695,7 @@ class StandardPipeline(Construct):
                 "CommitStatuses",
                 repo=repo,
                 pipeline_name=f"{name}-pipeline",
-                token_secret=status_token_secret,
+                app_key=status_app_key,
                 console_url=console_url,
                 pr_checks=(
                     self.pull_request_checks.gate_by_project

@@ -4,11 +4,11 @@ from .gate import Assembly, DeployStep, Gate, PostDeployStep
 from .pipeline import StandardPipeline, artifact_bucket_purpose
 from .pull_request import PullRequestChecks
 from .runtimes import Runtime
-from .status import DEFAULT_TOKEN_SECRET, CommitStatusReporter
+from .status import DEFAULT_APP_KEY, CommitStatusReporter
 from .terraform import TerraformRoot
 
 __all__ = [
-    "DEFAULT_TOKEN_SECRET",
+    "DEFAULT_APP_KEY",
     "Assembly",
     "CommitStatusReporter",
     "DeployStep",

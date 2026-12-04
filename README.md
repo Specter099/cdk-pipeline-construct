@@ -488,20 +488,26 @@ Read them with:
 gh api repos/OWNER/REPO/commits/SHA/status --jq '.state, (.statuses[] | [.context, .state, .description] | @tsv)'
 ```
 
-**Set-up, once per account.** The function posts with a GitHub token from Secrets Manager, named
-`specter-pipeline/github-status-token` (`status_token_secret=` to change it). Use a fine-grained
-personal access token with access to the pipeline repos and the single permission "Commit statuses:
-Read and write". Store it as plain text:
+**Set-up, once per account.** The function posts as a GitHub App of your own, with only "Commit
+statuses: write" and "Pull requests: read". Its private key is imported into a KMS signing key
+(alias `alias/specter-pipeline-github-status`, `status_app_key=` to change it, tagged
+`GitHubAppId=<id>`): the function asks KMS to sign a 9-minute JWT, swaps it for an installation
+token limited to that one repo and those two permissions, and keeps the token for 50 minutes.
+Nobody can read the key back out of KMS, and there is no long-lived token anywhere.
+
+One script does all of it: creates the app from a manifest (you click "Create" on GitHub), imports
+its key into KMS without writing it to disk, and opens the page to install the app on your repos:
 
 ```bash
-aws secretsmanager create-secret --name specter-pipeline/github-status-token --secret-string "$TOKEN"
+cd /tmp && curl -fsSLO https://raw.githubusercontent.com/Specter099/cdk-pipeline-construct/main/scripts/create_status_app.py && python3 create_status_app.py --owner <github-owner> --region <region>
 ```
 
-Until the secret exists the function logs an error per event and posts nothing; the pipeline is
-unaffected. A token is needed because CodePipeline has no GitHub reporting, CodeBuild's covers only
-webhook builds (and posts its result under its default name, not a custom one), and the
-CodeConnections token cannot be read by a Lambda function. `commit_statuses=False` leaves the
-reporter out.
+Until the key exists, or while the app is not installed on a repo, the function logs an error per
+event and posts nothing; the pipeline is unaffected. Its own app is needed because CodePipeline has
+no GitHub reporting, CodeBuild's covers only webhook builds (and posts its result under its default
+name, not a custom one), and the CodeConnections app's token cannot be obtained by a Lambda function
+(GetConnectionToken is an IAM permission, not an API). The KMS key costs $1 a month.
+`commit_statuses=False` leaves the reporter out.
 
 ## Approvals and notifications
 
@@ -521,8 +527,8 @@ reporter out.
 ## This repo's own CI
 
 `ci_app.py` deploys the library's own `PullRequestChecks` for this repo, with a
-`CommitStatusReporter`. Every PR gets four commit statuses, `specter/<check>` (with the token
-secret in place) and CodeBuild's own:
+`CommitStatusReporter`. Every PR gets four commit statuses, `specter/<check>` (with the GitHub
+App set up) and CodeBuild's own:
 * `lint`: ruff over the whole repo;
 * `tests`: pytest, on Python+Node because the tests import `aws_cdk`, on EC2 (30 minutes): the
   suite synthesizes hundreds of pipelines and would come close to Lambda's 15-minute limit;

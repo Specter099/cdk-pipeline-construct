@@ -1579,12 +1579,12 @@ def assert_commit_statuses(
 ) -> None:
     """Results reach GitHub: an enabled rule sends the pipeline's execution and stage changes
     (and, with PR checks, their CodeBuild results) to the commit-status function, which knows the
-    repo and its token secret."""
+    repo and its GitHub App key."""
     functions = {
         k: r["Properties"]
         for k, r in template.find_resources("AWS::Lambda::Function").items()
         if r["Properties"].get("Handler") == "handler.handler"
-        and {"REPO", "TOKEN_SECRET", "PR_CHECKS"}
+        and {"REPO", "APP_KEY", "PR_CHECKS"}
         <= set(r["Properties"].get("Environment", {}).get("Variables", {}))
     }
     assert len(functions) == 1, "no commit-status function: deploy results would not reach GitHub"

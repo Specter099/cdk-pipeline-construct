@@ -14,13 +14,16 @@ cancelled or rejected at approval (see ``commit_status/handler.py``). For an age
 
     gh api repos/OWNER/REPO/commits/SHA/status   # combined state, and every context
 
-Set-up, once per account: a GitHub token that may write commit statuses, in Secrets Manager under
-``DEFAULT_TOKEN_SECRET`` (a fine-grained token with "Commit statuses: Read and write" on the repos,
-nothing else). Until the secret exists the function logs an error per event and posts nothing; the
-pipeline itself is unaffected.
+Set-up, once per account: a GitHub App with "Commit statuses: write" and "Pull requests: read",
+installed on the pipeline repos, whose private key is imported into a KMS signing key under the
+alias ``DEFAULT_APP_KEY`` and tagged ``GitHubAppId=<app id>``. ``scripts/create_status_app.py``
+does all of it in one run. The function can only ask KMS to sign; nobody can read the key back.
+Until the key exists (or the app is installed on the repo) the function logs an error per event and
+posts nothing; the pipeline itself is unaffected.
 
-Why a token: CodeBuild's built-in reporting covers only CodeBuild webhook builds, CodePipeline has
-none, and the CodeConnections token cannot be fetched by a Lambda function.
+Why an app of our own: CodeBuild's built-in reporting covers only CodeBuild webhook builds,
+CodePipeline has none, and the token of the CodeConnections app (AWS's own GitHub App) cannot be
+obtained by a Lambda function: GetConnectionToken is a permission, not an API.
 """
 
 from __future__ import annotations
@@ -35,12 +38,10 @@ from aws_cdk import aws_events_targets as targets
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_logs as logs
-from aws_cdk import aws_secretsmanager as secretsmanager
 from constructs import Construct
 
-#: The Secrets Manager secret (name) holding the GitHub token. One per account, shared by every
-#: pipeline in it. A plain token, or JSON ``{"token": "..."}``.
-DEFAULT_TOKEN_SECRET = "specter-pipeline/github-status-token"
+#: The KMS alias of the GitHub App's signing key. One per account, shared by every pipeline in it.
+DEFAULT_APP_KEY = "alias/specter-pipeline-github-status"
 
 HANDLER_DIR = Path(__file__).parent / "commit_status"
 
@@ -61,7 +62,7 @@ class CommitStatusReporter(Construct):
         *,
         repo: str,
         pipeline_name: str | None,
-        token_secret: str = DEFAULT_TOKEN_SECRET,
+        app_key: str = DEFAULT_APP_KEY,
         console_url: str | None = None,
         pr_checks: Mapping[str, str] | None = None,
     ) -> None:
@@ -78,7 +79,8 @@ class CommitStatusReporter(Construct):
             raise ValueError("nothing to report: give a pipeline_name, pr_checks or both")
         subject = pipeline_name or repo
 
-        secret = secretsmanager.Secret.from_secret_name_v2(self, "Token", token_secret)
+        if not app_key.startswith("alias/"):
+            raise ValueError(f"app_key must be a KMS alias (alias/...), got {app_key!r}")
         self.function = lambda_.Function(
             self,
             "Function",
@@ -93,7 +95,7 @@ class CommitStatusReporter(Construct):
             timeout=cdk.Duration.seconds(30),
             environment={
                 "REPO": repo,
-                "TOKEN_SECRET": token_secret,
+                "APP_KEY": app_key,
                 "CONSOLE_URL": console_url or "",
                 "PR_CHECKS": json.dumps(checks, sort_keys=True),
             },
@@ -104,7 +106,15 @@ class CommitStatusReporter(Construct):
                 removal_policy=cdk.RemovalPolicy.DESTROY,
             ),
         )
-        secret.grant_read(self.function)
+        # Sign with the app's key, and read its id from the key's tag: only the key behind the
+        # alias (whichever key that is after a rotation).
+        self.function.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["kms:Sign", "kms:DescribeKey", "kms:ListResourceTags"],
+                resources=[stack.format_arn(service="kms", resource="key", resource_name="*")],
+                conditions={"ForAnyValue:StringEquals": {"kms:ResourceAliases": [app_key]}},
+            )
+        )
         if checks:
             self.function.add_to_role_policy(
                 iam.PolicyStatement(

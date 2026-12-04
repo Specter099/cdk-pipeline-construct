@@ -8,7 +8,7 @@ import types
 import pytest
 from aws_cdk.assertions import Template
 
-from specter_pipeline import DEFAULT_TOKEN_SECRET
+from specter_pipeline import DEFAULT_APP_KEY
 from specter_pipeline.testing import assert_no_wildcard_resources
 
 sys.modules.setdefault("boto3", types.SimpleNamespace(client=lambda name: None))
@@ -43,10 +43,10 @@ def _rules(t: Template) -> list[dict]:
     return [r["Properties"]["EventPattern"] for r in t.find_resources("AWS::Events::Rule").values()]
 
 
-def test_function_knows_repo_secret_console_and_pr_checks(tpl):
+def test_function_knows_repo_app_key_console_and_pr_checks(tpl):
     env = _function(tpl)["Environment"]["Variables"]
     assert env["REPO"] == "Specter099/demo"
-    assert env["TOKEN_SECRET"] == DEFAULT_TOKEN_SECRET
+    assert env["APP_KEY"] == DEFAULT_APP_KEY
     assert env["CONSOLE_URL"] == "https://console.example.com"
     assert json.loads(env["PR_CHECKS"]) == {f"demo-pr-{g}": g for g in ("unit", "synth-check", "lint")}
 
@@ -69,7 +69,7 @@ def test_rules_cover_execution_stage_approval_and_pr_builds(tpl):
     )
 
 
-def test_reporter_reads_only_its_pipeline_its_builds_and_the_secret(tpl):
+def test_reporter_reads_only_its_pipeline_its_builds_and_signs_with_the_app_key(tpl):
     assert_no_wildcard_resources(tpl)
     statements = [
         st
@@ -79,14 +79,17 @@ def test_reporter_reads_only_its_pipeline_its_builds_and_the_secret(tpl):
     ]
     actions = {a for st in statements for a in (st["Action"] if isinstance(st["Action"], list) else [st["Action"]])}
     assert actions == {
-        "secretsmanager:GetSecretValue",
-        "secretsmanager:DescribeSecret",
+        "kms:Sign",
+        "kms:DescribeKey",
+        "kms:ListResourceTags",
         "codepipeline:GetPipelineExecution",
         "codepipeline:ListActionExecutions",
         "codebuild:BatchGetBuilds",
     }
     text = json.dumps(statements)
-    assert ":000000000000:demo-pipeline\"" in text and f"secret:{DEFAULT_TOKEN_SECRET}-??????" in text
+    assert ":000000000000:demo-pipeline\"" in text
+    (kms,) = [st for st in statements if "kms:Sign" in st["Action"]]
+    assert kms["Condition"] == {"ForAnyValue:StringEquals": {"kms:ResourceAliases": [DEFAULT_APP_KEY]}}
 
 
 def test_pr_checks_report_under_codebuilds_own_name(tpl):
@@ -130,9 +133,11 @@ def test_console_url_must_be_https():
         build(console_url="http://console.example.com")
 
 
-def test_a_custom_secret_name():
-    t = build(status_token_secret="other/token")
-    assert _function(t)["Environment"]["Variables"]["TOKEN_SECRET"] == "other/token"
+def test_a_custom_app_key():
+    t = build(status_app_key="alias/other")
+    assert _function(t)["Environment"]["Variables"]["APP_KEY"] == "alias/other"
+    with pytest.raises(ValueError, match="alias"):
+        build(status_app_key="arn:aws:kms:us-east-1:000000000000:key/x")
 
 
 # --- handler ----------------------------------------------------------------------------------
@@ -203,7 +208,7 @@ def gh(monkeypatch):
     monkeypatch.setattr(h, "_github_token", lambda: "t")
     monkeypatch.setattr(h, "_client", lambda name: {"codepipeline": pipeline, "codebuild": builds}[name])
     monkeypatch.setenv("REPO", "Specter099/demo")
-    monkeypatch.setenv("TOKEN_SECRET", "s")
+    monkeypatch.setenv("APP_KEY", "alias/k")
     monkeypatch.setenv("CONSOLE_URL", "https://console.example.com")
     monkeypatch.setenv("PR_CHECKS", json.dumps({"demo-pr-lint": "lint"}))
     fake.pipeline, fake.builds = pipeline, builds
@@ -389,21 +394,128 @@ def test_builds_of_other_projects_are_ignored(gh):
     assert gh.posts == []
 
 
-def test_no_secret_means_no_statuses_and_no_retry(monkeypatch):
-    class Missing(Exception):
+class FakeKms:
+    class NotFoundException(Exception):
         pass
 
-    class Secrets:
-        exceptions = types.SimpleNamespace(ResourceNotFoundException=Missing)
+    exceptions = types.SimpleNamespace(NotFoundException=NotFoundException)
 
-        def get_secret_value(self, SecretId):
-            raise Missing
+    def __init__(self, exists=True, tagged=True):
+        self.exists, self.tagged, self.signed = exists, tagged, []
 
+    def describe_key(self, KeyId):
+        if not self.exists:
+            raise self.NotFoundException
+        return {"KeyMetadata": {"KeyId": "k-1"}}
+
+    def list_resource_tags(self, KeyId):
+        return {"Tags": [{"TagKey": "GitHubAppId", "TagValue": "4242"}] if self.tagged else []}
+
+    def sign(self, KeyId, Message, MessageType, SigningAlgorithm):
+        assert (KeyId, MessageType, SigningAlgorithm) == ("alias/k", "RAW", "RSASSA_PKCS1_V1_5_SHA_256")
+        self.signed.append(Message)
+        return {"Signature": b"sig"}
+
+
+@pytest.fixture
+def app(monkeypatch):
+    kms = FakeKms()
+    monkeypatch.setattr(h, "_client", lambda name: kms)
+    monkeypatch.setattr(h, "_app_id", None)
     monkeypatch.setattr(h, "_token", None)
-    monkeypatch.setattr(h, "_client", lambda name: Secrets())
-    monkeypatch.setenv("TOKEN_SECRET", "s")
+    monkeypatch.setenv("APP_KEY", "alias/k")
+    monkeypatch.setenv("REPO", "Specter099/demo")
+    return kms
+
+
+def _decode(part: str) -> dict:
+    import base64
+
+    return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+
+
+def test_the_app_jwt_is_signed_by_kms_with_the_tagged_app_id(app):
+    jwt = h.app_jwt(now=1_000_000)
+    header, claims, signature = jwt.split(".")
+    assert _decode(header) == {"alg": "RS256", "typ": "JWT"}
+    assert _decode(claims) == {"iat": 999_940, "exp": 1_000_540, "iss": "4242"}
+    assert app.signed == [f"{header}.{claims}".encode()] and signature == "c2ln"
+
+
+def test_the_installation_token_is_for_this_repo_and_statuses_only_and_cached(app, monkeypatch):
+    calls = []
+
+    def request(method, path, auth, body=None):
+        calls.append((method, path, body))
+        if path == "/repos/Specter099/demo/installation":
+            return {"id": 7}
+        return {"token": "ghs_x"}
+
+    monkeypatch.setattr(h, "_request", request)
+    assert h._github_token() == "ghs_x"
+    assert h._github_token() == "ghs_x"
+    assert calls == [
+        ("GET", "/repos/Specter099/demo/installation", None),
+        (
+            "POST",
+            "/app/installations/7/access_tokens",
+            {"repositories": ["demo"], "permissions": {"statuses": "write", "pull_requests": "read"}},
+        ),
+    ]
+
+
+@pytest.mark.parametrize("kms", [FakeKms(exists=False), FakeKms(tagged=False)])
+def test_no_app_key_means_no_statuses_and_no_retry(app, monkeypatch, kms):
+    monkeypatch.setattr(h, "_client", lambda name: kms)
+    monkeypatch.setattr(h, "github", lambda *a, **k: pytest.fail("posted without an app"))
     h.handler(pipeline_event("STARTED"))  # returns quietly
 
+
+def test_an_app_not_installed_on_the_repo_is_not_set_up(app, monkeypatch):
+    import urllib.error
+
+    def request(method, path, auth, body=None):
+        raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(h, "_request", request)
+    with pytest.raises(h.NotSetUp, match="not installed on Specter099/demo"):
+        h._github_token()
+
+
+def test_the_setup_script_wraps_the_key_the_way_kms_unwraps_it():
+    """RSA_AES_KEY_WRAP_SHA_256: RSA-OAEP(SHA-256) of an AES key, then AES-KWP of the PKCS#8 key."""
+    pytest.importorskip("cryptography")
+    import importlib.util
+    import pathlib
+
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    from cryptography.hazmat.primitives.keywrap import aes_key_unwrap_with_padding
+
+    path = pathlib.Path(__file__).parent.parent / "scripts" / "create_status_app.py"
+    spec = importlib.util.spec_from_file_location("create_status_app", path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+
+    app_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = app_key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()
+    ).decode()  # GitHub hands out "BEGIN RSA PRIVATE KEY"
+    wrapping = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+    der = wrapping.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    blob = script.wrap_for_kms(pem, der)
+    aes = wrapping.decrypt(
+        blob[:512], padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+    )
+    material = aes_key_unwrap_with_padding(aes, blob[512:])
+    assert material == app_key.private_bytes(
+        serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+    manifest = script.manifest("n", "http://127.0.0.1:1/callback", "https://github.com/o")
+    assert manifest["default_permissions"] == {"statuses": "write", "pull_requests": "read"}
+    assert manifest["hook_attributes"]["active"] is False and manifest["public"] is False
 
 
 # --- contract ---------------------------------------------------------------------------------

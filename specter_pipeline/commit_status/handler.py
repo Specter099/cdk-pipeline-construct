@@ -21,15 +21,21 @@ Every status this function leaves pending ends in success, failure or error:
 Each description ends with ``[run <id>]`` (the first 8 characters of the execution or build id):
 that tag is how a later event knows which run a status belongs to.
 
+It posts as a GitHub App. The app's private key lives in KMS (imported, never readable): the
+function has KMS sign a 9-minute JWT, trades it for an installation token limited to this repo and
+to statuses (write) and pull requests (read), and keeps that token for 50 minutes.
+
 Only the Python standard library and boto3 (in the Lambda runtime).
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -60,7 +66,19 @@ UNFINISHED = {
 }
 
 _clients: dict[str, Any] = {}
-_token: str | None = None
+#: The installation token and when to stop using it (epoch seconds).
+_token: tuple[str, float] | None = None
+#: The app's id, from the signing key's tag.
+_app_id: str | None = None
+
+#: Tag on the KMS key that holds the GitHub App's id.
+APP_ID_TAG = "GitHubAppId"
+#: What the installation token may do: post statuses, and find a PR's head commit.
+TOKEN_PERMISSIONS = {"statuses": "write", "pull_requests": "read"}
+
+
+class NotSetUp(Exception):
+    """The GitHub App's key is not in KMS yet: nothing to post with, and a retry will not help."""
 
 
 def _client(name: str) -> Any:
@@ -69,40 +87,88 @@ def _client(name: str) -> Any:
     return _clients[name]
 
 
-# --- GitHub -----------------------------------------------------------------------------------
+# --- GitHub App auth: a KMS-signed JWT, exchanged for a short-lived installation token -------
 
 
-def _github_token() -> str:
-    global _token
-    if _token is None:
-        value = _client("secretsmanager").get_secret_value(SecretId=os.environ["TOKEN_SECRET"])[
-            "SecretString"
-        ].strip()
-        # A plain token, or JSON with a "token" key.
-        if value.startswith("{"):
-            value = json.loads(value)["token"]
-        _token = value
-    return _token
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
-def github(method: str, path: str, body: dict | None = None) -> Any:
+def app_jwt(now: float | None = None) -> str:
+    """A 9-minute JWT for the app, signed by KMS: the private key never leaves KMS."""
+    global _app_id
+    kms = _client("kms")
+    key = os.environ["APP_KEY"]  # alias/...
+    if _app_id is None:
+        try:
+            key_id = kms.describe_key(KeyId=key)["KeyMetadata"]["KeyId"]
+        except kms.exceptions.NotFoundException as e:
+            raise NotSetUp(f"{key} does not exist") from e
+        tags = {t["TagKey"]: t["TagValue"] for t in kms.list_resource_tags(KeyId=key_id)["Tags"]}
+        if APP_ID_TAG not in tags:
+            raise NotSetUp(f"{key} has no {APP_ID_TAG} tag")
+        _app_id = tags[APP_ID_TAG]
+    now = int(time.time() if now is None else now)
+    header = _b64(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    # iat a minute early for clock drift; GitHub allows at most 10 minutes.
+    claims = {"iat": now - 60, "exp": now + 540, "iss": _app_id}
+    payload = _b64(json.dumps(claims, separators=(",", ":")).encode())
+    signing_input = f"{header}.{payload}".encode()
+    signature = kms.sign(
+        KeyId=key,
+        Message=signing_input,
+        MessageType="RAW",
+        SigningAlgorithm="RSASSA_PKCS1_V1_5_SHA_256",
+    )["Signature"]
+    return f"{header}.{payload}.{_b64(signature)}"
+
+
+def _request(method: str, path: str, auth: str, body: dict | None = None) -> Any:
     request = urllib.request.Request(
         f"{GITHUB_API}{path}",
         method=method,
         data=json.dumps(body).encode() if body is not None else None,
         headers={
             "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {_github_token()}",
+            "Authorization": f"Bearer {auth}",
             "User-Agent": "specter-pipeline-status",
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
+    with urllib.request.urlopen(request, timeout=10) as response:  # nosec B310 (fixed https host)
+        return json.loads(response.read() or b"null")
+
+
+def _github_token() -> str:
+    """An installation token for this repo only, with only TOKEN_PERMISSIONS (one hour; renewed
+    after 50 minutes)."""
+    global _token
+    if _token is not None and time.time() < _token[1]:
+        return _token[0]
+    jwt = app_jwt()
+    repo = os.environ["REPO"]
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:  # nosec B310 (fixed https host)
-            return json.loads(response.read() or b"null")
+        installation = _request("GET", f"/repos/{repo}/installation", jwt)
     except urllib.error.HTTPError as e:
-        # 4xx will not get better on retry (bad token, no access): log and drop. 5xx: raise, so
-        # Lambda's async retry tries again.
+        if e.code == 404:
+            raise NotSetUp(f"the GitHub App is not installed on {repo}") from e
+        raise
+    token = _request(
+        "POST",
+        f"/app/installations/{installation['id']}/access_tokens",
+        jwt,
+        {"repositories": [repo.partition("/")[2]], "permissions": TOKEN_PERMISSIONS},
+    )["token"]
+    _token = (token, time.time() + 50 * 60)
+    return token
+
+
+def github(method: str, path: str, body: dict | None = None) -> Any:
+    try:
+        return _request(method, path, _github_token(), body)
+    except urllib.error.HTTPError as e:
+        # 4xx will not get better on retry (no access, bad request): log and drop. 5xx: raise,
+        # so Lambda's async retry tries again.
         detail = e.read()[:300]
         if 400 <= e.code < 500:
             LOG.error("GitHub %s %s: %s %s", method, path, e.code, detail)
@@ -363,9 +429,8 @@ def handler(event: dict, _context: object = None) -> None:
     LOG.info("%s %s", event.get("detail-type"), json.dumps(event.get("detail", {}))[:500])
     try:
         _github_token()
-    except _client("secretsmanager").exceptions.ResourceNotFoundException:
-        # Not set up yet: nothing to report with, and retrying will not change that.
-        LOG.error("secret %s does not exist: no commit statuses are posted", os.environ["TOKEN_SECRET"])
+    except NotSetUp as e:
+        LOG.error("not set up, no commit statuses are posted: %s", e)
         return
     if event.get("source") == "aws.codebuild":
         on_build(event)

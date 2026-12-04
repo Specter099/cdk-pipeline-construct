@@ -2,7 +2,7 @@
 
 Every pull request to Specter099/cdk-pipeline-construct gets a commit status per check, from the
 same webhook path that consuming repos use: ``specter/<check>`` from ``CommitStatusReporter`` (with
-the token secret in place) and CodeBuild's own. Nothing here deploys anything, and the PR-check roles
+the GitHub App set up) and CodeBuild's own. Nothing here deploys anything, and the PR-check roles
 hold only CloudWatch Logs and the GitHub connection token.
 
 The ``ec2-smoke`` check doubles as the live test of EC2 compute: on the Amazon Linux 2023 standard

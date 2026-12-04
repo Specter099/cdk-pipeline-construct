@@ -512,15 +512,41 @@ name, not a custom one), and the CodeConnections app's token cannot be obtained 
 ## Approvals and notifications
 
 * The pipeline's notification topic receives failed executions and, when `require_approval` is on,
-  "manual approval needed".
+  "manual approval needed", as plain-text emails (`readable_emails`, on by default). Each one says
+  which pipeline and stage, what happened (the failed action and its error, or the Terraform plan
+  summaries for an approval), the commit SHA and message with a link to it, when in
+  `email_time_zone` (default `America/New_York`), when an approval expires, and a link to
+  `console_url` (or the run in the AWS console):
+
+  ```text
+  Subject: [demo-pipeline] FAILED at Gates: 1a2b3c4 Fix the login redirect
+
+  demo-pipeline failed in the Gates stage.
+
+  Pipeline: demo-pipeline
+  Stage:    Gates
+  Result:   FAILED
+  Why:      unit failed: Build terminated with state: FAILED
+  Commit:   1a2b3c4  Fix the login redirect
+            https://github.com/OWNER/demo/commit/1a2b3c4...
+  When:     Fri Dec 4, 2026 9:46 AM EST
+  Run:      11111111
+
+  Details: https://<console>/#pipeline/demo-pipeline
+  ```
+
+  A small function (`PipelineEmails`, `specter_pipeline/pipeline_email/notify.py`) writes them from
+  the CodePipeline events and publishes them to the topic, so existing subscriptions keep working.
+  `readable_emails=False` brings back the CodeStar notification rule, whose emails are raw JSON but
+  which AWS Chatbot can read.
 * The approval carries the commit ID and message, and its review link opens that commit on GitHub.
   Check them before approving: an older execution can be waiting ahead of a newer one.
 * An unanswered approval expires after 48 hours, which fails the execution. Change it with
   `approval_timeout=cdk.Duration.hours(...)` (5 to 86400 minutes).
 * `notification_emails` subscribes addresses to the pipeline's own topic. To share one topic across
   pipelines, pass `notification_topic=` instead. For an imported topic (`Topic.from_topic_arn`) CDK
-  cannot edit the policy, so it must already allow `codestar-notifications.amazonaws.com` (and
-  `events.amazonaws.com` with `drift_schedule`) to `sns:Publish`.
+  cannot edit the policy, so with `drift_schedule` it must already allow `events.amazonaws.com`
+  (and with `readable_emails=False`, `codestar-notifications.amazonaws.com`) to `sns:Publish`.
 * Opening a closed deploy stage releases whatever is parked in front of it, which may be an old
   commit. Before turning `deploy_enabled` on, stop that execution.
 

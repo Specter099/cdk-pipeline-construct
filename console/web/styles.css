@@ -193,6 +193,11 @@ a.card:hover { text-decoration: none; transform: translateY(-1px); border-color:
 .alert .commit { color: var(--fg); }
 .alert.warn { background: var(--wait-bg); color: var(--wait); border-color: color-mix(in srgb, var(--wait) 35%, transparent); }
 
+/* Terraform plan lines on the approval card */
+.plans { margin: 14px 0 4px; padding: 10px 12px; border-radius: 12px; background: var(--card-2); border: 1px solid var(--line); }
+.plans ul { list-style: none; margin: 6px 0 0; padding: 0; }
+.plans li { padding: 2px 0; overflow-wrap: anywhere; }
+
 /* --- buttons and the decision panel --------------------------------------- */
 .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 16px; }
 .actions.single { grid-template-columns: 1fr; }

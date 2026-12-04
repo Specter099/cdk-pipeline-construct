@@ -103,6 +103,9 @@ function approval(pipeline, w) {
       w.expires && el("dt", {}, "Expires"), w.expires && el("dd", {}, `${until(w.expires)} (${when(w.expires)})`),
       el("dt", {}, "Live now"), el("dd", {}, pipeline.live ? commitLine(pipeline.live) : "nothing deployed yet"),
     ),
+    (w.plans || []).length > 0 && el("div", { class: "plans" },
+      el("div", { class: "eyebrow" }, "Terraform plan"),
+      el("ul", {}, ...w.plans.map((line) => el("li", { class: "mono small" }, line)))),
     newer,
   ];
 

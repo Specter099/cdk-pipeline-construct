@@ -134,6 +134,7 @@ def build_view(
             minutes = action.get("timeoutInMinutes") or DEFAULT_APPROVAL_MINUTES
             waiting.append(
                 {
+                    "plans": _plans(action_executions, execution_id),
                     "stage": stage_name,
                     "action": action["name"],
                     "execution": execution_id,
@@ -181,6 +182,18 @@ def build_view(
         "stages": stages,
         "history": _history(executions, repo),
     }
+
+
+def _plans(action_executions: Sequence[Mapping], execution_id: str | None) -> list[str]:
+    """What each Terraform plan of this run would change, from its TF_PLAN_SUMMARY variable."""
+    found = []
+    for a in action_executions:
+        if a.get("pipelineExecutionId") != execution_id:
+            continue
+        summary = ((a.get("output") or {}).get("outputVariables") or {}).get("TF_PLAN_SUMMARY")
+        if isinstance(summary, str) and summary:
+            found.append((a.get("actionName", ""), summary[:300]))
+    return [summary for _, summary in sorted(found)]
 
 
 def _headline(waiting: Sequence, stages: Sequence[Mapping]) -> str:

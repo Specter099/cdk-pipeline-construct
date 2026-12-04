@@ -78,6 +78,32 @@ def test_without_a_pr_number_the_link_goes_to_the_commit():
     assert model.commit_of(run, "o/r")["url"] == f"https://github.com/o/r/commit/{fx.OLD}"
 
 
+def test_the_waiting_approval_shows_what_each_terraform_plan_of_its_run_would_change():
+    def plan(execution, root, summary):
+        return {
+            "pipelineExecutionId": execution,
+            "stageName": "Build",
+            "actionName": f"Plan-{root}",
+            "status": "Succeeded",
+            "lastUpdateTime": fx.at(1),
+            "output": {"outputVariables": {"TF_PLAN_SUMMARY": summary, "TF_PLAN_SHA256": "x"}},
+        }
+
+    actions = [
+        *fx.ACTIONS,
+        plan("old", "net", "net: 0 to add, 1 to change, 0 to destroy (plan 1a2b)"),
+        plan("old", "app", "app: 3 to add, 0 to change, 0 to destroy (plan 3c4d)"),
+        plan("restart", "app", "app: a newer run's plan"),
+    ]
+    (waiting,) = view(actions=actions)["waiting"]
+    assert waiting["plans"] == [
+        "app: 3 to add, 0 to change, 0 to destroy (plan 3c4d)",
+        "net: 0 to add, 1 to change, 0 to destroy (plan 1a2b)",
+    ]
+    (waiting,) = view()["waiting"]
+    assert waiting["plans"] == []
+
+
 def test_live_is_the_last_successful_deploy_not_the_latest_execution():
     assert view()["live"]["sha"] == fx.OLD
     assert view(actions=[])["live"] is None

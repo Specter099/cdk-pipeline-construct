@@ -43,10 +43,13 @@ def commit_of(execution: Mapping, repo: str | None) -> dict | None:
     message = _message(revisions[0].get("revisionSummary") or "")
     number = pr_number(message)
     base = f"https://github.com/{repo}" if repo else None
+    title, _, body = message.partition("\n")
     return {
         "sha": sha,
         "short": sha[:7],
-        "title": message.split("\n", 1)[0],
+        "title": title,
+        "body": body.strip()[:2000],
+        "repo": repo,
         "pr": number,
         "url": None if base is None else f"{base}/pull/{number}" if number else f"{base}/commit/{sha}",
     }
@@ -72,6 +75,11 @@ def approval_actions(definition: Mapping) -> list[tuple[str, Mapping]]:
 
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
+
+
+def inbound_ids(stage_state: Mapping) -> list[str]:
+    """Runs held at a stage's entrance, waiting for it to free up."""
+    return _inbound(stage_state)
 
 
 def _inbound(stage_state: Mapping) -> list[str]:
@@ -132,8 +140,18 @@ def build_view(
             newer, unknown = newer_than(execution_id, c and c["sha"])
             since = latest.get("lastStatusChange")
             minutes = action.get("timeoutInMinutes") or DEFAULT_APPROVAL_MINUTES
+            queued = []
+            for queued_id in _inbound(stage):
+                qc = commit(queued_id)
+                if qc and qc["sha"] != (c and c["sha"]):
+                    queued.append(
+                        {**qc, "execution": queued_id, "plans": _plans(action_executions, queued_id)}
+                    )
             waiting.append(
                 {
+                    # runs of other commits held at this stage's entrance: next in line once
+                    # this approval is answered (SUPERSEDED mode keeps only the newest)
+                    "queued": queued,
                     "plans": _plans(action_executions, execution_id),
                     "stage": stage_name,
                     "action": action["name"],

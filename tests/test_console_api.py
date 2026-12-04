@@ -40,6 +40,21 @@ def test_the_waiting_approval_names_its_commit_and_the_newer_one_behind_it():
     assert waiting["newerUnknown"] is False
 
 
+def test_the_waiting_approval_lists_the_newer_run_queued_at_its_stage_with_its_plan():
+    plan = {
+        "pipelineExecutionId": "restart",
+        "stageName": "Build",
+        "actionName": "Plan-app",
+        "status": "Succeeded",
+        "lastUpdateTime": fx.at(27),
+        "output": {"outputVariables": {"TF_PLAN_SUMMARY": "app: 1 to add"}},
+    }
+    (waiting,) = view(actions=[*fx.ACTIONS, plan])["waiting"]
+    (queued,) = waiting["queued"]
+    assert (queued["sha"], queued["execution"], queued["plans"]) == (fx.NEW, "restart", ["app: 1 to add"])
+    assert waiting["commit"]["body"] == "body"
+
+
 def test_the_newest_commit_waiting_has_nothing_newer():
     (waiting,) = view(state=fx.state(waiting="restart"))["waiting"]
     assert waiting["commit"]["pr"] == 13

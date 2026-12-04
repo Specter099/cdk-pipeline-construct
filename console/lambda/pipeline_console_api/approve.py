@@ -27,7 +27,9 @@ log = logging.getLogger(__name__)
 _NAME = re.compile(r"^[A-Za-z0-9.@_-]{1,100}$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _IDENTITY = re.compile(r"[^\w+=,.@-]", re.ASCII)
-DECISIONS = ("Approved", "Rejected")
+DECISIONS = ("Approved", "Rejected", "ApproveLatest")
+#: how long "approve latest" waits for the newest run to reach the approval after skipping the old
+LATEST_WAIT_SECONDS = 16
 MAX_COMMENT = 300
 
 _clients: dict[str, object] = {}
@@ -62,7 +64,12 @@ def parse(body: str | None) -> dict:
     if not isinstance(data.get("sha"), str) or not _SHA.match(data["sha"]):
         raise Refused(400, "bad-request", "sha must be the full 40-character commit id.")
     if data.get("decision") not in DECISIONS:
-        raise Refused(400, "bad-request", "decision must be Approved or Rejected.")
+        raise Refused(400, "bad-request", "decision must be Approved, Rejected or ApproveLatest.")
+    latest = data.get("latest", "")
+    if data["decision"] == "ApproveLatest" and (
+        not isinstance(latest, str) or not _SHA.match(latest) or latest not in data.get("newerShown", [])
+    ):
+        raise Refused(400, "bad-request", "latest must be one of the newer commits shown.")
     comment = data.get("comment", "")
     if not isinstance(comment, str) or len(comment) > MAX_COMMENT:
         raise Refused(400, "bad-request", f"comment must be text of at most {MAX_COMMENT} characters.")
@@ -87,6 +94,7 @@ def parse(body: str | None) -> dict:
         "comment": comment,
         "newerShown": set(shown),
         "confirm": confirm.strip().lower(),
+        "latest": latest if data["decision"] == "ApproveLatest" else "",
     }
 
 
@@ -184,6 +192,73 @@ def decide(request: dict, token: str, commit: dict, who: str, role_arn: str, sts
     return summary
 
 
+def queued_latest(client, request: dict) -> str:
+    """The run of the newest commit, held at this stage's entrance. Refuses anything else.
+
+    "Approve latest" must deploy exactly the newest commit the page showed, and only one that is
+    already next in line: never one still building, which could still fail its checks.
+    """
+    name, repo = request["pipeline"], None
+    state = client.get_pipeline_state(name=name)
+    (stage,) = [s for s in state["stageStates"] if s["stageName"] == request["stage"]] or [{}]
+    listed = client.list_pipeline_executions(pipelineName=name, maxResults=30)[
+        "pipelineExecutionSummaries"
+    ]
+    repo = model.repo_of(client.get_pipeline(name=name)["pipeline"])
+    newest = max(
+        (e for e in listed if (c := model.commit_of(e, repo)) and c["sha"] != request["sha"]),
+        key=lambda e: e["startTime"],
+        default=None,
+    )
+    if newest is None or model.commit_of(newest, repo)["sha"] != request["latest"]:
+        raise Refused(409, "changed", "The newest commit is not the one shown. Look again.")
+    for queued_id in model.inbound_ids(stage):
+        execution = client.get_pipeline_execution(pipelineName=name, pipelineExecutionId=queued_id)
+        queued = model.commit_of(execution["pipelineExecution"], repo)
+        if queued and queued["sha"] == request["latest"]:
+            return queued_id
+    raise Refused(
+        409, "not-ready",
+        f"{request['latest'][:7]} is still building, so it is not next in line yet. Wait for it, or skip the older one.",
+    )
+
+
+def approve_latest(client, request: dict, who: str, role_arn: str, sts, make_client, sleep, record) -> dict:
+    """Skip the waiting older run, then approve the newest once it reaches the approval."""
+    target = queued_latest(client, request)
+    skip = {**request, "decision": "Rejected", "comment": f"skipped for newer {request['latest'][:7]}"}
+    token, commit = fresh_token(client, skip)
+    skipped = decide(skip, token, commit, who, role_arn, sts, make_client)
+    record(skip, "rejected", skipped)
+    approve = {
+        **request,
+        "decision": "Approved",
+        "execution": target,
+        "sha": request["latest"],
+        "confirm": "",
+        "newerShown": request["newerShown"] - {request["latest"]},
+    }
+    deadline = time.monotonic() + LATEST_WAIT_SECONDS
+    while True:
+        try:
+            token, commit = fresh_token(client, approve)
+            break
+        except Refused as refused:
+            # "changed" while the newest run is still entering the approval
+            if refused.code != "changed" or time.monotonic() > deadline:
+                return {
+                    "decision": "Skipped",
+                    "summary": skipped,
+                    "pending": request["latest"][:7],
+                    "message": f"Skipped the older run. {request['latest'][:7]} is now next: "
+                    f"approve it when it shows as waiting.",
+                }
+            sleep(2)
+    summary = decide(approve, token, commit, who, role_arn, sts, make_client)
+    record(approve, "approved", summary)
+    return {"decision": "Approved", "summary": summary, "skipped": skipped}
+
+
 def _codepipeline_with(credentials: dict):
     import boto3
 
@@ -235,8 +310,16 @@ def handler(event: dict, context: object, clients: dict | None = None) -> dict:
         signed_in = int(claims.get("auth_time", 0) or 0)
         if time.time() - signed_in > int(os.environ["FRESH_SIGN_IN_SECONDS"]):
             raise Refused(401, "sign-in-again", "Sign in again to confirm it is you.")
+        role_arn = os.environ["APPROVER_ROLE_ARN"]
+        if request["decision"] == "ApproveLatest":
+            result = approve_latest(
+                codepipeline, request, who, role_arn, sts, make_client,
+                clients.get("sleep") or time.sleep,
+                lambda req, outcome, detail: audit(dynamodb, who, req, outcome, detail),
+            )
+            return response(200, result)
         token, commit = fresh_token(codepipeline, request)
-        summary = decide(request, token, commit, who, os.environ["APPROVER_ROLE_ARN"], sts, make_client)
+        summary = decide(request, token, commit, who, role_arn, sts, make_client)
     except Refused as refused:
         audit(dynamodb, who, request, f"refused:{refused.code}", refused.message)
         return response(refused.status, {"error": refused.message, "code": refused.code, **refused.extra})

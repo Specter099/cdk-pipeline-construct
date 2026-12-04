@@ -286,3 +286,34 @@ textarea { min-height: 72px; resize: vertical; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before { animation: none !important; transition: none !important; }
 }
+
+/* --- the approval stack: every commit in line, newest first ------------------------------------ */
+.ask { font-size: 1.25rem; margin: 10px 0 6px; }
+.explain {
+  margin: 8px 0 12px; padding: 12px 14px; border-radius: 12px; font-size: .92rem; line-height: 1.45;
+  background: var(--run-bg); border: 1px solid color-mix(in srgb, var(--run) 35%, transparent);
+}
+.explain strong { color: var(--fg); }
+.explain.warn { background: var(--wait-bg); border-color: color-mix(in srgb, var(--wait) 35%, transparent); }
+.stack { display: grid; gap: 10px; margin: 12px 0; }
+.stack-item {
+  padding: 12px 14px; border-radius: 12px; background: var(--card-2); border: 1px solid var(--line);
+}
+.stack-item.newest { border-color: color-mix(in srgb, var(--ok) 55%, var(--line)); box-shadow: 0 0 24px color-mix(in srgb, var(--ok) 12%, transparent); }
+.stack-item.building { border-style: dashed; }
+.stack-item.waiting { opacity: .92; }
+.stack-item .commit-title { margin: 8px 0; }
+.sha-chip { font: 800 1.35rem/1.1 var(--mono); letter-spacing: .02em; }
+.stack-item.newest .sha-chip { color: var(--ok); }
+.stack-item.waiting .sha-chip { color: var(--wait); }
+.tag { font-size: .7rem; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; padding: 3px 9px; border-radius: 999px; background: var(--card); color: var(--mut); }
+.tag.newest { color: var(--ok); background: var(--ok-bg); }
+.tag.waiting { color: var(--wait); background: var(--wait-bg); }
+.tag.building { color: var(--run); background: var(--run-bg); }
+.links { display: flex; flex-wrap: wrap; gap: 6px; }
+.message { margin-top: 8px; font-size: .88rem; }
+.message summary { cursor: pointer; color: var(--mut); }
+.message pre { white-space: pre-wrap; overflow-wrap: anywhere; font: .82rem/1.45 var(--mono); margin: 8px 0 0; color: var(--mut); }
+.choices { display: grid; gap: 10px; margin-top: 16px; grid-template-columns: 1fr 1fr; }
+.choices .big { grid-column: 1 / -1; min-height: 56px; font-size: 1.05rem; }
+.choices button:only-child { grid-column: 1 / -1; }

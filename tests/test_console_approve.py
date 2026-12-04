@@ -247,3 +247,76 @@ def test_without_the_group_nothing_is_read_or_recorded():
 )
 def test_source_identity_is_made_safe_for_sts(raw, expected):
     assert approve.identity({"username": raw}) == expected
+
+
+# --- approve latest: skip the older run, approve the newest -----------------------------------
+
+
+class Flipping(Approver):
+    """Rejecting the waiting run lets the queued newest run reach the approval."""
+
+    def __init__(self, pipelines, arrives=True):
+        super().__init__()
+        self.pipelines, self.arrives = pipelines, arrives
+
+    def put_approval_result(self, **kwargs):
+        super().put_approval_result(**kwargs)
+        if kwargs["result"]["status"] == "Rejected" and self.arrives:
+            self.pipelines.waiting = "restart"
+
+
+def latest(**changes):
+    return request(**{"decision": "ApproveLatest", "comment": "", "latest": fx.NEW, **changes})
+
+
+def call_latest(body=None, pipelines=None, arrives=True):
+    pipelines = pipelines or Pipelines()
+    return call(body or latest(), pipelines=pipelines, approver=Flipping(pipelines, arrives))
+
+
+def test_approve_latest_skips_the_old_run_then_approves_the_newest():
+    status, body, world = call_latest()
+    assert status == 200, body
+    assert body["decision"] == "Approved"
+    first, second = world["approver"].decisions
+    assert first["result"]["status"] == "Rejected"
+    assert first["result"]["summary"] == f"via pipeline-console by pat for {fx.OLD[:7]}: skipped for newer {fx.NEW[:7]}"
+    assert second["result"]["status"] == "Approved"
+    assert second["result"]["summary"] == f"via pipeline-console by pat for {fx.NEW[:7]}"
+    assert [i["outcome"] for i in world["dynamodb"].items] == ["rejected", "approved"]
+    assert [i["execution"] for i in world["dynamodb"].items] == ["old", "restart"]
+    assert fx.TOKEN not in json.dumps(body)
+
+
+def test_when_the_newest_is_slow_to_arrive_only_the_skip_happens(monkeypatch):
+    monkeypatch.setattr(approve, "LATEST_WAIT_SECONDS", 0)
+    status, body, world = call_latest(arrives=False)
+    assert (status, body["decision"], body["pending"]) == (200, "Skipped", fx.NEW[:7])
+    (only,) = world["approver"].decisions
+    assert only["result"]["status"] == "Rejected"
+    assert [i["outcome"] for i in world["dynamodb"].items] == ["rejected"]
+
+
+def test_approve_latest_refuses_a_newest_that_is_still_building():
+    class Building(Pipelines):
+        def get_pipeline_state(self, name):
+            state = super().get_pipeline_state(name)
+            state["stageStates"][1]["inboundExecutions"] = []
+            return state
+
+    status, body, world = call_latest(pipelines=Building())
+    assert (status, body["code"]) == (409, "not-ready")
+    assert world["approver"].decisions == []
+
+
+def test_approve_latest_refuses_when_the_named_commit_is_not_the_newest():
+    other = "c" * 40
+    status, body, world = call_latest(body=latest(latest=other, newerShown=[fx.NEW, other]))
+    assert (status, body["code"]) == (409, "changed")
+    assert world["approver"].decisions == []
+
+
+def test_approve_latest_must_name_a_commit_the_page_showed():
+    status, body, world = call_latest(body=latest(newerShown=[]))
+    assert (status, body["code"]) == (400, "bad-request")
+    assert world["approver"].decisions == []

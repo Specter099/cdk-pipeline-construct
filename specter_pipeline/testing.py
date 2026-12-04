@@ -51,6 +51,10 @@ from .runtimes import (
 )
 from .terraform import (
     APPROVED_PLAN_ENV,
+    CHECK_PLAN_ENV,
+    PLAN_BUCKET_ENV,
+    PLAN_FILE,
+    PLAN_JSON,
     PLAN_SHA256_VAR,
     PLAN_SUMMARY_VAR,
     TerraformRoot,
@@ -916,21 +920,81 @@ def _state_targets(bucket_lid: str, props: dict, key: str | None) -> list[str]:
     return [b if key is None else f"{b}/{key}" for b in bases]
 
 
-def _state_bucket(template: Template, name: str | None) -> tuple[str, dict]:
-    """The state bucket: the construct's ``{repo}-tfstate`` prefix (lowercase, dots as hyphens),
-    or with no name the one ``*-tfstate`` bucket."""
-    want = artifact_bucket_purpose(name).removesuffix("-pipeline") + "-tfstate" if name else None
+def _tf_bucket(template: Template, name: str | None, suffix: str, what: str) -> tuple[str, dict]:
+    """The construct's ``{repo}<suffix>`` bucket (lowercase, dots as hyphens), or with no name the
+    one ``*<suffix>`` bucket."""
+    want = artifact_bucket_purpose(name).removesuffix("-pipeline") + suffix if name else None
     found = [
         (lid, r)
         for lid, r in template.find_resources("AWS::S3::Bucket").items()
         if (
             (r.get("Properties") or {}).get("BucketNamePrefix") == want
             if name
-            else str((r.get("Properties") or {}).get("BucketNamePrefix", "")).endswith("-tfstate")
+            else str((r.get("Properties") or {}).get("BucketNamePrefix", "")).endswith(suffix)
         )
     ]
-    assert len(found) == 1, f"expected one Terraform state bucket ({want or '*-tfstate'}), found {len(found)}"
+    assert len(found) == 1, f"expected one {what} ({want or '*' + suffix}), found {len(found)}"
     return found[0]
+
+
+def _state_bucket(template: Template, name: str | None) -> tuple[str, dict]:
+    """The state bucket: the construct's ``{repo}-tfstate`` prefix."""
+    return _tf_bucket(template, name, "-tfstate", "Terraform state bucket")
+
+
+def _plan_bucket(template: Template, name: str | None) -> tuple[str, dict]:
+    """The saved-plan bucket: the construct's ``{repo}-tfplan`` prefix."""
+    return _tf_bucket(template, name, "-tfplan", "Terraform plan bucket")
+
+
+def _assert_private_bucket(template: Template, lid: str, res: dict, what: str) -> None:
+    """Retained, account-regional, encrypted, all public access blocked, and a bucket policy
+    (or access point) that only denies, including a TLS-only deny on the bucket itself."""
+    props = res.get("Properties", {})
+    assert res.get("DeletionPolicy") == "Retain", f"{what} is not retained"
+    assert res.get("UpdateReplacePolicy") == "Retain", f"{what} is not retained on replacement"
+    assert props.get("BucketNamespace") == "account-regional", f"{what} is not account-regional"
+    assert props.get("BucketEncryption"), f"{what} is not encrypted"
+    block = props.get("PublicAccessBlockConfiguration", {})
+    for flag in ("BlockPublicAcls", "BlockPublicPolicy", "IgnorePublicAcls", "RestrictPublicBuckets"):
+        assert block.get(flag) in (True, "true"), f"{what} does not set {flag}"
+    others = {k for k in template.find_resources("AWS::S3::Bucket") if k != lid}
+    ctx = _Ctx(template)
+    tls_deny = False
+    for pol in template.find_resources("AWS::S3::BucketPolicy").values():
+        pp = pol.get("Properties", {})
+        bucket = pp.get("Bucket")
+        if isinstance(bucket, dict) and bucket.get("Ref") in others:
+            continue  # another bucket's policy
+        if isinstance(bucket, str) and not bucket.startswith(str(props.get("BucketNamePrefix"))):
+            continue  # an existing bucket named outright, which cannot be this bucket
+        # This bucket's, or one we cannot tie to a bucket: it may only deny.
+        ours = bucket == {"Ref": lid}
+        for st in _as_list(pp.get("PolicyDocument", {}).get("Statement", [])):
+            assert st.get("Effect") == "Deny", f"a policy that may apply to the {what} allows: {st}"
+            # only an exact deny of every action without TLS, on the bucket's own policy
+            covered = {_resource_text(r, ctx) for r in _as_list(st.get("Resource", []))}
+            tls_deny |= ours and (
+                st.get("Condition") in ({"Bool": {"aws:SecureTransport": "false"}},
+                                        {"Bool": {"aws:SecureTransport": False}})
+                and _as_list(st.get("Action")) in (["s3:*"], ["*"])
+                and st.get("Principal") in ({"AWS": "*"}, "*")
+                # the bucket and every object in it
+                and ("*" in covered or {f"<{lid}.Arn>", f"<{lid}.Arn>/*"} <= covered)
+            )
+    assert tls_deny, f"{what} has no TLS-only deny policy"
+    # An access point is a second door with its own policy: none may allow anything.
+    for ap_lid, ap in template.find_resources("AWS::S3::AccessPoint").items():
+        app = ap.get("Properties") or {}
+        target = app.get("Bucket")
+        if isinstance(target, dict) and target.get("Ref") in others:
+            continue
+        if isinstance(target, str) and not target.startswith(str(props.get("BucketNamePrefix"))):
+            continue
+        for st in _doc_statements(app.get("Policy", {"Statement": []})):
+            assert isinstance(st, dict) and st.get("Effect") == "Deny", (
+                f"access point {ap_lid} may open the {what}: {st}"
+            )
 
 
 def assert_state_bucket(template: Template, name: str) -> None:
@@ -938,14 +1002,8 @@ def assert_state_bucket(template: Template, name: str) -> None:
     retained, private, state never expired, and a bucket policy that only denies."""
     lid, res = _state_bucket(template, name)
     props = res.get("Properties", {})
-    assert res.get("DeletionPolicy") == "Retain", "state bucket is not retained"
-    assert res.get("UpdateReplacePolicy") == "Retain", "state bucket is not retained on replacement"
-    assert props.get("BucketNamespace") == "account-regional", "state bucket is not account-regional"
+    _assert_private_bucket(template, lid, res, "state bucket")
     assert props.get("VersioningConfiguration", {}).get("Status") == "Enabled", "state bucket is not versioned"
-    assert props.get("BucketEncryption"), "state bucket is not encrypted"
-    block = props.get("PublicAccessBlockConfiguration", {})
-    for flag in ("BlockPublicAcls", "BlockPublicPolicy", "IgnorePublicAcls", "RestrictPublicBuckets"):
-        assert block.get(flag) in (True, "true"), f"state bucket does not set {flag}"
     for rule in props.get("LifecycleConfiguration", {}).get("Rules", []):
         assert "ExpirationInDays" not in rule and "ExpirationDate" not in rule, (
             "a lifecycle rule expires current state"
@@ -957,43 +1015,20 @@ def assert_state_bucket(template: Template, name: str) -> None:
             assert days is None or int(days) >= 30, (
                 f"old state versions expire after {days} days; keep at least 30 for recovery"
             )
-    others = {k for k in template.find_resources("AWS::S3::Bucket") if k != lid}
-    ctx = _Ctx(template)
-    tls_deny = False
-    for pol in template.find_resources("AWS::S3::BucketPolicy").values():
-        pp = pol.get("Properties", {})
-        bucket = pp.get("Bucket")
-        if isinstance(bucket, dict) and bucket.get("Ref") in others:
-            continue  # another bucket's policy
-        if isinstance(bucket, str) and not bucket.startswith(str(props.get("BucketNamePrefix"))):
-            continue  # an existing bucket named outright, which cannot be the state bucket
-        # The state bucket's, or one we cannot tie to a bucket: it may only deny.
-        ours = bucket == {"Ref": lid}
-        for st in _as_list(pp.get("PolicyDocument", {}).get("Statement", [])):
-            assert st.get("Effect") == "Deny", f"a policy that may apply to the state bucket allows: {st}"
-            # only an exact deny of every action without TLS, on the state bucket's own policy
-            covered = {_resource_text(r, ctx) for r in _as_list(st.get("Resource", []))}
-            tls_deny |= ours and (
-                st.get("Condition") in ({"Bool": {"aws:SecureTransport": "false"}},
-                                        {"Bool": {"aws:SecureTransport": False}})
-                and _as_list(st.get("Action")) in (["s3:*"], ["*"])
-                and st.get("Principal") in ({"AWS": "*"}, "*")
-                # the bucket and every object in it
-                and ("*" in covered or {f"<{lid}.Arn>", f"<{lid}.Arn>/*"} <= covered)
-            )
-    assert tls_deny, "state bucket has no TLS-only deny policy"
-    # An access point is a second door with its own policy: none may allow anything.
-    for ap_lid, ap in template.find_resources("AWS::S3::AccessPoint").items():
-        app = ap.get("Properties") or {}
-        target = app.get("Bucket")
-        if isinstance(target, dict) and target.get("Ref") in others:
-            continue
-        if isinstance(target, str) and not target.startswith(str(props.get("BucketNamePrefix"))):
-            continue
-        for st in _doc_statements(app.get("Policy", {"Statement": []})):
-            assert isinstance(st, dict) and st.get("Effect") == "Deny", (
-                f"access point {ap_lid} may open the state bucket: {st}"
-            )
+
+
+def assert_plan_bucket(template: Template, name: str) -> None:
+    """The saved-plan bucket: private like the state bucket, and saved plans expire (they hold
+    sensitive values in clear text and are useless once no approval can wait for them)."""
+    lid, res = _plan_bucket(template, name)
+    _assert_private_bucket(template, lid, res, "plan bucket")
+    rules = res.get("Properties", {}).get("LifecycleConfiguration", {}).get("Rules", [])
+    expiring = [
+        r for r in rules
+        if r.get("Status", "Enabled") == "Enabled" and r.get("ExpirationInDays")
+        and not r.get("Prefix") and not r.get("TagFilters") and not r.get("ObjectSizeGreaterThan")
+    ]
+    assert expiring, "saved plans never expire: add a lifecycle rule on the whole plan bucket"
 
 
 def _env_of(template: Template, step: str) -> dict:
@@ -1026,8 +1061,10 @@ def assert_applies_plan(
     Other principals are read leniently (see ``_policy_principals``); managed policies attached
     by a literal ARN (e.g. AWS-managed ``AdministratorAccess``) cannot be read and are not counted.
 
-    Note the plan artifact itself (``tfplan``, ``tfplan.json``) carries the prior state and any
-    sensitive values in clear text, and the pipeline's artifact bucket is readable by every step.
+    The saved plan and its JSON carry the prior state and any sensitive values in clear text, so
+    they are not in the plan artifact (the artifact bucket is readable by every step): Plan writes
+    them to the plan bucket under ``<name>/<sha256>/``, and only this root's plan check and Deploy
+    may read them there, by the hash Plan exported.
     """
     gates = {a["Name"]: a for a in _stage(template, "Gates")["Actions"]}
     plan_name, check_name, deploy_name = (
@@ -1050,14 +1087,21 @@ def assert_applies_plan(
 
     deploys = {a["Name"]: a for a in _stage(template, "Deploy")["Actions"]}
     assert deploy_name in deploys, f"no {deploy_name} action in Deploy"
-    for name_, action_ in ((plan_name, gates[plan_name]), (check_name, check)):
-        assert not action_.get("Configuration", {}).get("EnvironmentVariables"), (
-            f"{name_} sets action-level environment variables"
-        )
+    assert not gates[plan_name].get("Configuration", {}).get("EnvironmentVariables"), (
+        f"{plan_name} sets action-level environment variables"
+    )
     # Deploy's one action-level variable is the hash Plan exported in this execution: it
     # applies no file but that one. Plan's namespace is what the approval names too.
     namespace = gates[plan_name].get("Namespace")
     assert namespace, f"{plan_name} exports no variables: Deploy cannot check the approved plan"
+    # The plan check's one action-level variable is that same hash: the JSON it fetches.
+    check_vars = check.get("Configuration", {}).get("EnvironmentVariables")
+    expected_check = [{"name": CHECK_PLAN_ENV, "type": "PLAINTEXT",
+                       "value": f"#{{{namespace}.{PLAN_SHA256_VAR}}}"}]
+    assert isinstance(check_vars, str) and json.loads(check_vars) == expected_check, (
+        f"{check_name} must get exactly {CHECK_PLAN_ENV} from {plan_name}'s {PLAN_SHA256_VAR}: "
+        f"{check_vars}"
+    )
     deploy_vars = deploys[deploy_name].get("Configuration", {}).get("EnvironmentVariables")
     expected_vars = [{"name": APPROVED_PLAN_ENV, "type": "PLAINTEXT",
                       "value": f"#{{{namespace}.{PLAN_SHA256_VAR}}}"}]
@@ -1116,18 +1160,23 @@ def assert_applies_plan(
     exact(check_name, [[*python_prelude(), f"pip install {TF_CHECKOV}",
                         *plan_check_commands(root, root.path)]])
 
-    # Environment: the root's env plus the state bucket, nothing else.
+    # Environment: the root's env plus the state and plan buckets, nothing else.
     bucket_lid, _ = _state_bucket(template, repo_name)
+    plan_lid, plan_bucket = _plan_bucket(template, repo_name)
     for step in (plan_name, deploy_name):
         env = _env_of(template, step)
         expected = {k: ("PLAINTEXT", v) for k, v in root.environment.items()}
         bucket = env.pop("TF_STATE_BUCKET", None)
         assert bucket is not None, f"{step} has no TF_STATE_BUCKET"
         assert bucket[1] == {"Ref": bucket_lid}, f"{step} points TF_STATE_BUCKET elsewhere"
+        plans_at = env.pop(PLAN_BUCKET_ENV, None)
+        assert plans_at is not None and plans_at[1] == {"Ref": plan_lid}, (
+            f"{step} does not point {PLAN_BUCKET_ENV} at the plan bucket"
+        )
         assert env == expected, f"{step} environment differs from the root's: {env}"
-    assert _env_of(template, check_name) == {"CI": ("PLAINTEXT", "true")}, (
-        f"{check_name} has environment variables besides CI=true"
-    )
+    assert _env_of(template, check_name) == {
+        "CI": ("PLAINTEXT", "true"), PLAN_BUCKET_ENV: ("PLAINTEXT", {"Ref": plan_lid}),
+    }, f"{check_name} has environment variables besides CI=true and {PLAN_BUCKET_ENV}"
 
     # IAM, as IAM evaluates it (case-insensitive actions, wildcards, literal or GetAtt ARNs).
     bucket_lid, bucket = _state_bucket(template, repo_name)
@@ -1181,6 +1230,36 @@ def assert_applies_plan(
         for pid in _principals_granting(template, action, targets):
             assert pid in allowed_, (
                 f"{_step_of_role(template, pid)} can {what} {root.name}'s Terraform state"
+            )
+
+    # The saved plan: written only by this root's Plan, read only by its plan check and Deploy,
+    # deleted by nobody (it expires). Concrete objects are the targets, as for the state.
+    plan_props = plan_bucket.get("Properties") or {}
+    some_plan = "0" * 64
+    saved = [_state_targets(plan_lid, plan_props, f"{root.name}/{some_plan}/{f}")
+             for f in (PLAN_FILE, PLAN_JSON)]
+    assert _grants(template, roles[plan_name], "s3:PutObject", saved), f"{plan_name} cannot save its plan"
+    for role in (roles[check_name], roles[deploy_name]):
+        assert _grants(template, role, "s3:GetObject", saved), (
+            f"{_step_of_role(template, role)} cannot read {root.name}'s saved plan"
+        )
+    for action, allowed_, what in (
+        # Plan may read back what it wrote (a broad read-only plan role is valid).
+        ("s3:GetObject", {roles[plan_name], roles[check_name], roles[deploy_name]}, "read"),
+        ("s3:GetObjectVersion", {roles[plan_name], roles[check_name], roles[deploy_name]}, "read"),
+        ("s3:PutObject", {roles[plan_name]}, "write"),
+        ("s3:DeleteObject", set(), "delete"),
+        ("s3:DeleteObjectVersion", set(), "delete"),
+    ):
+        for pid in _principals_granting(template, action, saved):
+            assert pid in allowed_, (
+                f"{_step_of_role(template, pid)} can {what} {root.name}'s saved plan ({action})"
+            )
+    the_plan_bucket = _state_targets(plan_lid, plan_props, None)
+    for action in _BUCKET_ADMIN:
+        for pid in _principals_granting(template, action, [the_plan_bucket]):
+            raise AssertionError(
+                f"{_step_of_role(template, pid)} can change the Terraform plan bucket ({action})"
             )
 
     # The root's provider secrets: readable by the Plan and Deploy of every root that declares
@@ -1755,6 +1834,7 @@ def assert_standard_contract(
             assert step in holders, f"{step} reads Secrets Manager secrets in its buildspec"
     if roots:
         assert_state_bucket(template, name)
+        assert_plan_bucket(template, name)
         assert_terraform_order(template, roots, deploy_stage)
         builds_once = False if builds_once is None else builds_once
     if builds_once is None:
@@ -1781,6 +1861,7 @@ __all__ = [
     "assert_lambda_compute",
     "assert_no_pipeline_triggers",
     "assert_no_wildcard_resources",
+    "assert_plan_bucket",
     "assert_pr_checks",
     "assert_pr_roles_least_privilege",
     "assert_restart_on_update",

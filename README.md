@@ -239,16 +239,18 @@ Deploy: Approve -> Deploy-main (EC2: terraform apply tfplan) -> post-deploy step
   root's backend block, such as a custom endpoint, `assume_role` or a profile, are code on main
   and are not second-guessed.
 * `Plan-<name>` runs `plan -out=tfplan` and saves `show -json` and a text rendering. It can read
-  state and hold the lock, but not write or delete state. Its output is the checkout plus the saved
-  plan.
-* `Gate-tf-plan-check-<name>` reads only the plan, with no access to the state bucket. It fails on
+  state and hold the lock, but not write or delete state. The saved plan and its JSON go to the
+  construct's plan bucket, `{repo}-tfplan-{account}-{region}-an`, under `<name>/<sha256>/`; its
+  output artifact is the checkout plus the text rendering only (see "Secrets in the plan").
+* `Gate-tf-plan-check-<name>` fetches the plan JSON by the hash Plan exported and reads only that,
+  with no access to the state bucket. It fails on
   any delete or replace unless `allow_destroy=True`, prints `forget` entries (from `removed`
   blocks) prominently, and runs Checkov's plan checks hardened as in the static gate. Reviewed
   inline `#checkov:skip=` comments apply here too: the checkout travels with the plan, and Checkov
   reads them from it (`--repo-root-for-plan-enrichment`).
-* `Deploy-<name>` belongs to the construct. Its only input is the plan artifact. It re-initialises
-  against the committed lock file and runs exactly `terraform apply tfplan`. Only this role can
-  write state.
+* `Deploy-<name>` belongs to the construct. Its only input is the plan artifact. It fetches the
+  saved plan by the approved hash, re-initialises against the committed lock file and runs exactly
+  `terraform apply tfplan`. Only this role can write state.
 * **The approval shows the plan.** `Plan-<name>` exports the saved plan's SHA-256 and a one-line
   summary, counted as Terraform's own `Plan:` line counts (a replace is one add and one destroy).
   The approval message, and so the approval email and the console, lists one line per root before
@@ -291,9 +293,16 @@ Deploy: Approve -> Deploy-main (EC2: terraform apply tfplan) -> post-deploy step
 
 **Operating notes.**
 * **Secrets in the plan:** the saved plan and `tfplan.json` contain the prior state and any
-  sensitive values in clear text, and the pipeline's artifact bucket is readable by every step.
-  Keep secrets out of Terraform variables where you can, for example by reading them at apply time
-  from Secrets Manager inside the resource that needs them.
+  sensitive values in clear text (a data source that reads a secret, a provider secret written
+  into a resource). So they never go into the pipeline's artifact bucket, which every step can
+  read. Plan writes them to the plan bucket (private, SSE-S3, retained, TLS only) under
+  `<name>/<sha256>/`; only that root's plan check and Deploy may read them, each by the hash Plan
+  exported through CodePipeline, which must be exactly 64 hex characters before it becomes part of
+  a key. Saved plans expire one day after the longest an approval can wait (`approval_timeout`,
+  default 48 hours, so 3 days). The artifact keeps `tfplan.txt`, Terraform's redacted rendering.
+  The contract (`assert_plan_bucket`, `assert_applies_plan`) checks all of this, and that no other
+  role in the template can read, write, delete or reconfigure saved plans. As before, keep secrets
+  out of Terraform variables where you can.
 * **Stale plans:** a plan is applied only against the state it was made from. If another run
   changes the state first (two releases close together), the later apply fails with "Saved plan
   is stale"; release again to plan afresh. Retrying the stage re-applies the same stale plan.

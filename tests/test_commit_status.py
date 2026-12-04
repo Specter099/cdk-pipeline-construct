@@ -272,6 +272,13 @@ def test_a_late_pending_does_not_undo_a_result(gh):
     assert gh.state()["specter/deploy/Build"] == "success"
 
 
+def test_a_late_stage_start_keeps_the_approval_wait(gh):
+    """Seen live: the approval's STARTED arrived 4 s before its stage's, which said "Running"."""
+    h.handler(approval_event("STARTED"))
+    h.handler(stage_event("Deploy", "STARTED"))
+    assert gh.description("specter/deploy/Deploy").startswith("Waiting for approval")
+
+
 def test_a_retry_goes_back_to_pending(gh):
     gh.pipeline.actions[RUN] = [action("Build", "Synth", "Failed")]
     h.handler(stage_event("Build", "FAILED"))

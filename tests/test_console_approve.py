@@ -1,0 +1,249 @@
+"""Approving and rejecting from the console (console/lambda/pipeline_console_api/approve.py).
+
+The fixture replays the pilot's mis-approval: the old commit waits while a newer one is queued.
+"""
+
+import json
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "console" / "lambda"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import console_fixtures as fx
+from pipeline_console_api import approve
+
+ORIGIN = "https://pipelines.example.com"
+
+
+class Pipelines(fx.FakeCodePipeline):
+    def __init__(self, waiting="old", status="InProgress"):
+        super().__init__()
+        self.waiting, self.status = waiting, status
+
+    def get_pipeline_state(self, name):
+        state = fx.state(waiting=self.waiting)
+        state["stageStates"][1]["actionStates"][0]["latestExecution"]["status"] = self.status
+        return state
+
+    def get_pipeline_execution(self, pipelineName, pipelineExecutionId):
+        (match,) = [e for e in fx.EXECUTIONS if e["pipelineExecutionId"] == pipelineExecutionId]
+        return {"pipelineExecution": match}
+
+
+class Approver:
+    def __init__(self, error=None):
+        self.decisions, self.error = [], error
+
+    def put_approval_result(self, **kwargs):
+        if self.error:
+            raise self.error
+        self.decisions.append(kwargs)
+
+
+class Sts:
+    def __init__(self):
+        self.calls = []
+
+    def assume_role(self, **kwargs):
+        self.calls.append(kwargs)
+        return {"Credentials": {"AccessKeyId": "a", "SecretAccessKey": "s", "SessionToken": "t"}}
+
+
+class Audit:
+    def __init__(self):
+        self.items = []
+
+    def put_item(self, TableName, Item):
+        self.items.append({k: v["S"] for k, v in Item.items()})
+
+
+class InvalidApprovalTokenException(Exception):
+    pass
+
+
+@pytest.fixture(autouse=True)
+def environment(monkeypatch):
+    monkeypatch.setenv("CLIENT_ID", "client")
+    monkeypatch.setenv("APPROVERS_GROUP", "approvers")
+    monkeypatch.setenv("APPROVABLE_PIPELINES", "demo-pipeline,other")
+    monkeypatch.setenv("APPROVER_ROLE_ARN", "arn:aws:iam::000000000000:role/approver")
+    monkeypatch.setenv("AUDIT_TABLE", "audit")
+    monkeypatch.setenv("ORIGIN", ORIGIN)
+    monkeypatch.setenv("FRESH_SIGN_IN_SECONDS", "600")
+
+
+def claims(**changes):
+    return {
+        "token_use": "access",
+        "client_id": "client",
+        "cognito:groups": "[approvers]",
+        "username": "pat",
+        "auth_time": str(int(time.time()) - 60),
+        **changes,
+    }
+
+
+def request(**changes):
+    return {
+        "pipeline": "demo-pipeline",
+        "stage": "Deploy",
+        "action": "Approve-Deploy",
+        "execution": "old",
+        "sha": fx.OLD,
+        "decision": "Rejected",
+        "comment": "superseded by #13",
+        "newerShown": [fx.NEW],
+        **changes,
+    }
+
+
+def call(body=None, *, token_claims=None, pipelines=None, approver=None, origin=ORIGIN, raw=None):
+    world = {
+        "codepipeline": pipelines or Pipelines(),
+        "approver": approver or Approver(),
+        "sts": Sts(),
+        "dynamodb": Audit(),
+    }
+    event = {
+        "headers": {"Origin": origin, "Content-Type": "application/json"},
+        "body": raw if raw is not None else json.dumps(body or request()),
+        "requestContext": {"authorizer": {"jwt": {"claims": token_claims or claims()}}},
+    }
+    response = approve.handler(event, None, clients={**world, "approver": lambda c: world["approver"]})
+    return response["statusCode"], json.loads(response["body"]), world
+
+
+# --- what is decided --------------------------------------------------------------------------
+
+
+def test_rejecting_the_old_commit_uses_the_fresh_token_and_names_the_user():
+    status, body, world = call()
+    assert status == 200, body
+    (decision,) = world["approver"].decisions
+    assert decision["token"] == fx.TOKEN
+    assert decision["result"]["status"] == "Rejected"
+    assert decision["result"]["summary"] == f"via pipeline-console by pat for {fx.OLD[:7]}: superseded by #13"
+    assert (decision["pipelineName"], decision["stageName"], decision["actionName"]) == (
+        "demo-pipeline", "Deploy", "Approve-Deploy",
+    )
+    (assumed,) = world["sts"].calls
+    assert assumed["SourceIdentity"] == "pat"
+    assert world["dynamodb"].items[0]["outcome"] == "rejected"
+
+
+def test_the_token_never_reaches_the_response_or_the_audit_record():
+    _, body, world = call()
+    assert fx.TOKEN not in json.dumps(body)
+    assert fx.TOKEN not in json.dumps(world["dynamodb"].items)
+
+
+def test_approving_the_newest_commit_needs_no_confirmation():
+    pipelines = Pipelines(waiting="restart")
+    status, body, world = call(
+        request(execution="restart", sha=fx.NEW, decision="Approved", comment="", newerShown=[]),
+        pipelines=pipelines,
+    )
+    assert status == 200, body
+    assert world["approver"].decisions[0]["result"]["status"] == "Approved"
+    assert world["approver"].decisions[0]["result"]["summary"] == f"via pipeline-console by pat for {fx.NEW[:7]}"
+
+
+def test_approving_an_older_commit_needs_its_short_sha_typed():
+    status, body, world = call(request(decision="Approved", comment=""))
+    assert (status, body["code"]) == (409, "confirm")
+    assert world["approver"].decisions == []
+    status, _, world = call(request(decision="Approved", comment="", confirm=fx.OLD[:7].upper()))
+    assert status == 200
+    assert world["approver"].decisions
+
+
+# --- refusals: nothing is decided --------------------------------------------------------------
+
+
+def refused(status_code, code, **kwargs):
+    status, body, world = call(**kwargs)
+    assert (status, body.get("code")) == (status_code, code), body
+    assert world["approver"].decisions == []
+    assert world["sts"].calls == []
+    return body, world
+
+
+def test_a_newer_commit_the_page_did_not_show_refuses():
+    body, world = refused(409, "changed", body=request(newerShown=[]))
+    assert body["newer"] == [fx.NEW[:7]]
+    assert world["dynamodb"].items[0]["outcome"] == "refused:changed"
+
+
+def test_a_different_execution_waiting_now_refuses():
+    refused(409, "changed", pipelines=Pipelines(waiting="restart"))
+
+
+def test_a_commit_that_does_not_match_the_waiting_run_refuses():
+    refused(409, "changed", body=request(sha=fx.NEW))
+
+
+def test_an_approval_already_answered_refuses():
+    refused(409, "changed", pipelines=Pipelines(status="Succeeded"))
+
+
+def test_an_approval_answered_between_check_and_decision_refuses():
+    status, body, world = call(approver=Approver(error=InvalidApprovalTokenException("used")))
+    assert (status, body["code"]) == (409, "changed")
+    assert world["dynamodb"].items[0]["outcome"] == "refused:changed"
+
+
+def test_an_action_that_is_not_an_approval_refuses():
+    refused(404, "gone", body=request(action="Deploy-site"))
+
+
+def test_a_pipeline_not_listed_as_approvable_refuses():
+    refused(403, "not-approvable", body=request(pipeline="someone-elses"))
+
+
+def test_a_rejection_needs_a_reason():
+    refused(400, "reason-needed", body=request(comment="   "))
+
+
+def test_an_old_sign_in_must_sign_in_again():
+    refused(401, "sign-in-again", token_claims=claims(auth_time=str(int(time.time()) - 3600)))
+
+
+def test_requests_from_another_origin_refuse():
+    refused(403, "origin", origin="https://evil.example.com")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        request(sha="abc"),
+        request(decision="Approve"),
+        request(execution="../x"),
+        request(comment="x" * 301),
+        request(newerShown="all"),
+    ],
+)
+def test_malformed_requests_refuse(body):
+    refused(400, "bad-request", body=body)
+
+
+def test_not_json_refuses():
+    refused(400, "bad-request", raw="approve please")
+
+
+def test_without_the_group_nothing_is_read_or_recorded():
+    fake = Pipelines()
+    status, _, world = call(token_claims=claims(**{"cognito:groups": "[admins]"}), pipelines=fake)
+    assert status == 403
+    assert fake.calls == [] and world["dynamodb"].items == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("pat", "pat"), ("a b/c", "a-b-c"), ("x", "x-"), ("é" * 80, "-" * 64)],
+)
+def test_source_identity_is_made_safe_for_sts(raw, expected):
+    assert approve.identity({"username": raw}) == expected

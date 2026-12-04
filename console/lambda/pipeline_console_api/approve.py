@@ -1,0 +1,248 @@
+"""Approve or reject exactly the approval the user saw, or refuse and say what changed.
+
+PutApprovalResult takes no execution id: the one-time token is the only binding. So the token is
+read here, fresh, and only after checking that the approval still belongs to the execution and
+commit the page showed, and that no newer commit has arrived that the page did not show. The
+token never reaches the browser. The decision is made under a separate approver role, with the
+signed-in user as the session's source identity, so CloudTrail names the person.
+
+Every attempt, refused or not, is written to the audit table.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import time
+import uuid
+from datetime import UTC, datetime
+
+from . import model
+from .handler import allowed, response
+
+log = logging.getLogger(__name__)
+
+_NAME = re.compile(r"^[A-Za-z0-9.@_-]{1,100}$")
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+_IDENTITY = re.compile(r"[^\w+=,.@-]", re.ASCII)
+DECISIONS = ("Approved", "Rejected")
+MAX_COMMENT = 300
+
+_clients: dict[str, object] = {}
+
+
+def _aws(service: str):
+    if service not in _clients:
+        import boto3  # provided by the Lambda runtime; tests pass their own clients
+
+        _clients[service] = boto3.client(service)
+    return _clients[service]
+
+
+class Refused(Exception):
+    """The request is not carried out. ``code`` tells the page what to do next."""
+
+    def __init__(self, status: int, code: str, message: str, **extra) -> None:
+        super().__init__(message)
+        self.status, self.code, self.message, self.extra = status, code, message, extra
+
+
+def parse(body: str | None) -> dict:
+    try:
+        data = json.loads(body or "")
+    except ValueError:
+        raise Refused(400, "bad-request", "The request is not JSON.") from None
+    if not isinstance(data, dict):
+        raise Refused(400, "bad-request", "The request is not a JSON object.")
+    for field in ("pipeline", "stage", "action", "execution"):
+        if not isinstance(data.get(field), str) or not _NAME.match(data[field]):
+            raise Refused(400, "bad-request", f"{field} is missing or malformed.")
+    if not isinstance(data.get("sha"), str) or not _SHA.match(data["sha"]):
+        raise Refused(400, "bad-request", "sha must be the full 40-character commit id.")
+    if data.get("decision") not in DECISIONS:
+        raise Refused(400, "bad-request", "decision must be Approved or Rejected.")
+    comment = data.get("comment", "")
+    if not isinstance(comment, str) or len(comment) > MAX_COMMENT:
+        raise Refused(400, "bad-request", f"comment must be text of at most {MAX_COMMENT} characters.")
+    comment = " ".join(comment.split())  # no control characters or line breaks in the summary
+    shown = data.get("newerShown", [])
+    if not isinstance(shown, list) or len(shown) > 50 or not all(
+        isinstance(s, str) and _SHA.match(s) for s in shown
+    ):
+        raise Refused(400, "bad-request", "newerShown must be a list of commit ids.")
+    confirm = data.get("confirm", "")
+    if not isinstance(confirm, str):
+        raise Refused(400, "bad-request", "confirm must be text.")
+    if data["decision"] == "Rejected" and not comment:
+        raise Refused(400, "reason-needed", "Say why you are rejecting it.")
+    return {
+        "pipeline": data["pipeline"],
+        "stage": data["stage"],
+        "action": data["action"],
+        "execution": data["execution"],
+        "sha": data["sha"],
+        "decision": data["decision"],
+        "comment": comment,
+        "newerShown": set(shown),
+        "confirm": confirm.strip().lower(),
+    }
+
+
+def fresh_token(client, request: dict) -> tuple[str, dict]:
+    """The approval token, read now, if and only if the approval is still the one shown."""
+    name = request["pipeline"]
+    definition = client.get_pipeline(name=name)["pipeline"]
+    if (request["stage"], request["action"]) not in {
+        (stage, action["name"]) for stage, action in model.approval_actions(definition)
+    }:
+        raise Refused(404, "gone", "That approval does not exist in this pipeline.")
+
+    state = client.get_pipeline_state(name=name)
+    (stage,) = [s for s in state["stageStates"] if s["stageName"] == request["stage"]] or [{}]
+    latest = {
+        a["actionName"]: a.get("latestExecution") or {} for a in stage.get("actionStates", [])
+    }.get(request["action"], {})
+    waiting_execution = (stage.get("latestExecution") or {}).get("pipelineExecutionId")
+    if latest.get("status") != "InProgress" or not latest.get("token"):
+        raise Refused(409, "changed", "This approval is no longer waiting. It was answered or expired.")
+    if waiting_execution != request["execution"]:
+        raise Refused(409, "changed", "A different run is waiting for approval now. Look again.")
+
+    repo = model.repo_of(definition)
+    # the commit of the waiting execution itself, never the Source stage's current revision,
+    # which can belong to a newer execution
+    execution = client.get_pipeline_execution(
+        pipelineName=name, pipelineExecutionId=request["execution"]
+    )["pipelineExecution"]
+    commit = model.commit_of(execution, repo)
+    if not commit or commit["sha"] != request["sha"]:
+        raise Refused(409, "changed", "The waiting run is for a different commit than the one shown.")
+
+    listed = client.list_pipeline_executions(pipelineName=name, maxResults=30)[
+        "pipelineExecutionSummaries"
+    ]
+    mine = next((e for e in listed if e["pipelineExecutionId"] == request["execution"]), None)
+    newer = (
+        {
+            c["sha"]
+            for e in listed
+            if e["startTime"] > mine["startTime"] and (c := model.commit_of(e, repo))
+        }
+        - {commit["sha"]}
+        if mine
+        else set()
+    )
+    if unseen := newer - request["newerShown"]:
+        raise Refused(
+            409, "changed", "A newer commit arrived after this page loaded. Look again.",
+            newer=sorted(s[:7] for s in unseen),
+        )
+    older = newer or mine is None
+    if request["decision"] == "Approved" and older and request["confirm"] != commit["short"]:
+        raise Refused(
+            409, "confirm", f"This is not the newest commit. Type {commit['short']} to approve it anyway."
+        )
+    return latest["token"], commit
+
+
+def identity(claims: dict) -> str:
+    """Who is deciding, in the characters STS allows for a source identity (2 to 64)."""
+    raw = str(claims.get("username") or claims.get("sub") or "unknown")
+    safe = _IDENTITY.sub("-", raw)[:64]
+    return safe if len(safe) >= 2 else safe.ljust(2, "-")
+
+
+def decide(request: dict, token: str, commit: dict, who: str, role_arn: str, sts, make_client) -> str:
+    summary = f"via pipeline-console by {who} for {commit['short']}"
+    if request["comment"]:
+        summary += f": {request['comment']}"
+    credentials = sts.assume_role(
+        RoleArn=role_arn,
+        RoleSessionName=who[:64],
+        SourceIdentity=who,
+        DurationSeconds=900,
+    )["Credentials"]
+    approver = make_client(credentials)
+    try:
+        approver.put_approval_result(
+            pipelineName=request["pipeline"],
+            stageName=request["stage"],
+            actionName=request["action"],
+            result={"summary": summary[:512], "status": request["decision"]},
+            token=token,
+        )
+    except Exception as error:  # the approval changed between the read and the decision
+        name = type(error).__name__
+        if any(k in name for k in ("InvalidApprovalToken", "ApprovalAlreadyCompleted")) or (
+            getattr(error, "response", {}).get("Error", {}).get("Code", "")
+            in ("InvalidApprovalTokenException", "ApprovalAlreadyCompletedException")
+        ):
+            raise Refused(409, "changed", "The approval changed while you decided. Look again.") from None
+        raise
+    return summary
+
+
+def _codepipeline_with(credentials: dict):
+    import boto3
+
+    return boto3.client(
+        "codepipeline",
+        aws_access_key_id=credentials["AccessKeyId"],
+        aws_secret_access_key=credentials["SecretAccessKey"],
+        aws_session_token=credentials["SessionToken"],
+    )
+
+
+def audit(table, who: str, request: dict | None, outcome: str, detail: str) -> None:
+    item = {
+        "id": {"S": str(uuid.uuid4())},
+        "at": {"S": datetime.now(UTC).isoformat()},
+        "user": {"S": who},
+        "outcome": {"S": outcome},
+        "detail": {"S": detail[:500]},
+    }
+    for key in ("pipeline", "stage", "action", "execution", "sha", "decision", "comment"):
+        if request and request.get(key):
+            item[key] = {"S": str(request[key])}
+    table.put_item(TableName=os.environ["AUDIT_TABLE"], Item=item)
+
+
+def handler(event: dict, context: object, clients: dict | None = None) -> dict:
+    clients = clients or {}
+    codepipeline = clients.get("codepipeline") or _aws("codepipeline")
+    dynamodb = clients.get("dynamodb") or _aws("dynamodb")
+    sts = clients.get("sts") or _aws("sts")
+    make_client = clients.get("approver") or _codepipeline_with
+
+    claims = event.get("requestContext", {}).get("authorizer", {}).get("jwt", {}).get("claims", {})
+    if not allowed(claims, os.environ["CLIENT_ID"], os.environ["APPROVERS_GROUP"]):
+        return response(403, {"error": "your account is not allowed to use this console"})
+    who = identity(claims)
+    headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
+    request = None
+    try:
+        # bearer token, not a cookie, but check the origin as well: writes come from the page only
+        if headers.get("origin") != os.environ["ORIGIN"]:
+            raise Refused(403, "origin", "Requests must come from the console page.")
+        if not headers.get("content-type", "").startswith("application/json"):
+            raise Refused(415, "bad-request", "Send JSON.")
+        approvable = set(filter(None, os.environ.get("APPROVABLE_PIPELINES", "").split(",")))
+        request = parse(event.get("body"))
+        if request["pipeline"] not in approvable:
+            raise Refused(403, "not-approvable", "This console may not approve that pipeline.")
+        signed_in = int(claims.get("auth_time", 0) or 0)
+        if time.time() - signed_in > int(os.environ["FRESH_SIGN_IN_SECONDS"]):
+            raise Refused(401, "sign-in-again", "Sign in again to confirm it is you.")
+        token, commit = fresh_token(codepipeline, request)
+        summary = decide(request, token, commit, who, os.environ["APPROVER_ROLE_ARN"], sts, make_client)
+    except Refused as refused:
+        audit(dynamodb, who, request, f"refused:{refused.code}", refused.message)
+        return response(refused.status, {"error": refused.message, "code": refused.code, **refused.extra})
+    except Exception:
+        log.exception("approval failed")
+        audit(dynamodb, who, request, "error", "unexpected failure; see the function's logs")
+        return response(502, {"error": "Could not reach CodePipeline. Nothing may have been decided: look again."})
+    audit(dynamodb, who, request, request["decision"].lower(), summary)
+    return response(200, {"decision": request["decision"], "summary": summary})

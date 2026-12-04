@@ -1,4 +1,8 @@
-"""The pipeline console (read-only milestone): S3 + CloudFront + HTTP API + one Lambda.
+"""The pipeline console: S3 + CloudFront + HTTP API, a read Lambda and an approve Lambda.
+
+Reading and deciding are split. The read function can only read. The approve function can read
+the pipelines listed in ``approvable_pipelines`` and assume a separate approver role, which can do
+nothing but answer those pipelines' approvals; it writes every attempt to an audit table.
 
 Sign-in reuses an existing Cognito user pool: this stack adds only its own app client, that
 client's managed-login branding and one group. It never changes the pool's settings. Everything
@@ -17,6 +21,9 @@ from aws_cdk import aws_certificatemanager as acm
 from aws_cdk import aws_cloudfront as cloudfront
 from aws_cdk import aws_cloudfront_origins as origins
 from aws_cdk import aws_cognito as cognito
+from aws_cdk import aws_dynamodb as dynamodb
+from aws_cdk import aws_events as events
+from aws_cdk import aws_events_targets as events_targets
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_logs as logs
@@ -24,18 +31,27 @@ from aws_cdk import aws_route53 as route53
 from aws_cdk import aws_route53_targets as targets
 from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_s3_deployment as s3deploy
+from aws_cdk import aws_sns as sns
+from aws_cdk import aws_sns_subscriptions as subscriptions
 from constructs import Construct
 
 from console.settings import Settings
 
 HERE = Path(__file__).parent
 
-#: Everything the API may do. Reads only: approving is a later milestone with its own role.
+#: Everything the read API may do.
 READ_ACTIONS = [
     "codepipeline:GetPipeline",
     "codepipeline:GetPipelineExecution",
     "codepipeline:GetPipelineState",
     "codepipeline:ListActionExecutions",
+    "codepipeline:ListPipelineExecutions",
+]
+#: What the approve function reads to check an approval before deciding it.
+CHECK_ACTIONS = [
+    "codepipeline:GetPipeline",
+    "codepipeline:GetPipelineExecution",
+    "codepipeline:GetPipelineState",
     "codepipeline:ListPipelineExecutions",
 ]
 
@@ -240,6 +256,11 @@ class PipelineConsoleStack(cdk.Stack):
         function.add_environment("APPROVERS_GROUP", approvers_group)
         function.add_environment("CACHE_SECONDS", str(config.cache_seconds))
 
+        if config.approvable_pipelines:
+            self._approving(config, api, authorizer, client, url)
+        if config.notification_emails:
+            self._approval_emails(config, url)
+
         s3deploy.BucketDeployment(
             self,
             "Files",
@@ -254,6 +275,8 @@ class PipelineConsoleStack(cdk.Stack):
                         "region": self.region,
                         "pollSeconds": config.poll_seconds,
                         "staleSeconds": config.stale_seconds,
+                        "approvable": list(config.approvable_pipelines),
+                        "freshSignInMinutes": config.fresh_sign_in_minutes,
                     },
                 ),
             ],
@@ -263,3 +286,121 @@ class PipelineConsoleStack(cdk.Stack):
 
         cdk.CfnOutput(self, "Url", value=url)
         cdk.CfnOutput(self, "ClientId", value=client.user_pool_client_id)
+
+    # --- approving ------------------------------------------------------------
+    def _approving(self, config: Settings, api, authorizer, client, url: str) -> None:
+        names = config.approvable_pipelines
+        audit = dynamodb.Table(
+            self,
+            "Audit",
+            partition_key=dynamodb.Attribute(name="id", type=dynamodb.AttributeType.STRING),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
+                point_in_time_recovery_enabled=True
+            ),
+            encryption=dynamodb.TableEncryption.AWS_MANAGED,
+            removal_policy=cdk.RemovalPolicy.RETAIN,  # the record outlives the app
+        )
+        function = lambda_.Function(
+            self,
+            "Approve",
+            runtime=lambda_.Runtime.PYTHON_3_13,
+            architecture=lambda_.Architecture.ARM_64,
+            handler="pipeline_console_api.approve.handler",
+            code=lambda_.Code.from_asset(str(HERE / "lambda"), exclude=["**/__pycache__"]),
+            memory_size=256,
+            timeout=cdk.Duration.seconds(25),
+            reserved_concurrent_executions=2,
+            log_group=logs.LogGroup(
+                self,
+                "ApproveLogs",
+                retention=_retention(config.log_retention_days),
+                removal_policy=cdk.RemovalPolicy.DESTROY,
+            ),
+        )
+        function.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=CHECK_ACTIONS,
+                resources=[self.format_arn(service="codepipeline", resource=n) for n in names],
+            )
+        )
+        # write only: no read, update or delete of past records
+        function.add_to_role_policy(
+            iam.PolicyStatement(actions=["dynamodb:PutItem"], resources=[audit.table_arn])
+        )
+        assert function.role is not None
+        approver = iam.Role(
+            self,
+            "Approver",
+            description="Answers approvals of the listed pipelines, for the pipeline console only",
+            assumed_by=iam.ArnPrincipal(function.role.role_arn),
+            max_session_duration=cdk.Duration.hours(1),
+        )
+        # the session carries the signed-in user, so CloudTrail names who decided
+        assert approver.assume_role_policy is not None
+        approver.assume_role_policy.add_statements(
+            iam.PolicyStatement(
+                actions=["sts:SetSourceIdentity"],
+                principals=[iam.ArnPrincipal(function.role.role_arn)],
+            )
+        )
+        approver.add_to_policy(
+            iam.PolicyStatement(
+                actions=["codepipeline:PutApprovalResult"],
+                # pipeline/stage/action: any approval action of these pipelines
+                resources=[
+                    self.format_arn(service="codepipeline", resource=f"{n}/*/*") for n in names
+                ],
+            )
+        )
+        function.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["sts:AssumeRole", "sts:SetSourceIdentity"], resources=[approver.role_arn]
+            )
+        )
+        function.add_environment("CLIENT_ID", client.user_pool_client_id)
+        function.add_environment("APPROVERS_GROUP", config.approvers_group)
+        function.add_environment("APPROVABLE_PIPELINES", ",".join(names))
+        function.add_environment("APPROVER_ROLE_ARN", approver.role_arn)
+        function.add_environment("AUDIT_TABLE", audit.table_name)
+        function.add_environment("ORIGIN", url.rstrip("/"))
+        function.add_environment("FRESH_SIGN_IN_SECONDS", str(config.fresh_sign_in_minutes * 60))
+        api.add_routes(
+            path="/api/approve",
+            methods=[apigw.HttpMethod.POST],
+            integration=integrations.HttpLambdaIntegration("ApproveIntegration", function),
+            authorizer=authorizer,
+        )
+        cdk.CfnOutput(self, "AuditTable", value=audit.table_name)
+
+    # --- approval emails ------------------------------------------------------
+    def _approval_emails(self, config: Settings, url: str) -> None:
+        """An email per waiting approval, linking to that pipeline's page in the console.
+
+        EventBridge straight to SNS: no code, and the message never holds the approval token.
+        """
+        topic = sns.Topic(self, "ApprovalEmails", enforce_ssl=True)
+        for address in config.notification_emails:
+            topic.add_subscription(subscriptions.EmailSubscription(address))
+        pipeline = events.EventField.from_path("$.detail.pipeline")
+        stage = events.EventField.from_path("$.detail.stage")
+        events.Rule(
+            self,
+            "ApprovalWaiting",
+            description="A pipeline waits for approval: email a link to the console",
+            event_pattern=events.EventPattern(
+                source=["aws.codepipeline"],
+                detail_type=["CodePipeline Action Execution State Change"],
+                detail={"state": ["STARTED"], "type": {"category": ["Approval"]}},
+            ),
+            targets=[
+                events_targets.SnsTopic(
+                    topic,
+                    message=events.RuleTargetInput.from_text(
+                        f"{pipeline} is waiting for your approval at {stage}. "
+                        f"See which commit it is and approve or reject it here: "
+                        f"{url}#pipeline/{pipeline}"
+                    ),
+                )
+            ],
+        )

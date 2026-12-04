@@ -17,6 +17,17 @@ domain_name = ""                    # e.g. "pipelines.example.com"
 hosted_zone_name = ""               # e.g. "example.com"
 hosted_zone_id = ""                 # e.g. "Z0000000000000"
 
+# --- approving in the console ------------------------------------------------
+# Pipelines the console may approve and reject. Every pipeline is shown; only these get buttons,
+# and the approver role can answer approvals of these pipelines only. Empty: read-only.
+approvable_pipelines = []           # e.g. ["my-app-pipeline"]
+fresh_sign_in_minutes = 10          # approving needs a sign-in at most this old (1 to 60)
+
+# --- approval emails that open the console -----------------------------------
+# Each address gets an email when any pipeline in the region waits for approval, linking to that
+# pipeline's page in the console. Each address must confirm the subscription once.
+notification_emails = []            # e.g. ["you@example.com"]
+
 # --- tuning ------------------------------------------------------------------
 access_token_minutes = 15           # 5 to 60
 throttle_rate = 5                   # API requests per second

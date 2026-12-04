@@ -30,11 +30,19 @@ class Settings:
     cache_seconds: int = 10
     poll_seconds: int = 15
     stale_seconds: int = 30
+    approvable_pipelines: tuple[str, ...] = ()
+    fresh_sign_in_minutes: int = 10
+    notification_emails: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
+            value = getattr(self, field.name)
+            if field.type == "tuple[str, ...]":
+                if type(value) is not tuple or not all(type(v) is str and v for v in value):
+                    raise ValueError(f"{field.name} must be a list of non-empty strings")
+                continue
             expected = int if field.type == "int" else str
-            if type(getattr(self, field.name)) is not expected:
+            if type(value) is not expected:
                 raise ValueError(f"{field.name} must be of type {expected.__name__}")
         for name in ("account", "region", "stack_name", "user_pool_id", "auth_domain"):
             if not getattr(self, name):
@@ -61,6 +69,14 @@ class Settings:
                 raise ValueError(f"{name} must be at least 1")
         if self.cache_seconds < 0:
             raise ValueError("cache_seconds cannot be negative")
+        for name in self.approvable_pipelines:
+            if not re.fullmatch(r"[A-Za-z0-9.@_-]{1,100}", name):
+                raise ValueError(f"approvable_pipelines: {name!r} is not a pipeline name")
+        if not 1 <= self.fresh_sign_in_minutes <= 60:
+            raise ValueError("fresh_sign_in_minutes must be 1 to 60")
+        for email in self.notification_emails:
+            if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+                raise ValueError(f"notification_emails: {email!r} is not an email address")
 
 
 def load(path: str | Path = DEFAULT_PATH) -> Settings:
@@ -75,4 +91,10 @@ def load(path: str | Path = DEFAULT_PATH) -> Settings:
     required = [n for n, f in known.items() if f.default is dataclasses.MISSING]
     if missing := [n for n in required if n not in values]:
         raise ValueError(f"missing settings in {path.name}: {', '.join(missing)}")
+    lists = {n for n, f in known.items() if f.type == "tuple[str, ...]"}
+    for name in lists & set(values):
+        if not isinstance(values[name], list):
+            # ValueError like every other settings mistake: app.py reports those to the user
+            raise ValueError(f"{name} must be a list, e.g. [\"a\", \"b\"]")  # noqa: TRY004
+        values[name] = tuple(values[name])
     return Settings(**values)

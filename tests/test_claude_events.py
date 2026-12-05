@@ -109,10 +109,15 @@ class FakeDynamo:
         old = self.items.pop(Key["pk"]["S"], None)
         return {"Attributes": old} if old else {}
 
-    def update_item(self, TableName, Key, ReturnValues, **_):
-        item = self.items.setdefault(Key["pk"]["S"], {"n": {"N": "0"}})
-        item["n"] = {"N": str(int(item["n"]["N"]) + 1)}
-        return {"Attributes": {"n": item["n"]}}
+    def get_item(self, TableName, Key, ConsistentRead=False):
+        item = self.items.get(Key["pk"]["S"])
+        return {"Item": item} if item else {}
+
+    def update_item(self, TableName, Key, ReturnValues, ExpressionAttributeValues, **_):
+        item = self.items.setdefault(Key["pk"]["S"], {"runs": {"SS": []}})
+        runs = set(item["runs"]["SS"]) | set(ExpressionAttributeValues[":run"]["SS"])
+        item["runs"] = {"SS": sorted(runs)}
+        return {"Attributes": {"runs": item["runs"]}}
 
 
 class FakePipeline:
@@ -304,12 +309,45 @@ def test_server_error_is_retried_by_eventbridge(aws, monkeypatch):
     assert not any(k.startswith("event#") for k in aws["dynamodb"].items)
 
 
-def test_client_error_is_not_retried(aws, monkeypatch):
+def test_client_error_fails_the_function_so_it_shows(aws, monkeypatch):
     def denied(request, timeout):
-        raise urllib.error.HTTPError(request.full_url, 429, "slow down", {}, None)
+        raise urllib.error.HTTPError(request.full_url, 401, "bad token", {}, None)
 
     monkeypatch.setattr(h.urllib.request, "urlopen", denied)
+    with pytest.raises(h.Retry):
+        h.handler(execution_event("FAILED"))
+
+
+def test_retried_failure_counts_once(aws, monkeypatch):
+    real = h.urllib.request.urlopen
+    calls = []
+
+    def flaky(request, timeout):
+        calls.append(1)
+        if len(calls) == 1:
+            raise urllib.error.HTTPError(request.full_url, 503, "busy", {}, None)
+        return real(request, timeout)
+
+    monkeypatch.setattr(h.urllib.request, "urlopen", flaky)
+    with pytest.raises(h.Retry):
+        h.handler(execution_event("FAILED"))
     h.handler(execution_event("FAILED"))
+    assert "1 today" in aws["sent"][0]["text"]
+
+
+def test_recovered_survives_a_failed_send(aws, monkeypatch):
+    h.handler(execution_event("FAILED", "bad"))
+    real = h.urllib.request.urlopen
+
+    def down(request, timeout):
+        raise urllib.error.URLError("no route")
+
+    monkeypatch.setattr(h.urllib.request, "urlopen", down)
+    with pytest.raises(h.Retry):
+        h.handler(execution_event("SUCCEEDED", "ok"))
+    monkeypatch.setattr(h.urllib.request, "urlopen", real)
+    h.handler(execution_event("SUCCEEDED", "ok"))
+    assert [m["text"].split(":")[0] for m in aws["sent"]] == ["FAILED", "RECOVERED"]
 
 
 def test_text_fits_the_fire_limit(aws, monkeypatch):

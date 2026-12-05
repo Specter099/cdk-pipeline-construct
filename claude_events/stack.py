@@ -76,7 +76,8 @@ class PipelineEventsToClaudeStack(cdk.Stack):
                 removal_policy=cdk.RemovalPolicy.DESTROY,
             ),
         )
-        table.grant(self.function, "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:UpdateItem")
+        table.grant(
+            self.function, "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:UpdateItem")
         secret.grant_read(self.function)
         any_pipeline = self.format_arn(service="codepipeline", resource="*")
         self.function.add_to_role_policy(

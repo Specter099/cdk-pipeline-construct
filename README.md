@@ -119,6 +119,19 @@ Lambda compute has no instance, so there is no EC2 user data. The per-repo hooks
 | Extra IAM for a step | `policy_statements=[...]` |
 | Repo-specific logic | the repo's own script (e.g. `scripts/ci-local.sh`), called from `commands` |
 | Inspect the deployed templates | `Gate(uses_assembly=True)` reads `cdk.out` |
+| Skip runs for docs-only pushes | `StandardPipeline(ignore_paths=["docs/**", "**/*.md"])` (below) |
+
+### Pushes that change only ignored paths (`ignore_paths`)
+
+The pipeline counterpart of GitHub Actions' `on.push.paths-ignore`. With
+`ignore_paths=["docs/**", "**/*.md"]` the pipeline gets a V2 push trigger on its own branch with
+those globs as file-path excludes, and plain change detection is turned off (both on would start
+a run on every push). CodePipeline checks each changed file on its own: a push starts a run when
+at least one changed file matches no exclude, so a docs-only merge starts nothing, and a merge
+that touches code and docs runs as usual. Pull-request checks are unaffected and run on every PR.
+A brand-new branch's first push never matches a file filter (CodePipeline has no file list for
+it), which does not matter for the pipeline's long-lived branch. Release a skipped commit with
+`aws codepipeline start-pipeline-execution` if you ever need to.
 
 ## Runtimes (verified against live Lambda compute images)
 

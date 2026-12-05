@@ -120,6 +120,7 @@ Lambda compute has no instance, so there is no EC2 user data. The per-repo hooks
 | Repo-specific logic | the repo's own script (e.g. `scripts/ci-local.sh`), called from `commands` |
 | Inspect the deployed templates | `Gate(uses_assembly=True)` reads `cdk.out` |
 | Skip runs for docs-only pushes | `StandardPipeline(ignore_paths=["docs/**", "**/*.md"])` (below) |
+| Track what the pipeline costs | always tagged `specter:pipeline=<repo name>`; `monthly_budget_usd=5` adds a budget (below) |
 
 ### Pushes that change only ignored paths (`ignore_paths`)
 
@@ -132,6 +133,23 @@ that touches code and docs runs as usual. Pull-request checks are unaffected and
 A brand-new branch's first push never matches a file filter (CodePipeline has no file list for
 it), which does not matter for the pipeline's long-lived branch. Release a skipped commit with
 `aws codepipeline start-pipeline-execution` if you ever need to.
+
+### What a pipeline costs (`specter:pipeline` tag, `monthly_budget_usd`)
+
+Every resource the construct builds (the pipeline, its CodeBuild projects, buckets, functions,
+topic and rules) carries `specter:pipeline=<repo name>`. The application's own stacks are not
+tagged: the tag counts the cost of delivering, not of running. With
+`monthly_budget_usd=5` the pipeline also gets a free AWS Budgets cost budget named
+`<repo>-pipeline-monthly`, filtered on that tag, which alerts the pipeline's notification topic
+when actual spend passes 80% or the month's forecast passes 100%.
+
+One-time account setup: activate `specter:pipeline` as a cost allocation tag. In an AWS
+Organization that is done in the **management** account (Billing > Cost allocation tags, or
+`aws ce update-cost-allocation-tags-status --cost-allocation-tags-status TagKey=specter:pipeline,Status=Active`),
+and the key is only offered once it has appeared on a billed resource (up to 24 hours). Until then
+a tag-filtered budget reads $0 and stays silent, and costs are never back-filled to before
+activation. Then group Cost Explorer by tag `specter:pipeline`, or filter one pipeline with
+`TagKeyValue user:specter:pipeline$<repo>`.
 
 ## Runtimes (verified against live Lambda compute images)
 

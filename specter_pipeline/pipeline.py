@@ -55,6 +55,7 @@ from .brief import (
     validate_model,
 )
 from .compute import Ec2, build_environment, build_timeout
+from .costs import COST_TAG_KEY, PipelineBudget
 from .drift import TerraformDriftChecks
 from .gate import (
     BASE_ENV,
@@ -212,6 +213,7 @@ class StandardPipeline(Construct):
         brief_model: str = DEFAULT_BRIEF_MODEL,
         claude_can_start: bool = False,
         ignore_paths: Sequence[str] = (),
+        monthly_budget_usd: float | None = None,
     ) -> None:
         super().__init__(scope, construct_id)
         approval_minutes = int(
@@ -778,6 +780,19 @@ class StandardPipeline(Construct):
                     "notification_topic is imported, so CDK cannot edit its policy: it must already "
                     f"allow {publishers} to sns:Publish, or notifications are silently dropped"
                 )
+        # --- cost: one tag on everything here, and an optional budget on it ---
+        # The application stage is not a child, so this counts the pipeline's own costs only.
+        cdk.Tags.of(self).add(COST_TAG_KEY, name)
+        self.budget: PipelineBudget | None = None
+        if monthly_budget_usd is not None:
+            self.budget = PipelineBudget(
+                self,
+                "Budget",
+                name=name,
+                limit_usd=monthly_budget_usd,
+                topic=self.notification_topic,
+            )
+
         # Not the approval action's own SNS option either way: its message carries the approval
         # token.
         self.emails: PipelineEmails | None = None

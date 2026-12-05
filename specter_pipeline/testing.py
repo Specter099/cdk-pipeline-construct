@@ -1555,10 +1555,20 @@ _BUCKET_ADMIN = (
 
 def assert_no_pipeline_triggers(template: Template) -> None:
     """A pull-request trigger would run self-mutation from a PR branch before any approval.
-    CloudFormation spells the key 'PullRequest', so check for no triggers at all."""
-    assert "Triggers" not in pipeline(template), (
-        "the pipeline has triggers; PRs must use the separate PR-check projects"
-    )
+    CloudFormation spells the key 'PullRequest'. The only trigger allowed is the push filter
+    ``ignore_paths`` adds: pushes to the pipeline's own branch, never a PR."""
+    props = pipeline(template)
+    for trigger in props.get("Triggers", []):
+        git = trigger.get("GitConfiguration", {})
+        assert "PullRequest" not in git, (
+            "the pipeline has a pull-request trigger; PRs must use the separate PR-check projects"
+        )
+        branch = props["Stages"][0]["Actions"][0]["Configuration"]["BranchName"]
+        for push in git.get("Push", []):
+            assert push.get("Branches") == {"Includes": [branch]}, (
+                f"a push trigger must name only the pipeline's branch {branch!r}, got {push}"
+            )
+            assert "Tags" not in push, "a tag trigger would deploy whatever a tag points at"
 
 
 def assert_restart_on_update(template: Template) -> None:

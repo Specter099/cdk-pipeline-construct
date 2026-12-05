@@ -211,6 +211,7 @@ class StandardPipeline(Construct):
         approval_brief: bool = False,
         brief_model: str = DEFAULT_BRIEF_MODEL,
         claude_can_start: bool = False,
+        ignore_paths: Sequence[str] = (),
     ) -> None:
         super().__init__(scope, construct_id)
         approval_minutes = int(
@@ -242,6 +243,11 @@ class StandardPipeline(Construct):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
             raise ValueError(f"repo must be 'owner/name', got {repo!r}")
         _, _, name = repo.partition("/")
+        for pattern in ignore_paths:
+            if not pattern or pattern.startswith("/"):
+                raise ValueError(
+                    f"ignore_paths entries are repo-relative globs like 'docs/**', got {pattern!r}"
+                )
         if not gates:
             raise ValueError("at least one gate is required")
         if len({g.name for g in gates}) != len(gates):
@@ -700,6 +706,31 @@ class StandardPipeline(Construct):
             self.pipeline.add_wave(DEPLOY_WAVE, pre=pre, post=[*steps, *post])
 
         self.pipeline.build_pipeline()
+
+        # --- pushes that change only ignored paths do not start a run --------
+        # GitHub Actions' `on.push.paths-ignore`, for the pipeline. A V2 push trigger with file
+        # path excludes replaces plain change detection (DetectChanges must be off, or every
+        # push would still start a run). CodePipeline checks each changed file on its own: a
+        # push starts a run when at least one changed file matches no exclude, the same rule as
+        # paths-ignore. Pull-request checks are unaffected (they run on every PR).
+        if ignore_paths:
+            source_stage = cp_pipeline.stages[0]
+            (source_action,) = source_stage.actions
+            cp_pipeline.add_trigger(
+                provider_type=codepipeline.ProviderType.CODE_STAR_SOURCE_CONNECTION,
+                git_configuration=codepipeline.GitConfiguration(
+                    source_action=source_action,
+                    push_filter=[
+                        codepipeline.GitPushFilter(
+                            branches_includes=[branch],
+                            file_paths_excludes=list(ignore_paths),
+                        )
+                    ],
+                ),
+            )
+            cp_pipeline.node.default_child.add_property_override(
+                "Stages.0.Actions.0.Configuration.DetectChanges", False
+            )
 
         # --- an unanswered approval expires ---------------------------------
         # CDK exposes no timeout for the approval step. CodePipeline's default is 7 days, long

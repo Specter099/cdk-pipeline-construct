@@ -319,6 +319,9 @@ Deploy: Approve -> Deploy-main (EC2: terraform apply tfplan) -> post-deploy step
 * **Stale plans:** a plan is applied only against the state it was made from. If another run
   changes the state first (two releases close together), the later apply fails with "Saved plan
   is stale"; release again to plan afresh. Retrying the stage re-applies the same stale plan.
+  A plan that changes nothing (every resource and output change a no-op) is not applied at all:
+  Deploy logs that and succeeds, leaving the state as it is. Applying it would only rewrite the
+  state, so two runs queued behind one approval would otherwise always fail the second one.
 * **Failed state writes:** if apply fails after creating resources but before writing state,
   Terraform saves `errored.tfstate`, and the Deploy step pushes it to the backend before failing.
 * **A stuck lock:** a cancelled Plan or Deploy can leave `<name>/terraform.tfstate.tflock`. Clear it

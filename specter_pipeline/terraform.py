@@ -317,14 +317,41 @@ def plan_commands(root: TerraformRoot) -> list[str]:
     ]
 
 
+#: Exit 0 only when the saved plan (JSON on stdin) changes nothing: every resource and output
+#: change is a no-op (or a data source read). Anything else, including JSON that does not parse,
+#: exits 1, so Deploy applies as before.
+_NOTHING_TO_APPLY = r"""
+import json, sys
+try:
+    plan = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+if "format_version" not in plan:
+    sys.exit(1)
+resources = [set(rc.get("change", {}).get("actions", [])) for rc in plan.get("resource_changes", [])]
+outputs = [set(oc.get("actions", [])) for oc in (plan.get("output_changes") or {}).values()]
+quiet = all(a <= {"no-op", "read"} for a in resources) and all(a <= {"no-op"} for a in outputs)
+imports = any(rc.get("change", {}).get("importing") for rc in plan.get("resource_changes", []))
+sys.exit(0 if quiet and not imports else 1)
+""".strip()
+
+
 def apply_commands(root: TerraformRoot) -> list[str]:
-    """Exactly: into the root, re-initialise, apply the saved plan."""
+    """Exactly: into the root, re-initialise, apply the saved plan.
+
+    A plan that changes nothing is not applied. Applying it would only write state again (with
+    whatever refresh found), which makes every other run's saved plan stale: two runs queued
+    behind one approval would then always fail the second one's Deploy.
+    """
     mismatch = shlex.quote(
         f"{PLAN_FILE} is not the plan this execution made and the approver saw; refusing to apply"
     )
     stale = shlex.quote(
         "apply failed. 'Saved plan is stale' means another run changed the state since this plan: "
         "release again to plan afresh"
+    )
+    nothing = shlex.quote(
+        f"{root.name}: the approved plan changes nothing, so it is not applied (state left as it is)"
     )
     return [
         f"cd {shlex.quote(root.path)}",
@@ -342,11 +369,15 @@ def apply_commands(root: TerraformRoot) -> list[str]:
         # Only an errored.tfstate written by this apply may be pushed.
         "rm -f errored.tfstate",
         (
-            f"rc=0; terraform apply -input=false -no-color -lock-timeout=5m {PLAN_FILE} || rc=$?; "
+            "rc=0; "
+            f"if terraform show -json {PLAN_FILE} | python3 -I -c {shlex.quote('exec(' + repr(_NOTHING_TO_APPLY) + ')')}; "
+            f"then echo {nothing}; else "
+            f"terraform apply -input=false -no-color -lock-timeout=5m {PLAN_FILE} || rc=$?; "
             # A failed state write leaves the real state in errored.tfstate, on this machine only.
             'if [ "$rc" -ne 0 ] && [ -f errored.tfstate ]; then '
             "terraform state push errored.tfstate && echo 'pushed errored.tfstate to the backend'; fi; "
             f'if [ "$rc" -ne 0 ]; then echo {stale}; fi; '
+            "fi; "
             '[ "$rc" -eq 0 ]'
         ),
     ]

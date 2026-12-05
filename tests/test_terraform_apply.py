@@ -96,7 +96,8 @@ def test_plan_commands():
 
 def test_apply_is_exactly_the_saved_plan():
     cmds = apply_commands(ROOT)
-    assert cmds[-1].startswith("rc=0; terraform apply -input=false -no-color -lock-timeout=5m tfplan || rc=$?")
+    assert cmds[-1].startswith("rc=0; if terraform show -json tfplan | python3 -I -c")
+    assert "else terraform apply -input=false -no-color -lock-timeout=5m tfplan || rc=$?" in cmds[-1]
     assert not any("terraform plan" in x or "-auto-approve" in x or "-replace" in x or "-target" in x for x in cmds)
 
 
@@ -302,7 +303,7 @@ def test_backend_guard(tmp_path, backend, ok):
     assert (r.returncode == 0) is ok, r.stdout + r.stderr
 
 
-def _fake_terraform(tmp_path, apply_rc, errored):
+def _fake_terraform(tmp_path, apply_rc, errored, show=None):
     bin_ = tmp_path / "bin"
     bin_.mkdir(exist_ok=True)
     log = tmp_path / "calls"
@@ -310,7 +311,8 @@ def _fake_terraform(tmp_path, apply_rc, errored):
         "#!/bin/sh\n"
         f'echo "$@" >> {log}\n'
         f'if [ "$1" = apply ]; then {"touch errored.tfstate;" if errored else ""} exit {apply_rc}; fi\n'
-        "exit 0\n"
+        + (f'if [ "$1" = show ]; then cat {show}; fi\n' if show else "")
+        + "exit 0\n"
     )
     (bin_ / "terraform").chmod(0o755)
     return bin_, log
@@ -327,6 +329,45 @@ def test_apply_wrapper_pushes_errored_state_and_fails(tmp_path, apply_rc, errore
     assert ("state push errored.tfstate" in log.read_text()) is pushed
     if not ok:
         assert "release again" in r.stdout
+
+
+def _output_only(tmp_path):
+    plan = json.loads((FIXTURES / "no_changes.json").read_text())
+    plan["output_changes"]["o"]["actions"] = ["update"]
+    out = tmp_path / "output_only.json"
+    out.write_text(json.dumps(plan))
+    return out
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize(
+    "plan,applied",
+    [
+        ("no_changes.json", False),  # real Terraform plan: every change a no-op
+        ("create.json", True),
+        ("delete.json", True),
+        ("forget.json", True),
+        ("output_only", True),  # an output change is still a change
+        ("not json", True),  # anything unreadable applies, as before
+    ],
+)
+def test_deploy_applies_only_a_plan_that_changes_something(tmp_path, plan, applied):
+    if plan == "output_only":
+        show = _output_only(tmp_path)
+    elif plan == "not json":
+        show = tmp_path / "garbage"
+        show.write_text("not json")
+    else:
+        show = FIXTURES / plan
+    bin_, log = _fake_terraform(tmp_path, 0, False, show=show)
+    r = subprocess.run(["bash", "-c", apply_commands(ROOT)[-1]], check=False, cwd=tmp_path,
+                       capture_output=True, text=True, env={"PATH": f"{bin_}:/usr/bin:/bin"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    calls = log.read_text()
+    assert ("apply -input=false" in calls) is applied
+    assert ("changes nothing, so it is not applied" in r.stdout) is (not applied)
+    # the plan JSON carries clear-text values: it is never printed
+    assert '"format_version"' not in r.stdout + r.stderr
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")

@@ -145,7 +145,12 @@ def build_view(
                 qc = commit(queued_id)
                 if qc and qc["sha"] != (c and c["sha"]):
                     queued.append(
-                        {**qc, "execution": queued_id, "plans": _plans(action_executions, queued_id)}
+                        {
+                            **qc,
+                            "execution": queued_id,
+                            "plans": _plans(action_executions, queued_id),
+                            "briefs": _briefs(action_executions, queued_id),
+                        }
                     )
             waiting.append(
                 {
@@ -153,6 +158,8 @@ def build_view(
                     # this approval is answered (SUPERSEDED mode keeps only the newest)
                     "queued": queued,
                     "plans": _plans(action_executions, execution_id),
+                    # advice only: Claude's reading of each plan, when the pipeline asks for one
+                    "briefs": _briefs(action_executions, execution_id),
                     "stage": stage_name,
                     "action": action["name"],
                     "execution": execution_id,
@@ -212,6 +219,60 @@ def _plans(action_executions: Sequence[Mapping], execution_id: str | None) -> li
         if isinstance(summary, str) and summary:
             found.append((a.get("actionName", ""), summary[:300]))
     return [summary for _, summary in sorted(found)]
+
+
+_RISKS = ("low", "medium", "high")
+
+
+def _text(value: object, limit: int) -> str:
+    return " ".join(value.split())[:limit] if isinstance(value, str) else ""
+
+
+def _texts(value: object, count: int, limit: int) -> list[str]:
+    items = value if isinstance(value, list) else []
+    return [t for t in (_text(v, limit) for v in items[:count]) if t]
+
+
+def _briefs(action_executions: Sequence[Mapping], execution_id: str | None) -> list[dict]:
+    """The approval brief of each Terraform plan of this run, from its TF_PLAN_BRIEF variable.
+
+    The variable is JSON written by the pipeline's Brief step (Claude on Bedrock, advice only).
+    It is read as untrusted text: only known fields, each cut to length, risk from a fixed set.
+    """
+    found = []
+    for a in action_executions:
+        if a.get("pipelineExecutionId") != execution_id:
+            continue
+        raw = ((a.get("output") or {}).get("outputVariables") or {}).get("TF_PLAN_BRIEF")
+        try:
+            brief = json.loads(raw) if isinstance(raw, str) else None
+        except ValueError:
+            brief = None
+        if not isinstance(brief, dict):
+            continue
+        found.append(
+            (
+                a.get("actionName", ""),
+                {
+                    "root": _text(brief.get("root"), 80),
+                    "ok": brief.get("status") == "ok",
+                    "risk": brief.get("risk") if brief.get("risk") in _RISKS else None,
+                    "plan": _text(brief.get("plan"), 12),
+                    "headline": _text(brief.get("headline"), 160),
+                    "summary": _text(brief.get("summary"), 800),
+                    "blastRadius": _text(brief.get("blast_radius"), 500),
+                    "irreversible": _texts(brief.get("irreversible"), 5, 250),
+                    "rollback": _text(brief.get("rollback"), 500),
+                    "watch": _texts(brief.get("watch"), 3, 250),
+                    # what the pipeline's fixed rules found, with or without Claude's reading
+                    "reasons": _texts(brief.get("reasons"), 5, 350),
+                    "omitted": brief["omitted"] if isinstance(brief.get("omitted"), int) else 0,
+                    "unavailable": _text(brief.get("reason"), 250),
+                    "model": _text(brief.get("model"), 80),
+                },
+            )
+        )
+    return [brief for _, brief in sorted(found, key=lambda item: item[0])]
 
 
 def _headline(waiting: Sequence, stages: Sequence[Mapping]) -> str:

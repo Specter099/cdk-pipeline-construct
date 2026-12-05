@@ -89,7 +89,34 @@ const planList = (plans) =>
     el("div", { class: "eyebrow" }, "Terraform plan"),
     el("ul", {}, ...plans.map((line) => el("li", { class: "mono small" }, line))));
 
-function commitDetails(c, live, role, plans) {
+// Claude's reading of a plan. Advice for the approver: it never approves or blocks anything.
+const briefPart = (label, text) => text && el("div", { class: "brief-part" }, el("strong", {}, label), " ", text);
+const briefItems = (label, items) =>
+  items && items.length > 0 && el("div", { class: "brief-part" }, el("strong", {}, label),
+    el("ul", {}, ...items.map((item) => el("li", {}, item))));
+
+const briefCard = (b) =>
+  el("div", { class: `brief ${b.risk || "none"}` },
+    el("div", { class: "row" },
+      el("span", { class: "eyebrow" }, `Brief${b.root ? ` · ${b.root}` : ""}`),
+      b.risk && el("span", { class: `risk ${b.risk}` }, `${b.risk} risk`)),
+    b.ok
+      ? el("div", { class: "brief-headline" }, b.headline)
+      : el("div", { class: "mut small" }, `No brief for this plan${b.unavailable ? `: ${b.unavailable}` : "."}`),
+    b.summary && el("p", { class: "small" }, b.summary),
+    briefItems("Found by the pipeline's rules", b.reasons),
+    briefPart("Could break:", b.blastRadius),
+    briefItems("A revert would not undo", b.irreversible),
+    briefPart("To roll back:", b.rollback),
+    briefItems("Check after the apply", b.watch),
+    b.omitted > 0 && el("div", { class: "mut small" }, `${b.omitted} more resources change that the brief does not cover.`),
+    el("div", { class: "mut small" },
+      b.ok && b.model ? `Written by Claude (${b.model}) from the plan's resource names, not its values. ` : "",
+      b.plan ? `Plan ${b.plan}. ` : "", "Advice only: read the plan before approving."));
+
+const briefList = (briefs) => briefs && briefs.length > 0 && el("div", { class: "briefs" }, ...briefs.map(briefCard));
+
+function commitDetails(c, live, role, plans, briefs) {
   return el("div", { class: `stack-item ${role}` },
     el("div", { class: "row" },
       el("span", { class: "sha-chip" }, c.short),
@@ -101,6 +128,7 @@ function commitDetails(c, live, role, plans) {
       compareUrl(c, live) && link(compareUrl(c, live), "Changes since live", "chip")),
     c.body && el("details", { class: "message" }, el("summary", {}, "Full commit message"), el("pre", {}, c.body)),
     planList(plans),
+    briefList(briefs),
   );
 }
 
@@ -127,8 +155,9 @@ function approval(pipeline, w) {
       : null;
 
   const stack = el("div", { class: "stack" },
-    newest && commitDetails(newest, pipeline.live, queuedNewest ? "newest" : "building", queuedNewest && queuedNewest.plans),
-    commitDetails(w.commit, pipeline.live, "waiting", w.plans));
+    newest && commitDetails(newest, pipeline.live, queuedNewest ? "newest" : "building",
+      queuedNewest && queuedNewest.plans, queuedNewest && queuedNewest.briefs),
+    commitDetails(w.commit, pipeline.live, "waiting", w.plans, w.briefs));
 
   card.append(...[
     el("div", { class: "row" },

@@ -112,3 +112,107 @@ def test_tuning_settings_reach_the_resources():
     t.has_resource_properties("AWS::Logs::LogGroup", {"RetentionInDays": 7})
     assert '"ThrottlingRateLimit": 2' in json.dumps(t.to_json())
     assert '"CACHE_SECONDS": "3"' in json.dumps(t.to_json())
+
+
+# --- approving -------------------------------------------------------------------------------
+
+APPROVING = {"approvable_pipelines": ("demo-pipeline",)}
+
+
+@pytest.fixture(scope="module")
+def approving() -> Template:
+    return synth(**APPROVING)
+
+
+def _statements(t: Template, prefix: str) -> list[dict]:
+    return [
+        st
+        for key, policy in t.find_resources("AWS::IAM::Policy").items()
+        if key.startswith(prefix)
+        for st in policy["Properties"]["PolicyDocument"]["Statement"]
+    ]
+
+
+def test_without_approvable_pipelines_nothing_can_approve(tpl):
+    tpl.resource_count_is("AWS::DynamoDB::Table", 0)
+    tpl.resource_count_is("AWS::Lambda::Function", 2)  # the read API and the file upload
+    assert "PutApprovalResult" not in json.dumps(tpl.to_json())
+
+
+def test_only_the_approver_role_may_answer_and_only_listed_pipelines(approving):
+    holders = [
+        key
+        for key, policy in approving.find_resources("AWS::IAM::Policy").items()
+        if "PutApprovalResult" in json.dumps(policy)
+    ]
+    assert len(holders) == 1 and holders[0].startswith("ApproverDefaultPolicy")
+    (statement,) = _statements(approving, "ApproverDefaultPolicy")
+    assert statement["Action"] == "codepipeline:PutApprovalResult"
+    assert "demo-pipeline/*/*" in json.dumps(statement["Resource"])
+    # the read API still only reads
+    actions = {a for st in _statements(approving, "ReadServiceRole") for a in _as_list(st["Action"])}
+    assert all(a.startswith(("codepipeline:Get", "codepipeline:List")) for a in actions)
+
+
+def test_the_approve_function_checks_assumes_and_records_but_cannot_decide_itself(approving):
+    actions = {a for st in _statements(approving, "ApproveServiceRole") for a in _as_list(st["Action"])}
+    assert actions == {
+        "codepipeline:GetPipeline",
+        "codepipeline:GetPipelineExecution",
+        "codepipeline:GetPipelineState",
+        "codepipeline:ListPipelineExecutions",
+        "dynamodb:PutItem",
+        "sts:AssumeRole",
+        "sts:SetSourceIdentity",
+    }
+
+
+def test_the_approver_role_trusts_only_the_approve_function_and_takes_a_source_identity(approving):
+    (role,) = [
+        r for k, r in approving.find_resources("AWS::IAM::Role").items() if k.startswith("Approver")
+    ]
+    statements = role["Properties"]["AssumeRolePolicyDocument"]["Statement"]
+    assert {s["Action"] for s in statements} == {"sts:AssumeRole", "sts:SetSourceIdentity"}
+    for s in statements:
+        assert s["Principal"]["AWS"]["Fn::GetAtt"][0].startswith("ApproveServiceRole")
+
+
+def test_the_audit_table_keeps_its_history(approving):
+    approving.has_resource_properties(
+        "AWS::DynamoDB::Table",
+        {"PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": True}},
+    )
+    approving.has_resource("AWS::DynamoDB::Table", {"DeletionPolicy": "Retain"})
+
+
+def test_approving_is_one_post_route_behind_the_token(approving):
+    routes = approving.find_resources("AWS::ApiGatewayV2::Route").values()
+    keys = sorted(r["Properties"]["RouteKey"] for r in routes)
+    assert keys == ["GET /api/overview", "GET /api/pipelines/{name}", "POST /api/approve"]
+    assert all(r["Properties"]["AuthorizationType"] == "JWT" for r in routes)
+
+
+def _api_behavior(t: Template) -> dict:
+    (dist,) = t.find_resources("AWS::CloudFront::Distribution").values()
+    behaviors = dist["Properties"]["DistributionConfig"]["CacheBehaviors"]
+    (api,) = [b for b in behaviors if b["PathPattern"] == "/api/*"]
+    return api
+
+
+def test_cloudfront_lets_the_approve_post_through(approving):
+    # regression: the default GET/HEAD made CloudFront answer POST /api/approve with a 403
+    assert "POST" in _api_behavior(approving)["AllowedMethods"]
+
+
+def test_read_only_console_allows_only_get_and_head(tpl):
+    assert sorted(_api_behavior(tpl).get("AllowedMethods", ["GET", "HEAD"])) == ["GET", "HEAD"]
+
+
+def test_approval_emails_link_to_the_console_and_never_carry_a_token():
+    t = synth(notification_emails=("me@example.com",))
+    (rule,) = t.find_resources("AWS::Events::Rule").values()
+    pattern = rule["Properties"]["EventPattern"]
+    assert pattern["detail"] == {"state": ["STARTED"], "type": {"category": ["Approval"]}}
+    template = json.dumps(rule["Properties"]["Targets"][0]["InputTransformer"])
+    assert "#pipeline/<detail-pipeline>" in template and "token" not in template.lower()
+    t.resource_count_is("AWS::SNS::Subscription", 1)

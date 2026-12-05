@@ -1,4 +1,7 @@
-"""Read-only HTTP API behind CloudFront and a Cognito JWT authorizer. It never changes anything."""
+"""Read-only HTTP API behind CloudFront and a Cognito JWT authorizer. It never changes anything.
+
+Approving and rejecting live in approve.py, a separate function with its own role.
+"""
 
 from __future__ import annotations
 
@@ -79,7 +82,7 @@ def overview(client) -> dict:
     return {"pipelines": pipelines}
 
 
-def _response(status: int, body: dict) -> dict:
+def response(status: int, body: dict) -> dict:
     return {
         "statusCode": status,
         "headers": {"content-type": "application/json", "cache-control": "no-store"},
@@ -102,17 +105,17 @@ def route(client, path: str) -> tuple[int, dict]:
 def handler(event: dict, context: object, client=None) -> dict:
     claims = event.get("requestContext", {}).get("authorizer", {}).get("jwt", {}).get("claims", {})
     if not allowed(claims, os.environ["CLIENT_ID"], os.environ["APPROVERS_GROUP"]):
-        return _response(403, {"error": "your account is not allowed to use this console"})
+        return response(403, {"error": "your account is not allowed to use this console"})
     path = event.get("rawPath", "")
     cached = _cache.get(path)
     if cached and time.monotonic() - cached[0] < int(os.environ["CACHE_SECONDS"]):
-        return _response(cached[1], cached[2])
+        return response(cached[1], cached[2])
     try:
         status, body = route(client or _codepipeline(), path)
     except Exception:
         log.exception("request failed: %s", path)
-        return _response(502, {"error": "could not read CodePipeline"})
+        return response(502, {"error": "could not read CodePipeline"})
     body["asOf"] = datetime.now(UTC).isoformat()
     if status == 200:
         _cache[path] = (time.monotonic(), status, body)
-    return _response(status, body)
+    return response(status, body)

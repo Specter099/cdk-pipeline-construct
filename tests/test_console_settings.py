@@ -53,9 +53,19 @@ def test_a_missing_file_says_what_to_copy(tmp_path):
         (("access_token_minutes = 15", "access_token_minutes = 600"), "5 to 60"),
         (("log_retention_days = 30", "log_retention_days = 31"), "one of"),
         (("throttle_rate = 5", 'throttle_rate = "5"'), "of type int"),
+        (("approvable_pipelines = []", 'approvable_pipelines = "demo"'), "must be a list"),
+        (("approvable_pipelines = []", 'approvable_pipelines = ["a/b"]'), "not a pipeline name"),
+        (("approvable_pipelines = []", "approvable_pipelines = [1]"), "list of non-empty strings"),
+        (("fresh_sign_in_minutes = 10", "fresh_sign_in_minutes = 0"), "1 to 60"),
+        (("notification_emails = []", 'notification_emails = ["nope"]'), "not an email"),
     ],
 )
 def test_mistakes_are_refused(tmp_path, change, message):
     assert change[0] in EXAMPLE
     with pytest.raises(ValueError, match=message):
         settings.load(write(tmp_path, EXAMPLE.replace(*change)))
+
+
+def test_lists_load_as_tuples(tmp_path):
+    text = EXAMPLE.replace("approvable_pipelines = []", 'approvable_pipelines = ["a", "b"]')
+    assert settings.load(write(tmp_path, text)).approvable_pipelines == ("a", "b")

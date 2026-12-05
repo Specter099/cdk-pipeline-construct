@@ -426,6 +426,29 @@ StandardPipeline(..., terraform=TerraformRoot("infra"), approval_brief=True)
 
 Not yet: CDK deploys (there is no saved plan to read), and a cost estimate.
 
+## Pipeline events to Claude
+
+`claude_events/` is a separate, account-level stack (not part of `StandardPipeline`) that tells a
+Claude scheduled task about pipeline events, so Claude can debug and fix failures:
+
+* **FAILED**: the failed action, why, the commit, and the last 150 lines of its CodeBuild log
+  (credential-looking strings masked), plus how many times this pipeline failed today.
+* **APPROVAL WAITING**: what is waiting, with any Terraform plan summary. Claude never approves.
+* **RECOVERED**: a success that follows a reported failure. Other successes send nothing.
+
+Every pipeline in the account is covered; tag a pipeline `specter:claude=off` to leave it out. A
+rejected or expired approval is not sent as a failure. A DynamoDB table sends each event once.
+
+The fire URL and token live only in Secrets Manager, as one JSON secret (default name
+`claude/pipeline-events-fire`), because this repository is public. Until it exists, events are
+logged and dropped.
+
+```bash
+aws secretsmanager create-secret --name claude/pipeline-events-fire \
+  --secret-string '{"url":"https://api.anthropic.com/v1/claude_code/routines/trig_.../fire","token":"sk-ant-oat01-..."}'
+cdk -a "python3 claude_events/app.py" deploy -c console_url=https://<your pipeline console>
+```
+
 ## Contract tests: `specter_pipeline.testing`
 
 Every consumer must prove the same things about its pipeline. Instead of copying a test file:

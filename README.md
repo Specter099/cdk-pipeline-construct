@@ -390,6 +390,42 @@ CodeBuild project per root, started by an EventBridge schedule:
   `StartBuild` on the drift projects as you would grant the plan role itself.
 * Pass `drift=True` to `assert_standard_contract` to check all of this, via `assert_drift_checks`.
 
+## Terraform: an approval brief from Claude
+
+Optional. With `approval_brief=True`, the approver gets a short reading of each plan next to the
+plan's own summary line: what changes, what could break, what a revert would not undo, and how to
+roll back.
+
+```python
+StandardPipeline(..., terraform=TerraformRoot("infra"), approval_brief=True)
+```
+
+* `Plan-<name>` writes `tfplan.digest.json` into its artifact (it does so in every Terraform
+  pipeline, brief or not). The digest holds resource addresses, types, actions and the *names* of
+  changed attributes, and a risk floor set by fixed rules: `high` for any delete, replace or
+  forget, `medium` when access, network or key resources change or more than 20 resources do,
+  otherwise `low`. It holds no attribute values and no state, so unlike the plan JSON it may sit
+  in the artifact bucket.
+* `Brief-<name>` (Gates stage, Lambda compute, beside the plan check) reads the digest, calls
+  Claude on Amazon Bedrock through the Anthropic SDK (pinned), and exports `TF_PLAN_BRIEF` (one
+  line of JSON for the approval console) and `TF_PLAN_BRIEF_LINE` (shown in the approval message
+  and email, for example `main brief: HIGH risk. Replaces the site bucket`).
+* It is advice, not a gate. No command in the step can fail the build. Without model access, on a
+  refusal or on a malformed answer the brief says `unavailable` with the reason and still carries
+  the digest's counts and risk floor.
+* Claude may raise the risk above the floor and cannot lower it.
+* The brief names the plan's hash and refuses a digest of any other plan; `Deploy-<name>` applies
+  only the plan with that hash. What was briefed is what is applied.
+* The step's role may call `bedrock:InvokeModel` on that one model (its inference profile in the
+  pipeline's region, and the model behind it only through that profile). It cannot read the saved
+  plan, the state or any secret, and it cannot approve.
+* `brief_model` defaults to `us.anthropic.claude-opus-5-5`. The account needs access to the model
+  in Amazon Bedrock. A plan with no changes makes no call. One brief is a few thousand tokens.
+* Contract: pass `approval_brief=True` (and `brief_model` if you changed it) to
+  `assert_standard_contract`. A `Brief-` step the contract was not told about fails it.
+
+Not yet: CDK deploys (there is no saved plan to read), and a cost estimate.
+
 ## Contract tests: `specter_pipeline.testing`
 
 Every consumer must prove the same things about its pipeline. Instead of copying a test file:

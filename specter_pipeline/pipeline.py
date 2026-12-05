@@ -44,6 +44,16 @@ from aws_cdk import aws_sns_subscriptions as subscriptions
 from aws_cdk import pipelines
 from constructs import Construct
 
+from .brief import (
+    BRIEF_LINE_VAR,
+    BRIEF_MODEL_ENV,
+    BRIEF_PLAN_ENV,
+    BRIEF_VAR,
+    DEFAULT_BRIEF_MODEL,
+    bedrock_policy,
+    brief_commands,
+    validate_model,
+)
 from .compute import Ec2, build_environment, build_timeout
 from .drift import TerraformDriftChecks
 from .gate import (
@@ -197,6 +207,8 @@ class StandardPipeline(Construct):
         console_url: str | None = None,
         readable_emails: bool = True,
         email_time_zone: str = DEFAULT_TIME_ZONE,
+        approval_brief: bool = False,
+        brief_model: str = DEFAULT_BRIEF_MODEL,
     ) -> None:
         super().__init__(scope, construct_id)
         approval_minutes = int(
@@ -211,6 +223,13 @@ class StandardPipeline(Construct):
                 "notification_emails subscribes to the pipeline's own topic; with notification_topic "
                 "subscribe to that topic instead"
             )
+        if approval_brief and terraform is None:
+            raise ValueError(
+                "approval_brief reads a Terraform plan; CDK deploys are not briefed yet"
+            )
+        if approval_brief and not require_approval:
+            raise ValueError("approval_brief is for the approver; this pipeline has no approval")
+        validate_model(brief_model)
         if drift_schedule is not None and terraform is None:
             raise ValueError("drift_schedule checks Terraform roots; this pipeline has none")
         if drift_schedule is not None and not (
@@ -492,10 +511,32 @@ class StandardPipeline(Construct):
                     build_environment=_environment(Runtime.PYTHON, 2),
                 )
             )
+        # Advice for the approver, never a gate: Claude on Bedrock reads Plan's digest (no
+        # values, no state) and exports a brief. The role can invoke that one model, no more.
+        briefs: dict[str, pipelines.CodeBuildStep] = {}
+        for root in roots if approval_brief else []:
+            briefs[root.name] = pipelines.CodeBuildStep(
+                f"Brief-{root.name}",
+                input=plans[root.name],
+                commands=join(
+                    prelude(Runtime.PYTHON, node_version),
+                    brief_commands(root.path, root.name),
+                ),
+                env={
+                    **BASE_ENV,
+                    BRIEF_MODEL_ENV: brief_model,
+                    # The hash Plan recorded in this execution: the brief names that plan.
+                    BRIEF_PLAN_ENV: plans[root.name].exported_variable(PLAN_SHA256_VAR),
+                },
+                role_policy_statements=bedrock_policy(brief_model),
+                build_environment=_environment(Runtime.PYTHON, 2),
+            )
+            # The console reads the JSON from the action's output variables.
+            briefs[root.name].exported_variable(BRIEF_VAR)
         self.pipeline.add_wave(
             "Gates",
             pre=[*([assemble] if assemble else []), *plans.values()],
-            post=gate_steps,
+            post=[*gate_steps, *briefs.values()],
         )
 
         # --- deploy stage: approval -> deploy -> post-deploy -----------------
@@ -504,6 +545,10 @@ class StandardPipeline(Construct):
             # For Terraform, what the plan does comes first: "infra: 3 to add, ... (plan 1a2b..)".
             plan_lines = "".join(
                 f"{plans[root.name].exported_variable(PLAN_SUMMARY_VAR)}\n" for root in roots
+            )
+            # Then, with approval_brief, Claude's one-line reading of each plan.
+            plan_lines += "".join(
+                f"{step.exported_variable(BRIEF_LINE_VAR)}\n" for step in briefs.values()
             )
             # The approver sees which commit this is. CodePipeline resolves the variables, so
             # an approval for an older execution shows the older commit.

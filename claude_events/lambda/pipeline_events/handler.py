@@ -151,27 +151,30 @@ def mark_failing(pipeline: str, now: float) -> None:
     )
 
 
-def was_failing(pipeline: str) -> bool:
-    """Clears the failing mark; True if there was one."""
+def is_failing(pipeline: str) -> bool:
+    """Whether a failure of ``pipeline`` was reported and has not recovered yet."""
     db, table = _table()
-    old = db.delete_item(
-        TableName=table, Key={"pk": {"S": f"failing#{pipeline}"}}, ReturnValues="ALL_OLD"
-    )
-    return bool(old.get("Attributes"))
+    out = db.get_item(TableName=table, Key={"pk": {"S": f"failing#{pipeline}"}}, ConsistentRead=True)
+    return "Item" in out
 
 
-def count_failure(pipeline: str, now: float) -> int:
-    """How many failures of ``pipeline`` were sent today (UTC), this one included."""
+def clear_failing(pipeline: str) -> None:
+    forget(f"failing#{pipeline}")
+
+
+def count_failure(pipeline: str, execution_id: str, now: float) -> int:
+    """How many different runs of ``pipeline`` failed today (UTC), this one included. Runs are
+    kept as a set, so EventBridge retrying the same run does not count it twice."""
     db, table = _table()
     day = datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%d")
     out = db.update_item(
         TableName=table,
         Key={"pk": {"S": f"count#{pipeline}#{day}"}},
-        UpdateExpression="ADD n :one SET expires = :exp",
-        ExpressionAttributeValues={":one": {"N": "1"}, ":exp": {"N": str(int(now) + 2 * DAY)}},
+        UpdateExpression="ADD runs :run SET expires = :exp",
+        ExpressionAttributeValues={":run": {"SS": [execution_id]}, ":exp": {"N": str(int(now) + 2 * DAY)}},
         ReturnValues="UPDATED_NEW",
     )
-    return int(out["Attributes"]["n"]["N"])
+    return len(out["Attributes"]["runs"]["SS"])
 
 
 # --- CodePipeline -----------------------------------------------------------------------------
@@ -372,7 +375,7 @@ def compose(event: dict, kind: str, attempt: int | None = None) -> str:
         plans = plan_summaries(actions)
         body = _rows([*common[:4], ("Stage", stage), ("Action", detail.get("action")),
                       ("Plan", "\n".join(plans) or None), *common[4:]])
-        body += ["", "Do not approve or reject: summarize for Brian."]
+        body += ["", "Do not approve or reject: summarize it for the pipeline's owner."]
     else:
         head = f"RECOVERED: {pipeline} succeeded after a reported failure"
         body = _rows(common)
@@ -410,11 +413,10 @@ def fire(config: dict, text: str) -> str:
         with urllib.request.urlopen(request, timeout=20) as response:
             return json.loads(response.read() or b"{}").get("claude_code_session_url", "")
     except urllib.error.HTTPError as error:
-        if error.code >= 500:
-            raise Retry(f"fire endpoint answered {error.code}") from None
-        # 4xx: wrong token, paused task, or the hourly cap. A retry would not help.
-        LOG.error("fire endpoint answered %s: %s", error.code, error.fp and error.read()[:500])
-        return ""
+        detail = error.fp and error.read()[:500]
+        # Raise for every error: the function's Errors metric shows it, and EventBridge retries
+        # (which also gets a 429 or 5xx through once the endpoint recovers).
+        raise Retry(f"fire endpoint answered {error.code}: {detail!r}") from None
     except urllib.error.URLError as error:
         raise Retry(f"fire endpoint unreachable: {error.reason}") from None
 
@@ -429,7 +431,7 @@ def handler(event: dict, _context: Any = None) -> None:
     now = time.time()
 
     if kind == "SUCCEEDED":
-        if not was_failing(pipeline):
+        if not is_failing(pipeline):
             return
         kind = "RECOVERED"
     if opted_out(pipeline_arn(event)):
@@ -451,8 +453,10 @@ def handler(event: dict, _context: Any = None) -> None:
         attempt = None
         if kind == "FAILED":
             mark_failing(pipeline, now)
-            attempt = count_failure(pipeline, now)
+            attempt = count_failure(pipeline, execution_id, now)
         session = fire(config, compose(event, kind, attempt))
+        if kind == "RECOVERED":
+            clear_failing(pipeline)  # only once the message is out, so a retry can still send it
     except Exception:
         forget(key)  # let EventBridge's retry send it
         raise

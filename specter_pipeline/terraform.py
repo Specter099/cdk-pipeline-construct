@@ -13,7 +13,8 @@ Shape, mirroring the CDK build-once design:
   ``plan -out=tfplan``, ``show -json``. The saved plan and its JSON hold the prior state and every
   sensitive value in clear text, so they go to the construct's plan bucket under
   ``<name>/<sha256>/``, not into the pipeline's artifact bucket that every step can read. Its
-  output is the checkout plus the redacted text rendering (without ``.terraform``). Plan can read
+  output is the checkout plus the redacted text rendering and a digest with no values at all
+  (``tfplan.digest.json``, see ``brief``), without ``.terraform``. Plan can read
   state and hold the lock; it cannot write state.
 * ``Gate-tf-plan-check-<name>`` (Gates stage, no other AWS access): fetches the plan JSON by the
   hash Plan exported. Fails on any delete or replace unless ``allow_destroy=True``; runs Checkov's
@@ -38,6 +39,7 @@ from collections.abc import Mapping, Sequence
 
 from aws_cdk import aws_iam as iam
 
+from .brief import digest_command
 from .compute import Ec2
 from .gate import BASE_ENV, validate_name
 from .presets import (
@@ -300,6 +302,9 @@ def plan_commands(root: TerraformRoot) -> list[str]:
         ),
         f"export {PLAN_SUMMARY_VAR}",
         f'echo "${PLAN_SUMMARY_VAR}"',
+        # For an approval brief: what the plan does without any of its values, so it may go
+        # into the artifact. Written whether or not the pipeline asks for a brief.
+        digest_command(PLAN_JSON, root.name, PLAN_SHA256_VAR),
         # The saved plan and its JSON carry the prior state and sensitive values in clear text:
         # they go to the plan bucket, which only this root's Plan, plan check and Deploy reach,
         # and never into the artifact. Deploy and the plan check fetch them by this hash.

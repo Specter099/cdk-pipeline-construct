@@ -25,6 +25,14 @@ from collections.abc import Iterable, Mapping, Sequence
 from aws_cdk import aws_codebuild as codebuild
 from aws_cdk.assertions import Template
 
+from .brief import (
+    BRIEF_LINE_VAR,
+    BRIEF_MODEL_ENV,
+    BRIEF_PLAN_ENV,
+    BRIEF_VAR,
+    DEFAULT_BRIEF_MODEL,
+    brief_commands,
+)
 from .compute import EC2_IMAGE
 from .drift import drift_commands
 from .gate import (
@@ -353,12 +361,20 @@ def _assembly_actions(template: Template) -> list[dict]:
 
 
 def assert_gates_present(
-    template: Template, gates: Sequence[Gate], plans: Iterable[str] = ()
+    template: Template, gates: Sequence[Gate], plans: Iterable[str] = (),
+    briefs: Iterable[str] = (),
 ) -> None:
-    """Exactly these gates (plus at most one assembly step, and exactly the Terraform ``plans``
-    named, e.g. ``Plan-main``), in parallel: every gate that does not read the assembly shares
-    one RunOrder, and so does every gate that does."""
+    """Exactly these gates (plus at most one assembly step, exactly the Terraform ``plans``
+    named, e.g. ``Plan-main``, and exactly the approval ``briefs`` named, e.g. ``Brief-main``),
+    in parallel: every gate that does not read the assembly shares one RunOrder, and so does
+    every gate that does."""
     actions = _stage(template, "Gates")["Actions"]
+    expected_briefs = set(briefs)
+    brief_steps = {a["Name"] for a in actions if a["Name"].startswith("Brief-")}
+    assert brief_steps == expected_briefs, (
+        f"approval brief steps differ: expected {sorted(expected_briefs)}, found {sorted(brief_steps)}"
+    )
+    actions = [a for a in actions if a["Name"] not in expected_briefs]
     expected_plans = set(plans)
     producers = _assembly_actions(template)
     plan_steps = {a["Name"] for a in producers if a["Name"] in expected_plans}
@@ -1295,6 +1311,75 @@ def assert_applies_plan(
             )
 
 
+def assert_approval_brief(
+    template: Template, root: TerraformRoot, model: str = DEFAULT_BRIEF_MODEL
+) -> None:
+    """``Brief-<name>`` advises and can do nothing else.
+
+    It reads exactly the plan artifact (which holds the digest, never the saved plan), after the
+    plan; it gets the hash Plan exported and the model's name, runs exactly the construct's
+    commands on Lambda compute, and exports the brief and its one-line form, which the approval
+    shows. Its role's only Bedrock right is to invoke that one model. That it cannot read the
+    saved plan, the state or a secret is ``assert_applies_plan``'s sweep of every principal."""
+    gates = {a["Name"]: a for a in _stage(template, "Gates")["Actions"]}
+    plan_name, name = f"Plan-{root.name}", f"Brief-{root.name}"
+    assert name in gates, f"no {name} action in Gates"
+    brief, plan = gates[name], gates[plan_name]
+    artifact = plan["OutputArtifacts"][0]["Name"]
+    assert [i["Name"] for i in brief.get("InputArtifacts", [])] == [artifact], (
+        f"{name} does not read exactly the plan artifact"
+    )
+    assert not brief.get("OutputArtifacts"), f"{name} produces an artifact"
+    assert brief["RunOrder"] > plan["RunOrder"], f"{name} does not wait for the plan"
+    expected_vars = [{"name": BRIEF_PLAN_ENV, "type": "PLAINTEXT",
+                      "value": f"#{{{plan['Namespace']}.{PLAN_SHA256_VAR}}}"}]
+    action_vars = brief.get("Configuration", {}).get("EnvironmentVariables")
+    assert isinstance(action_vars, str) and json.loads(action_vars) == expected_vars, (
+        f"{name} must get exactly {BRIEF_PLAN_ENV} from {plan_name}'s {PLAN_SHA256_VAR}: {action_vars}"
+    )
+    spec = _step_buildspec(template, name)
+    assert set(spec) <= {"version", "phases", "env"} and set(spec["phases"]) == {"build"}, (
+        f"{name} buildspec has more than the build commands"
+    )
+    assert spec["phases"]["build"] == {
+        "commands": [*python_prelude(), *brief_commands(root.path, root.name)]
+    }, f"{name} runs more or other than the construct's commands"
+    assert spec.get("env") == {"exported-variables": spec["env"]["exported-variables"]} and sorted(
+        spec["env"]["exported-variables"]
+    ) == sorted([BRIEF_VAR, BRIEF_LINE_VAR]), f"{name} does not export exactly the brief and its line"
+    assert _env_of(template, name) == {
+        "CI": ("PLAINTEXT", "true"), BRIEF_MODEL_ENV: ("PLAINTEXT", model),
+    }, f"{name} has environment variables besides CI=true and {BRIEF_MODEL_ENV}"
+    env = _project_of(template, name)["Environment"]
+    assert env["Type"] == "LINUX_LAMBDA_CONTAINER", f"{name} is not on Lambda compute"
+
+    base = model.split(".", 1)[1] if not model.startswith("anthropic.") else model
+    allowed = (f":inference-profile/{model}", f"::foundation-model/{base}")
+    ctx, can_invoke = _Ctx(template), False
+    for _, st in _role_policy_statements(template, {_role_of(template, name)}):
+        actions = [a for a in _as_list(st.get("Action", [])) if isinstance(a, str)]
+        if st.get("Effect", "Allow") != "Allow" or not any(
+            fnmatch.fnmatchcase("bedrock:invokemodel", a.lower()) or a.lower().startswith("bedrock:")
+            for a in actions
+        ):
+            continue
+        assert actions == ["bedrock:InvokeModel"], f"{name} holds more than bedrock:InvokeModel: {actions}"
+        for r in _as_list(st.get("Resource", [])):
+            text = _resource_text(r, ctx)
+            assert text.endswith(allowed), f"{name} may invoke more than {model}: {text}"
+        can_invoke = True
+    assert can_invoke, f"{name} cannot invoke {model}"
+
+    deploys = _stage(template, "Deploy")["Actions"]
+    approvals = [a for a in deploys if a["ActionTypeId"]["Category"] == "Approval"]
+    assert approvals, f"{name} briefs an approval the pipeline does not have"
+    for approval in approvals:
+        shown = f"#{{{brief.get('Namespace')}.{BRIEF_LINE_VAR}}}"
+        assert shown in json.dumps(approval.get("Configuration", {}).get("CustomData", "")), (
+            f"{approval['Name']} does not show {name}'s line to the approver"
+        )
+
+
 def _roots(terraform) -> list[TerraformRoot]:
     if terraform is None:
         return []
@@ -1722,8 +1807,13 @@ def assert_standard_contract(
     terraform: TerraformRoot | Sequence[TerraformRoot] | None = None,
     drift: bool = False,
     commit_statuses: bool = True,
+    approval_brief: bool = False,
+    brief_model: str = DEFAULT_BRIEF_MODEL,
 ) -> None:
     """Every invariant a StandardPipeline must satisfy. Repo-specific checks go alongside.
+
+    ``approval_brief`` (and ``brief_model``, when it is not the default) as given to the
+    pipeline: each Terraform root then has a ``Brief-<name>`` step, and otherwise none.
 
     ``repo`` is ``owner/name``; ``node_gates`` names the gates that run the CDK CLI or import
     aws_cdk and therefore need Node. ``builds_once`` (default: on when the pipeline has an
@@ -1789,6 +1879,8 @@ def assert_standard_contract(
         expected_ec2 |= {f"Plan-{root.name}", f"Deploy-{root.name}"}
         runtimes[f"Plan-{root.name}"] = Runtime.TERRAFORM
         runtimes[f"Deploy-{root.name}"] = Runtime.TERRAFORM
+        if approval_brief:
+            runtimes[f"Brief-{root.name}"] = Runtime.PYTHON
     if deploy_step is not None and deploy_step.ec2 is not None:
         expected_ec2.add(f"Deploy-{deploy_step.name}")
         pre = f"PreDeploy-{deploy_step.name}"
@@ -1802,7 +1894,10 @@ def assert_standard_contract(
     for root in roots:
         # The construct's plan check reads the plan artifact, like an assembly gate.
         checked_gates.append(Gate(f"tf-plan-check-{root.name}", ["true"], uses_assembly=True))
-    assert_gates_present(template, checked_gates, plans=[f"Plan-{r.name}" for r in roots])
+    assert_gates_present(
+        template, checked_gates, plans=[f"Plan-{r.name}" for r in roots],
+        briefs=[f"Brief-{r.name}" for r in roots] if approval_brief else [],
+    )
     assert_deploy_ordering(template, deploy_stage, require_approval=require_approval)
     if deploy_enabled:
         assert_deploy_open(template)
@@ -1822,6 +1917,8 @@ def assert_standard_contract(
     assert_gates_have_node(gates, node_gates)
     for root in roots:
         assert_applies_plan(template, root, name, roots, drift=drift)
+        if approval_brief:
+            assert_approval_brief(template, root, brief_model)
     if drift:
         assert_drift_checks(template, roots, name, repo, base_branch)
     # Secrets reach only the Plan, Deploy and drift check of a root that declares them.
@@ -1848,6 +1945,7 @@ def assert_standard_contract(
 __all__ = [
     "CDK_INTERNAL_WILDCARDS",
     "assert_applies_plan",
+    "assert_approval_brief",
     "assert_artifact_bucket",
     "assert_builds_once",
     "assert_ci_env_on_repo_command_projects",

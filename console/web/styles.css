@@ -198,6 +198,22 @@ a.card:hover { text-decoration: none; transform: translateY(-1px); border-color:
 .plans ul { list-style: none; margin: 6px 0 0; padding: 0; }
 .plans li { padding: 2px 0; overflow-wrap: anywhere; }
 
+/* Claude's approval brief, under the plan lines */
+.briefs { display: grid; gap: 10px; margin: 10px 0 4px; }
+.brief { padding: 12px 14px; border-radius: 12px; background: var(--card-2); border: 1px solid var(--line); border-left: 4px solid var(--line); display: grid; gap: 8px; overflow-wrap: anywhere; }
+.brief.high { border-left-color: var(--bad); }
+.brief.medium { border-left-color: var(--wait); }
+.brief.low { border-left-color: var(--ok); }
+.brief .row { justify-content: space-between; }
+.brief p { margin: 0; }
+.brief-headline { font-weight: 600; }
+.brief-part { font-size: .9rem; }
+.brief-part ul { margin: 4px 0 0; padding-left: 1.2em; }
+.risk { padding: 2px 10px; border-radius: 999px; font-size: .75rem; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; }
+.risk.high { background: var(--bad-bg); color: var(--bad); }
+.risk.medium { background: var(--wait-bg); color: var(--wait); }
+.risk.low { background: var(--ok-bg); color: var(--ok); }
+
 /* --- buttons and the decision panel --------------------------------------- */
 .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 16px; }
 .actions.single { grid-template-columns: 1fr; }

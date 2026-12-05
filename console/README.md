@@ -4,13 +4,37 @@ A phone-friendly web page over CodePipeline. It shows what is waiting for approv
 each approval is for, whether a newer commit is waiting behind it, what is live, and each
 pipeline's stages and history, with a link to every commit's PR.
 
-This is the **read-only** milestone. Approving still happens in the AWS console; the page links
-there. It is not part of the `specter-pipeline` package: installing the construct does not pull it in.
+You can **approve or reject** from the page for the pipelines listed in `approvable_pipelines`;
+every other pipeline is shown read-only, with a link to the AWS console. It is not part of the
+`specter-pipeline` package: installing the construct does not pull it in.
+
+## Approving
+
+Approving goes through a separate function and role, never the read API:
+
+- The page sends the execution, commit and newer commits it showed. The server reads the pipeline
+  again and refuses (HTTP 409, nothing decided) if the approval was answered, a different run is
+  waiting, the commit differs, or a newer commit arrived that the page did not show.
+- Approving an older commit while a newer one waits needs its short SHA typed. Rejecting needs a reason.
+- The approval token is read on the server, used once and never sent to the browser.
+- The decision is made under an approver role that can only call `PutApprovalResult` on the listed
+  pipelines, with your user name as the session's source identity, so CloudTrail names you. The
+  approval's summary reads `via pipeline-console by <you> for <sha>`.
+- Every attempt, refused or not, is written to a DynamoDB audit table (point-in-time recovery,
+  kept when the stack is deleted). The function can only add records.
+- Approving needs a sign-in at most `fresh_sign_in_minutes` old; otherwise the page sends you
+  through the passkey prompt again.
+
+## Approval emails
+
+With `notification_emails` set, each address gets an email whenever a pipeline in the region waits
+for approval, linking to that pipeline's page here. It goes EventBridge to SNS directly, so it holds
+no approval token and needs no code. Confirm the subscription from the first email AWS sends.
 
 ```
 web/      static page (plain HTML, CSS, JavaScript; no build step)
-lambda/   read API: CodePipeline responses -> what the page shows
-stack.py  S3 + CloudFront + HTTP API + Lambda, signing in through an existing Cognito user pool
+lambda/   read API (handler.py, model.py) and the approve function (approve.py)
+stack.py  S3 + CloudFront + HTTP API + Lambdas, signing in through an existing Cognito user pool
 ```
 
 ## Deploy

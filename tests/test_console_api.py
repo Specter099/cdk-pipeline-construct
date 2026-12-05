@@ -40,6 +40,21 @@ def test_the_waiting_approval_names_its_commit_and_the_newer_one_behind_it():
     assert waiting["newerUnknown"] is False
 
 
+def test_the_waiting_approval_lists_the_newer_run_queued_at_its_stage_with_its_plan():
+    plan = {
+        "pipelineExecutionId": "restart",
+        "stageName": "Build",
+        "actionName": "Plan-app",
+        "status": "Succeeded",
+        "lastUpdateTime": fx.at(27),
+        "output": {"outputVariables": {"TF_PLAN_SUMMARY": "app: 1 to add"}},
+    }
+    (waiting,) = view(actions=[*fx.ACTIONS, plan])["waiting"]
+    (queued,) = waiting["queued"]
+    assert (queued["sha"], queued["execution"], queued["plans"]) == (fx.NEW, "restart", ["app: 1 to add"])
+    assert waiting["commit"]["body"] == "body"
+
+
 def test_the_newest_commit_waiting_has_nothing_newer():
     (waiting,) = view(state=fx.state(waiting="restart"))["waiting"]
     assert waiting["commit"]["pr"] == 13
@@ -76,6 +91,72 @@ def test_pr_numbers_are_read_and_never_guessed(message, number):
 def test_without_a_pr_number_the_link_goes_to_the_commit():
     run = fx.execution("x", fx.OLD, "hand push", 0)
     assert model.commit_of(run, "o/r")["url"] == f"https://github.com/o/r/commit/{fx.OLD}"
+
+
+def test_the_waiting_approval_shows_what_each_terraform_plan_of_its_run_would_change():
+    def plan(execution, root, summary):
+        return {
+            "pipelineExecutionId": execution,
+            "stageName": "Build",
+            "actionName": f"Plan-{root}",
+            "status": "Succeeded",
+            "lastUpdateTime": fx.at(1),
+            "output": {"outputVariables": {"TF_PLAN_SUMMARY": summary, "TF_PLAN_SHA256": "x"}},
+        }
+
+    actions = [
+        *fx.ACTIONS,
+        plan("old", "net", "net: 0 to add, 1 to change, 0 to destroy (plan 1a2b)"),
+        plan("old", "app", "app: 3 to add, 0 to change, 0 to destroy (plan 3c4d)"),
+        plan("restart", "app", "app: a newer run's plan"),
+    ]
+    (waiting,) = view(actions=actions)["waiting"]
+    assert waiting["plans"] == [
+        "app: 3 to add, 0 to change, 0 to destroy (plan 3c4d)",
+        "net: 0 to add, 1 to change, 0 to destroy (plan 1a2b)",
+    ]
+    (waiting,) = view()["waiting"]
+    assert waiting["plans"] == []
+
+
+def test_the_waiting_approval_shows_the_brief_of_each_plan_of_its_run():
+    def brief(execution, root, value):
+        return {
+            "pipelineExecutionId": execution,
+            "stageName": "Build",
+            "actionName": f"Brief-{root}",
+            "status": "Succeeded",
+            "lastUpdateTime": fx.at(1),
+            "output": {"outputVariables": {"TF_PLAN_BRIEF": value, "TF_PLAN_BRIEF_LINE": "x"}},
+        }
+
+    good = {
+        "v": 1, "status": "ok", "root": "app", "risk": "high", "plan": "1a2b3c4d5e6f", "headline": "Replaces the bucket",
+        "summary": "One bucket\nis replaced.", "blast_radius": "The site", "irreversible": ["Objects", 7],
+        "rollback": "Revert", "watch": ["a", "b", "c", "d"], "reasons": ["1 deleted"], "omitted": 2,
+        "model": "us.anthropic.claude-opus-5-5", "token": "never shown", "counts": {"add": 1},
+    }
+    actions = [
+        *fx.ACTIONS,
+        brief("old", "net", json.dumps({"v": 1, "status": "unavailable", "root": "net", "risk": "low",
+                                        "reason": "Bedrock denied the call"})),
+        brief("old", "app", json.dumps(good)),
+        brief("old", "bad", "not json"),
+        brief("old", "odd", json.dumps({"status": "ok", "risk": "<b>catastrophic</b>", "headline": "x" * 900})),
+        brief("restart", "app", json.dumps(dict(good, headline="a newer run"))),
+    ]
+    (waiting,) = view(actions=actions)["waiting"]
+    app, net, odd = waiting["briefs"]
+    assert app == {
+        "root": "app", "ok": True, "risk": "high", "plan": "1a2b3c4d5e6f", "headline": "Replaces the bucket",
+        "summary": "One bucket is replaced.", "blastRadius": "The site", "irreversible": ["Objects"],
+        "rollback": "Revert", "watch": ["a", "b", "c"], "reasons": ["1 deleted"], "omitted": 2,
+        "unavailable": "", "model": "us.anthropic.claude-opus-5-5",
+    }
+    assert (net["ok"], net["risk"], net["unavailable"]) == (False, "low", "Bedrock denied the call")
+    assert odd["risk"] is None and len(odd["headline"]) == 160
+    (waiting,) = view()["waiting"]
+    assert waiting["briefs"] == []
 
 
 def test_live_is_the_last_successful_deploy_not_the_latest_execution():

@@ -618,6 +618,45 @@ name, not a custom one), and the CodeConnections app's token cannot be obtained 
 * Opening a closed deploy stage releases whatever is parked in front of it, which may be an old
   commit. Before turning `deploy_enabled` on, stop that execution.
 
+## A role for Claude sessions: read pipelines, never approve
+
+A Claude session that debugs a pipeline needs its state, its build logs and the events of the
+stacks it deploys. It should not be able to approve a deploy, and "it was told not to" is not a
+control. `tools_app.py` deploys one IAM role per account that puts the rule into IAM, where
+CloudTrail records every call under the role's name:
+
+```bash
+cdk -a "python3 tools_app.py" deploy            # stack ClaudePipelineTools, role claude-pipeline-tools
+```
+
+| The role can | How |
+| --- | --- |
+| Read pipelines | definitions, state, executions, action executions (with their output variables) and tags |
+| Read builds and logs | CodeBuild builds and projects, and log groups under `/aws/codebuild/` only |
+| Read stacks | CloudFormation status, events and resources (not templates) |
+| Start a run | only on a pipeline tagged `specter:claude-start = allow`: `StandardPipeline(claude_can_start=True)` |
+
+Everything else is refused by an explicit Deny on every action that is not on that list, so
+attaching a broader policy to the role later does not widen it, and the same policy is the role's
+permissions boundary. `codepipeline:PutApprovalResult` is also denied by name, together with
+retry, rollback, stage transitions, condition overrides, pipeline updates and pipeline tagging
+(so the role cannot give itself the start tag). A run the role starts still stops at the
+pipeline's manual approval. The role cannot read secrets, parameters, S3 objects (saved plans,
+state) or any other log group.
+
+Use it through an AWS profile that assumes it:
+
+```ini
+[profile claude-pipelines]
+role_arn = arn:aws:iam::<account>:role/claude-pipeline-tools
+source_profile = <your own profile>
+region = us-east-1
+```
+
+By default the account itself is trusted, so any of its users or roles that may call
+`sts:AssumeRole` can use the role. Narrow that with `-c trusted=<arn>[,<arn>]`. Sessions last one
+hour. `PipelineToolsRole` is the same thing as a construct, for a stack of your own.
+
 ## This repo's own CI
 
 `ci_app.py` deploys the library's own `PullRequestChecks` for this repo, with a

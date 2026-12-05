@@ -7,6 +7,7 @@ from .pull_request import PullRequestChecks
 from .runtimes import Runtime
 from .status import DEFAULT_APP_KEY, CommitStatusReporter
 from .terraform import TerraformRoot
+from .tools_role import PipelineToolsRole, PipelineToolsStack
 
 __all__ = [
     "DEFAULT_APP_KEY",
@@ -17,6 +18,8 @@ __all__ = [
     "Gate",
     "GitHubConnectionStack",
     "PipelineEmails",
+    "PipelineToolsRole",
+    "PipelineToolsStack",
     "PostDeployStep",
     "PullRequestChecks",
     "Runtime",

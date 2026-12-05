@@ -101,7 +101,7 @@ there fails unless your own `policy_statements` grant CloudFormation access.
   Try it once with `deploy_enabled=False`, then enable the deploy.
 
 Pull requests are validated by **`PullRequestChecks`**: one CodeBuild project per
-gate, triggered by a webhook, reporting a commit status per gate. This is a
+gate, triggered by a webhook, reporting a commit status per gate (see "Results on GitHub"). This is a
 separate path on purpose. A CodePipeline V2 pull-request trigger runs the whole
 pipeline including self-mutation, which would let a PR branch rewrite the
 production pipeline before any approval.
@@ -239,16 +239,32 @@ Deploy: Approve -> Deploy-main (EC2: terraform apply tfplan) -> post-deploy step
   root's backend block, such as a custom endpoint, `assume_role` or a profile, are code on main
   and are not second-guessed.
 * `Plan-<name>` runs `plan -out=tfplan` and saves `show -json` and a text rendering. It can read
-  state and hold the lock, but not write or delete state. Its output is the checkout plus the saved
-  plan.
-* `Gate-tf-plan-check-<name>` reads only the plan, with no access to the state bucket. It fails on
+  state and hold the lock, but not write or delete state. The saved plan and its JSON go to the
+  construct's plan bucket, `{repo}-tfplan-{account}-{region}-an`, under `<name>/<sha256>/`; its
+  output artifact is the checkout plus the text rendering only (see "Secrets in the plan").
+* `Gate-tf-plan-check-<name>` fetches the plan JSON by the hash Plan exported and reads only that,
+  with no access to the state bucket. It fails on
   any delete or replace unless `allow_destroy=True`, prints `forget` entries (from `removed`
   blocks) prominently, and runs Checkov's plan checks hardened as in the static gate. Reviewed
   inline `#checkov:skip=` comments apply here too: the checkout travels with the plan, and Checkov
   reads them from it (`--repo-root-for-plan-enrichment`).
-* `Deploy-<name>` belongs to the construct. Its only input is the plan artifact. It re-initialises
-  against the committed lock file and runs exactly `terraform apply tfplan`. Only this role can
-  write state.
+* `Deploy-<name>` belongs to the construct. Its only input is the plan artifact. It fetches the
+  saved plan by the approved hash, re-initialises against the committed lock file and runs exactly
+  `terraform apply tfplan`. Only this role can write state.
+* **The approval shows the plan.** `Plan-<name>` exports the saved plan's SHA-256 and a one-line
+  summary, counted as Terraform's own `Plan:` line counts (a replace is one add and one destroy).
+  The approval message, and so the approval email and the console, lists one line per root before
+  the commit:
+
+  ```
+  infra: 3 to add, 1 to change, 0 to destroy (plan 1a2b3c4d5e6f)
+  Specter099/my-repo commit 0c4f...
+  ```
+
+  `Deploy-<name>` receives Plan's hash through CodePipeline's variables, not through the artifact
+  bucket, and refuses to apply a `tfplan` whose SHA-256 differs. So what is applied is the plan
+  this execution made and the approver was shown, even if the artifact object were rewritten in
+  between. With `require_approval=False` the hash check still runs.
 * Plan and apply run on EC2 (`plan_ec2`, `apply_ec2`; defaults are small with 60 and 120 minutes),
   so a long apply is not killed half-way.
 * `TerraformRoot.env` and `secrets` may not set variables that redirect Terraform, the AWS SDK or
@@ -257,8 +273,9 @@ Deploy: Approve -> Deploy-main (EC2: terraform apply tfplan) -> post-deploy step
   (`AWS_MAX_ATTEMPTS`, `AWS_RETRY_MODE`), `CODEBUILD_*`, `PATH`, `HOME` and `CI`. The backend's
   region is the stack's; a provider that needs another region sets it in its own block.
 * `assert_standard_contract(..., terraform=ROOT)` checks all of this, via `assert_applies_plan` and
-  `assert_state_bucket`: exact command lists, environment variables, artifact wiring, and IAM with
-  wildcards taken into account.
+  `assert_state_bucket`: exact command lists, environment variables, artifact wiring, that Deploy's
+  only action-level variable is its own Plan's hash and that the approval shows each Plan's
+  summary, and IAM with wildcards taken into account.
   * The Plan, plan-check and Deploy roles are read strictly: no managed policies, no `NotAction`.
   * Every other role, user and group, and any policy attached to a principal outside the
     template, is read leniently. That covers inline and managed policies of the template,
@@ -276,9 +293,16 @@ Deploy: Approve -> Deploy-main (EC2: terraform apply tfplan) -> post-deploy step
 
 **Operating notes.**
 * **Secrets in the plan:** the saved plan and `tfplan.json` contain the prior state and any
-  sensitive values in clear text, and the pipeline's artifact bucket is readable by every step.
-  Keep secrets out of Terraform variables where you can, for example by reading them at apply time
-  from Secrets Manager inside the resource that needs them.
+  sensitive values in clear text (a data source that reads a secret, a provider secret written
+  into a resource). So they never go into the pipeline's artifact bucket, which every step can
+  read. Plan writes them to the plan bucket (private, SSE-S3, retained, TLS only) under
+  `<name>/<sha256>/`; only that root's plan check and Deploy may read them, each by the hash Plan
+  exported through CodePipeline, which must be exactly 64 hex characters before it becomes part of
+  a key. Saved plans expire one day after the longest an approval can wait (`approval_timeout`,
+  default 48 hours, so 3 days). The artifact keeps `tfplan.txt`, Terraform's redacted rendering.
+  The contract (`assert_plan_bucket`, `assert_applies_plan`) checks all of this, and that no other
+  role in the template can read, write, delete or reconfigure saved plans. As before, keep secrets
+  out of Terraform variables where you can.
 * **Stale plans:** a plan is applied only against the state it was made from. If another run
   changes the state first (two releases close together), the later apply fails with "Saved plan
   is stale"; release again to plan afresh. Retrying the stage re-applies the same stale plan.
@@ -366,6 +390,42 @@ CodeBuild project per root, started by an EventBridge schedule:
   `StartBuild` on the drift projects as you would grant the plan role itself.
 * Pass `drift=True` to `assert_standard_contract` to check all of this, via `assert_drift_checks`.
 
+## Terraform: an approval brief from Claude
+
+Optional. With `approval_brief=True`, the approver gets a short reading of each plan next to the
+plan's own summary line: what changes, what could break, what a revert would not undo, and how to
+roll back.
+
+```python
+StandardPipeline(..., terraform=TerraformRoot("infra"), approval_brief=True)
+```
+
+* `Plan-<name>` writes `tfplan.digest.json` into its artifact (it does so in every Terraform
+  pipeline, brief or not). The digest holds resource addresses, types, actions and the *names* of
+  changed attributes, and a risk floor set by fixed rules: `high` for any delete, replace or
+  forget, `medium` when access, network or key resources change or more than 20 resources do,
+  otherwise `low`. It holds no attribute values and no state, so unlike the plan JSON it may sit
+  in the artifact bucket.
+* `Brief-<name>` (Gates stage, Lambda compute, beside the plan check) reads the digest, calls
+  Claude on Amazon Bedrock through the Anthropic SDK (pinned), and exports `TF_PLAN_BRIEF` (one
+  line of JSON for the approval console) and `TF_PLAN_BRIEF_LINE` (shown in the approval message
+  and email, for example `main brief: HIGH risk. Replaces the site bucket`).
+* It is advice, not a gate. No command in the step can fail the build. Without model access, on a
+  refusal or on a malformed answer the brief says `unavailable` with the reason and still carries
+  the digest's counts and risk floor.
+* Claude may raise the risk above the floor and cannot lower it.
+* The brief names the plan's hash and refuses a digest of any other plan; `Deploy-<name>` applies
+  only the plan with that hash. What was briefed is what is applied.
+* The step's role may call `bedrock:InvokeModel` on that one model (its inference profile in the
+  pipeline's region, and the model behind it only through that profile). It cannot read the saved
+  plan, the state or any secret, and it cannot approve.
+* `brief_model` defaults to `us.anthropic.claude-opus-5-5`. The account needs access to the model
+  in Amazon Bedrock. A plan with no changes makes no call. One brief is a few thousand tokens.
+* Contract: pass `approval_brief=True` (and `brief_model` if you changed it) to
+  `assert_standard_contract`. A `Brief-` step the contract was not told about fails it.
+
+Not yet: CDK deploys (there is no saved plan to read), and a cost estimate.
+
 ## Contract tests: `specter_pipeline.testing`
 
 Every consumer must prove the same things about its pipeline. Instead of copying a test file:
@@ -448,10 +508,98 @@ Gate("tf-plan", ["terraform plan -out=tfplan"], ec2=Ec2(size="medium", timeout_m
   with a clear message otherwise. This is from the image's published Dockerfile, not yet from a live
   build.
 
+## Results on GitHub: commit statuses
+
+Every pipeline run and PR check is posted back to the commit it ran on, so anyone who can read the
+repo (a person, a bot, an agent with no AWS access) can tell whether a deploy worked, as they could
+with GitHub Actions:
+
+| Context | What it reports |
+| --- | --- |
+| `specter/deploy` | the whole execution: pending, then success (every stage, so the deploy and post-deploy steps, succeeded), failure or error |
+| `specter/deploy/<Stage>` | each stage: Source, Build, UpdatePipeline, Assets, Gates, Deploy. The deploy stage says "Waiting for approval" while it waits |
+| `specter/<gate>` | each PR check (CodeBuild also posts its own `AWS CodeBuild <region> (<project>)` status) |
+
+Every status ends in success, failure or error. A run that is superseded by a newer one, stopped,
+cancelled, or rejected or expired at approval resolves whatever it left pending; a late event cannot
+turn a result back into pending (only a retry can); an older run of the same commit that ends early
+does not hide a newer run. Each description ends with `[run <id>]`, the first 8 characters of the
+execution or build id. Statuses link to `console_url` (for example your pipeline console,
+`https://<host>/#pipeline/<name>`) or, without it, to the execution in the AWS console.
+
+Read them with:
+
+```bash
+gh api repos/OWNER/REPO/commits/SHA/status --jq '.state, (.statuses[] | [.context, .state, .description] | @tsv)'
+```
+
+**Set-up, once per account.** The function posts as a GitHub App of your own, with only "Commit
+statuses: write" and "Pull requests: read". Its private key is imported into a KMS signing key
+(alias `alias/specter-pipeline-github-status`, `status_app_key=` to change it, tagged
+`GitHubAppId=<id>`): the function asks KMS to sign a 9-minute JWT, swaps it for an installation
+token limited to that one repo and those two permissions, and keeps the token for 50 minutes.
+Nobody can read the key back out of KMS, and there is no long-lived token anywhere.
+
+One script does all of it: creates the app from a manifest (you click "Create" on GitHub), imports
+its key into KMS without writing it to disk, and opens the page to install the app on your repos:
+
+```bash
+cd /tmp && curl -fsSLO https://raw.githubusercontent.com/Specter099/cdk-pipeline-construct/main/scripts/create_status_app.py && python3 create_status_app.py --owner <github-owner> --region <region>
+```
+
+Until the key exists, or while the app is not installed on a repo, the function logs an error per
+event and posts nothing; the pipeline is unaffected. Its own app is needed because CodePipeline has
+no GitHub reporting, CodeBuild's covers only webhook builds (and posts its result under its default
+name, not a custom one), and the CodeConnections app's token cannot be obtained by a Lambda function
+(GetConnectionToken is an IAM permission, not an API). The KMS key costs $1 a month.
+`commit_statuses=False` leaves the reporter out.
+
+## Approvals and notifications
+
+* The pipeline's notification topic receives failed executions and, when `require_approval` is on,
+  "manual approval needed", as plain-text emails (`readable_emails`, on by default). Each one says
+  which pipeline and stage, what happened (the failed action and its error, or the Terraform plan
+  summaries for an approval), the commit SHA and message with a link to it, when in
+  `email_time_zone` (default `America/New_York`), when an approval expires, and a link to
+  `console_url` (or the run in the AWS console):
+
+  ```text
+  Subject: [demo-pipeline] FAILED at Gates: 1a2b3c4 Fix the login redirect
+
+  demo-pipeline failed in the Gates stage.
+
+  Pipeline: demo-pipeline
+  Stage:    Gates
+  Result:   FAILED
+  Why:      unit failed: Build terminated with state: FAILED
+  Commit:   1a2b3c4  Fix the login redirect
+            https://github.com/OWNER/demo/commit/1a2b3c4...
+  When:     Fri Dec 4, 2026 9:46 AM EST
+  Run:      11111111
+
+  Details: https://<console>/#pipeline/demo-pipeline
+  ```
+
+  A small function (`PipelineEmails`, `specter_pipeline/pipeline_email/notify.py`) writes them from
+  the CodePipeline events and publishes them to the topic, so existing subscriptions keep working.
+  `readable_emails=False` brings back the CodeStar notification rule, whose emails are raw JSON but
+  which AWS Chatbot can read.
+* The approval carries the commit ID and message, and its review link opens that commit on GitHub.
+  Check them before approving: an older execution can be waiting ahead of a newer one.
+* An unanswered approval expires after 48 hours, which fails the execution. Change it with
+  `approval_timeout=cdk.Duration.hours(...)` (5 to 86400 minutes).
+* `notification_emails` subscribes addresses to the pipeline's own topic. To share one topic across
+  pipelines, pass `notification_topic=` instead. For an imported topic (`Topic.from_topic_arn`) CDK
+  cannot edit the policy, so with `drift_schedule` it must already allow `events.amazonaws.com`
+  (and with `readable_emails=False`, `codestar-notifications.amazonaws.com`) to `sns:Publish`.
+* Opening a closed deploy stage releases whatever is parked in front of it, which may be an old
+  commit. Before turning `deploy_enabled` on, stop that execution.
+
 ## This repo's own CI
 
-`ci_app.py` deploys the library's own `PullRequestChecks` for this repo. Every PR gets four commit
-statuses:
+`ci_app.py` deploys the library's own `PullRequestChecks` for this repo, with a
+`CommitStatusReporter`. Every PR gets four commit statuses, `specter/<check>` (with the GitHub
+App set up) and CodeBuild's own:
 * `lint`: ruff over the whole repo;
 * `tests`: pytest, on Python+Node because the tests import `aws_cdk`, on EC2 (30 minutes): the
   suite synthesizes hundreds of pipelines and would come close to Lambda's 15-minute limit;

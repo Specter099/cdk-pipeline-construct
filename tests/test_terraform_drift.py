@@ -329,9 +329,11 @@ def test_a_minimized_topic_policy_passes_the_drift_contract():
 
     app = cdk.App(context={"@aws-cdk/aws-iam:minimizePolicies": True})
     stack = cdk.Stack(app, "PipelineStack", env=ENV)
+    # The CodeStar rule (readable_emails=False) and drift both publish: one statement, two services.
     StandardPipeline(stack, "P", repo=REPO, connection_arn=CONN, gates=GATES, terraform=ROOTS,
                      drift_schedule=CRON, synth_commands=["cdk -a 'python3 pipeline_app.py' synth"],
-                     synth_install=["pip install -r requirements.txt"], post_deploy=[POST])
+                     synth_install=["pip install -r requirements.txt"], post_deploy=[POST],
+                     readable_emails=False)
     t = Template.from_stack(stack)
     services = [st["Principal"].get("Service") for pol in t.find_resources("AWS::SNS::TopicPolicy").values()
                 for st in pol["Properties"]["PolicyDocument"]["Statement"] if isinstance(st.get("Principal"), dict)]

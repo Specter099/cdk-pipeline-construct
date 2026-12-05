@@ -1,17 +1,22 @@
 from .compute import Ec2
 from .connection import GitHubConnectionStack
 from .gate import Assembly, DeployStep, Gate, PostDeployStep
+from .notifications import PipelineEmails
 from .pipeline import StandardPipeline, artifact_bucket_purpose
 from .pull_request import PullRequestChecks
 from .runtimes import Runtime
+from .status import DEFAULT_APP_KEY, CommitStatusReporter
 from .terraform import TerraformRoot
 
 __all__ = [
+    "DEFAULT_APP_KEY",
     "Assembly",
+    "CommitStatusReporter",
     "DeployStep",
     "Ec2",
     "Gate",
     "GitHubConnectionStack",
+    "PipelineEmails",
     "PostDeployStep",
     "PullRequestChecks",
     "Runtime",

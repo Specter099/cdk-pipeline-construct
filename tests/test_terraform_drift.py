@@ -1,6 +1,7 @@
 """Scheduled, read-only Terraform drift checks."""
 
 import copy
+import functools
 import json
 import shutil
 import subprocess
@@ -114,8 +115,14 @@ def test_drift_exit_codes(tmp_path, plan_rc, ok, drift):
 # --- the contract rejects ----------------------------------------------------------------------
 
 
+@functools.cache
+def _base_doc():
+    """The drift pipeline's template, synthesized once: every mutation edits a copy."""
+    return tf_build(drift_schedule=CRON).to_json()
+
+
 def mutated(change):
-    doc = copy.deepcopy(tf_build(drift_schedule=CRON).to_json())
+    doc = copy.deepcopy(_base_doc())
     change(doc["Resources"])
     return Template.from_json(doc)
 

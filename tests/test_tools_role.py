@@ -127,7 +127,8 @@ def test_stack_outputs_the_role_arn():
 
 def _pipeline_tags(template: Template) -> list:
     (pipeline,) = template.find_resources("AWS::CodePipeline::Pipeline").values()
-    return pipeline["Properties"].get("Tags", [])
+    # every pipeline carries the cost tag (costs.py); only the start tag matters here
+    return [t for t in pipeline["Properties"].get("Tags", []) if t["Key"] != "specter:pipeline"]
 
 
 def test_pipelines_are_closed_to_starts_unless_they_opt_in():

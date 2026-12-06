@@ -162,7 +162,7 @@ def test_role_puts_under_the_repo_prefix_only_in_the_expected_account(tpl):
     on_backup = [st for st in _role_statements(tpl) if "my-backups" in json.dumps(st["Resource"])]
     assert on_backup == [
         {
-            "Action": ["s3:PutObject", "s3:AbortMultipartUpload"],
+            "Action": "s3:PutObject",
             "Condition": {"StringEquals": {"aws:ResourceAccount": {"Ref": "AWS::AccountId"}}},
             "Effect": "Allow",
             "Resource": {
@@ -340,6 +340,10 @@ def test_bucket_names_with_dots_are_accepted():
 # --- the commands, run for real against a stub aws --------------------------------------------
 
 
+#: The stub aws keeps the file it was asked to upload (the value after --body).
+_KEEP_BODY = 'while [ $# -gt 0 ]; do [ "$1" = --body ] && cp "$2" {dest}; shift; done\n'
+
+
 @pytest.fixture
 def run_env(tmp_path):
     src = tmp_path / "src"
@@ -353,7 +357,7 @@ def run_env(tmp_path):
     calls = tmp_path / "aws-calls"
     # records its arguments and keeps the file it was asked to upload
     (bin_dir / "aws").write_text(
-        f'#!/bin/sh\nprintf "%s\\n" "$@" > {calls}\ncp "$6" {tmp_path}/uploaded.tar.gz\n'
+        f'#!/bin/sh\nprintf "%s\\n" "$@" > {calls}\n{_KEEP_BODY.format(dest=tmp_path / "uploaded.tar.gz")}'
     )
     (bin_dir / "aws").chmod(0o755)
     env = {
@@ -380,8 +384,9 @@ def test_commands_upload_the_checkout_as_a_tarball_named_by_commit(run_env):
     done = _run({**env, COMMIT_ENV: SHA}, env["CODEBUILD_SRC_DIR"])
     assert done.returncode == 0, done.stderr
     assert calls.read_text().splitlines() == [
-        "s3", "cp", "--only-show-errors", "--expected-bucket-owner", "111122223333",
-        str(tmp / "source.tar.gz"), f"s3://my-backups/pipeline-source/Specter099/demo/{SHA}.tar.gz",
+        "s3api", "put-object", "--expected-bucket-owner", "111122223333", "--bucket", "my-backups",
+        "--key", f"pipeline-source/Specter099/demo/{SHA}.tar.gz", "--body", str(tmp / "source.tar.gz"),
+        "--output", "text", "--query", "ETag",
     ]
     assert f"backed up to s3://my-backups/pipeline-source/Specter099/demo/{SHA}.tar.gz" in done.stdout
     with tarfile.open(tmp / "uploaded.tar.gz") as tar:
@@ -406,7 +411,8 @@ def test_sha256_commit_ids_are_accepted(run_env):
     _, env, calls = run_env
     done = _run({**env, COMMIT_ENV: "a" * 64}, env["CODEBUILD_SRC_DIR"])
     assert done.returncode == 0, done.stderr
-    assert calls.read_text().splitlines()[-1].endswith("a" * 64 + ".tar.gz")
+    args = calls.read_text().splitlines()
+    assert args[args.index("--key") + 1].endswith("a" * 64 + ".tar.gz")
 
 
 # --- Git history (history_schedule) -----------------------------------------------------------
@@ -552,7 +558,9 @@ def test_history_commands_bundle_every_ref_and_restore(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     calls = tmp_path / "aws-calls"
-    (bin_dir / "aws").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {calls}\ncp "$6" {tmp_path}/uploaded.bundle\n')
+    (bin_dir / "aws").write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$@" > {calls}\n{_KEEP_BODY.format(dest=tmp_path / "uploaded.bundle")}'
+    )
     (bin_dir / "aws").chmod(0o755)
     bundle = tmp_path / "history.bundle"
     script = "\n".join(f"{cmd.replace(BUNDLE, str(bundle))} || exit $?" for cmd in history_commands())
@@ -561,8 +569,10 @@ def test_history_commands_bundle_every_ref_and_restore(tmp_path):
     done = subprocess.run(["sh", "-c", script], env=env, cwd=src, capture_output=True, text=True, check=False)
     assert done.returncode == 0, done.stdout + done.stderr
     args = calls.read_text().splitlines()
-    assert args[:5] == ["s3", "cp", "--only-show-errors", "--expected-bucket-owner", "111122223333"]
-    assert re.fullmatch(rf"s3://my-backups/pipeline-history/Specter099/demo/\d{{4}}-\d{{2}}-\d{{2}}-{head}\.bundle", args[6])
+    assert args[:6] == ["s3api", "put-object", "--expected-bucket-owner", "111122223333", "--bucket", "my-backups"]
+    assert args[6] == "--key"
+    assert re.fullmatch(rf"pipeline-history/Specter099/demo/\d{{4}}-\d{{2}}-\d{{2}}-{head}\.bundle", args[7])
+    assert args[8:] == ["--body", str(bundle), "--output", "text", "--query", "ETag"]
     assert "refs/tags/v1" in done.stdout and "refs/heads/feature" in done.stdout
     restored = tmp_path / "restored"
     git("clone", "-q", "--mirror", str(tmp_path / "uploaded.bundle"), str(restored), cwd=tmp_path)
@@ -587,3 +597,39 @@ def test_history_commands_refuse_a_shallow_clone(tmp_path):
                           capture_output=True, text=True, check=False)
     assert done.returncode != 0
     assert "shallow clone" in done.stdout
+
+
+# --- the upload commands parse with the real AWS CLI ---------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("aws") is None, reason="needs the AWS CLI")
+@pytest.mark.parametrize("commands", [backup_commands, history_commands], ids=["source", "history"])
+def test_the_upload_command_is_one_the_real_aws_cli_accepts(tmp_path, commands):
+    """The stub above accepts any arguments; the real CLI does not. `aws s3 cp` has no
+    --expected-bucket-owner, and v0.9.0 failed on its first live run because of it. Here the
+    command goes to the real CLI with an endpoint nothing listens on: it must get as far as trying
+    to connect, which only happens once every option has been accepted."""
+    (upload,) = [c for c in commands() if c.startswith("aws ")]
+    body = tmp_path / "file"
+    body.write_bytes(b"x")
+    upload = upload.replace(ARCHIVE, str(body)).replace(BUNDLE, str(body))
+    upload = upload.replace("$(git rev-parse HEAD)", SHA)
+    env = {
+        **os.environ,
+        "AWS_ENDPOINT_URL": "http://127.0.0.1:9",
+        "AWS_ACCESS_KEY_ID": "AKIAEXAMPLE",
+        "AWS_SECRET_ACCESS_KEY": "example",
+        "AWS_DEFAULT_REGION": "us-east-1",
+        "AWS_CONFIG_FILE": str(tmp_path / "none"),
+        "AWS_SHARED_CREDENTIALS_FILE": str(tmp_path / "none"),
+        "AWS_MAX_ATTEMPTS": "1",
+        BUCKET_ENV: "my-backups",
+        PREFIX_ENV: "pipeline-source/Specter099/demo/",
+        OWNER_ENV: "111122223333",
+        COMMIT_ENV: SHA,
+    }
+    done = subprocess.run(["sh", "-c", upload], env=env, capture_output=True, text=True, check=False, timeout=60)
+    out = done.stdout + done.stderr
+    assert done.returncode != 0  # nothing is listening
+    assert "Could not connect to the endpoint URL" in out, out
+    assert "Unknown options" not in out and "usage:" not in out, out

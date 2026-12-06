@@ -2,3 +2,6 @@
 pytest>=7.4.0
 pytest-xdist>=3.8.0
 ruff==0.17.6
+# Runs test_the_upload_command_is_one_the_real_aws_cli_accepts: the backup's upload commands must
+# parse with a real AWS CLI, not only a stub.
+awscli>=1.46.0

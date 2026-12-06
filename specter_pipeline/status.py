@@ -3,11 +3,14 @@
 A deploy through CodePipeline is otherwise visible only in AWS. This construct posts each run's
 result to the commit it deployed, so it reads like GitHub Actions did:
 
-* ``specter/deploy``          the whole execution: pending, then success, failure or error
-* ``specter/deploy/<Stage>``  each stage (Source, Build, UpdatePipeline, Assets, Gates, Deploy);
-                              the deploy stage says when it is waiting for approval
-* ``specter/<gate>``          each PR check (CodeBuild's own status, which it posts under its
-                              default name, is kept as well)
+* ``specter/pipeline``          the whole execution: pending, then success, failure or error
+* ``specter/pipeline/<Stage>``  each stage (Source, Build, UpdatePipeline, Assets, Gates, Deploy);
+                                the deploy stage says when it is waiting for approval
+* ``specter/<gate>``            each PR check (CodeBuild's own status, which it posts under its
+                                default name, is kept as well)
+
+The run's status is ``pipeline``, not ``deploy``: a run on the branch goes through Source, Build
+and Gates before anything deploys, and only ``specter/pipeline/Deploy`` is the deploy itself.
 
 Every status ends in success, failure or error, including runs that are superseded, stopped,
 cancelled or rejected at approval (see ``commit_status/handler.py``). For an agent or script::
@@ -77,6 +80,9 @@ class CommitStatusReporter(Construct):
         checks = dict(pr_checks or {})
         if pipeline_name is None and not checks:
             raise ValueError("nothing to report: give a pipeline_name, pr_checks or both")
+        if "pipeline" in checks.values():
+            # Its status, specter/pipeline, would be the same context as the pipeline run's.
+            raise ValueError("a PR check cannot be named 'pipeline': specter/pipeline is the run's")
         subject = pipeline_name or repo
 
         if not app_key.startswith("alias/"):

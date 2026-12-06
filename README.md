@@ -223,8 +223,13 @@ Every run then copies the commit it fetched to
   storage for one compressed copy per run.
 * **Why not CodePipeline's S3 deploy action.** Its object key documents only `{datetime}` and
   `{uuid}`, not the commit, and CDK grants its role `s3:DeleteObject*` on the whole bucket.
-* Not yet proven on a live pipeline: turn it on for one repo and check that the object appears
-  after a run before rolling it out.
+* **Limits.** One `PutObject` per upload, so up to 5 GB. A bucket encrypted with a
+  customer-managed KMS key is not supported yet: the role has no `kms:GenerateDataKey`.
+* **If a backup failure blocks the pipeline.** The Backup action runs in Build, before
+  `UpdatePipeline`, so a fix to the backup cannot deploy itself while Build fails. Deploy the
+  pipeline stack once by hand from the fixed `main`
+  (`cdk deploy -a "python3 pipeline_app.py" <PipelineStack>`), then retry the failed Build stage.
+  To release while the bucket itself is being fixed, remove `source_backup` the same way.
 
 #### Git history (`history_schedule`)
 
@@ -234,18 +239,23 @@ SourceBackup(bucket="my-backups", history_schedule="cron(17 3 * * ? *)")   # dai
 
 The per-run backup has no history, so a separate CodeBuild project backs it up on a schedule,
 built like the Terraform drift check. Each run clones the pipeline's branch through the shared
-connection with full history, refuses a shallow clone, logs every branch and tag it got, runs
-`git bundle create --all` and `git bundle verify`, and uploads
+connection with full history and refuses a shallow clone. CodeBuild's clone keeps every branch but
+the checked-out one as `refs/remotes/origin/*`, so each becomes a local branch first. It then logs
+every branch and tag, runs `git bundle create HEAD --branches --tags` and `git bundle verify`, and
+uploads
 `s3://<bucket>/pipeline-history/<owner>/<name>/<date>-<commit>.bundle` (`history_prefix=` to change).
 
 * **Restore.** `aws s3 cp s3://<bucket>/pipeline-history/<owner>/<name>/<file>.bundle /tmp/` then
-  `git clone /tmp/<file>.bundle restored` (or `git clone --mirror` for every ref).
+  `git clone --mirror /tmp/<file>.bundle restored.git`: every branch and tag, as on GitHub. To put
+  it back on a remote: `git -C restored.git push --mirror <new-remote-url>`. A plain `git clone`
+  also gets every commit, with the other branches as `origin/*`.
 * **Same rules as the per-run backup**: construct-only commands on 1 GB Lambda compute, put-only
   under its prefix, bucket owner pinned, no read, list or delete. It also holds the connection token
   for its own checkout, as the PR checks and drift checks do. A failed or stopped run is published to
   the pipeline's notification topic.
-* **Which refs.** The branch's full history is certain. Whether CodeBuild's clone also brings every
-  other branch and tag is not yet proven: the build log lists the refs that went into the bundle.
+* **Which refs.** Every branch and tag on GitHub, confirmed on a live run (bundles made before
+  v0.9.2 hold the other branches as `refs/remotes/origin/*`; `git clone --mirror` still restores
+  them). The build log lists every ref that went into the bundle.
 * **Limits.** Lambda compute stops at 15 minutes; a very large repo would need EC2 compute.
 * **Cost.** About 20 seconds of 1 GB Lambda a run (about $0.0004), plus storage of one full
   bundle a run. Expire old bundles with a lifecycle rule on `pipeline-history/`.

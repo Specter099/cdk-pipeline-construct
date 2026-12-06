@@ -204,6 +204,12 @@ def test_a_pipeline_not_listed_as_approvable_refuses():
     refused(403, "not-approvable", body=request(pipeline="someone-elses"))
 
 
+def test_a_star_lets_the_console_approve_any_pipeline(monkeypatch):
+    monkeypatch.setenv("APPROVABLE_PIPELINES", "*")
+    status, body, _ = call(body=request(pipeline="someone-elses"))
+    assert body.get("code") != "not-approvable"
+
+
 def test_a_rejection_needs_a_reason():
     refused(400, "reason-needed", body=request(comment="   "))
 

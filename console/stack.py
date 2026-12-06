@@ -297,6 +297,9 @@ class PipelineConsoleStack(cdk.Stack):
     # --- approving ------------------------------------------------------------
     def _approving(self, config: Settings, api, authorizer, client, url: str) -> None:
         names = config.approvable_pipelines
+        # "*": every pipeline in this account and region, including ones made later
+        everything = names == ("*",)
+        pipelines = ["*"] if everything else list(names)
         audit = dynamodb.Table(
             self,
             "Audit",
@@ -328,7 +331,7 @@ class PipelineConsoleStack(cdk.Stack):
         function.add_to_role_policy(
             iam.PolicyStatement(
                 actions=CHECK_ACTIONS,
-                resources=[self.format_arn(service="codepipeline", resource=n) for n in names],
+                resources=[self.format_arn(service="codepipeline", resource=n) for n in pipelines],
             )
         )
         # write only: no read, update or delete of past records
@@ -339,7 +342,11 @@ class PipelineConsoleStack(cdk.Stack):
         approver = iam.Role(
             self,
             "Approver",
-            description="Answers approvals of the listed pipelines, for the pipeline console only",
+            description=(
+                "Answers approvals of every pipeline, for the pipeline console only"
+                if everything
+                else "Answers approvals of the listed pipelines, for the pipeline console only"
+            ),
             assumed_by=iam.ArnPrincipal(function.role.role_arn),
             max_session_duration=cdk.Duration.hours(1),
         )
@@ -356,7 +363,7 @@ class PipelineConsoleStack(cdk.Stack):
                 actions=["codepipeline:PutApprovalResult"],
                 # pipeline/stage/action: any approval action of these pipelines
                 resources=[
-                    self.format_arn(service="codepipeline", resource=f"{n}/*/*") for n in names
+                    self.format_arn(service="codepipeline", resource=f"{n}/*/*") for n in pipelines
                 ],
             )
         )

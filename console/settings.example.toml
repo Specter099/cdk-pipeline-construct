@@ -20,7 +20,8 @@ hosted_zone_id = ""                 # e.g. "Z0000000000000"
 # --- approving in the console ------------------------------------------------
 # Pipelines the console may approve and reject. Every pipeline is shown; only these get buttons,
 # and the approver role can answer approvals of these pipelines only. Empty: read-only.
-approvable_pipelines = []           # e.g. ["my-app-pipeline"]
+# ["*"] approves every pipeline in the account and region, including pipelines made later.
+approvable_pipelines = []           # e.g. ["my-app-pipeline"] or ["*"]
 fresh_sign_in_minutes = 10          # approving needs a sign-in at most this old (1 to 60)
 
 # --- approval emails that open the console -----------------------------------

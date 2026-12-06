@@ -305,7 +305,7 @@ def handler(event: dict, context: object, clients: dict | None = None) -> dict:
             raise Refused(415, "bad-request", "Send JSON.")
         approvable = set(filter(None, os.environ.get("APPROVABLE_PIPELINES", "").split(",")))
         request = parse(event.get("body"))
-        if request["pipeline"] not in approvable:
+        if "*" not in approvable and request["pipeline"] not in approvable:
             raise Refused(403, "not-approvable", "This console may not approve that pipeline.")
         signed_in = int(claims.get("auth_time", 0) or 0)
         if time.time() - signed_in > int(os.environ["FRESH_SIGN_IN_SECONDS"]):

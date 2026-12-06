@@ -4,7 +4,7 @@ A phone-friendly web page over CodePipeline. It shows what is waiting for approv
 each approval is for, whether a newer commit is waiting behind it, what is live, and each
 pipeline's stages and history, with a link to every commit's PR.
 
-You can **approve or reject** from the page for the pipelines listed in `approvable_pipelines`;
+You can **approve or reject** from the page for the pipelines listed in `approvable_pipelines` (`["*"]` means every pipeline, including ones made later);
 every other pipeline is shown read-only, with a link to the AWS console. It is not part of the
 `specter-pipeline` package: installing the construct does not pull it in.
 

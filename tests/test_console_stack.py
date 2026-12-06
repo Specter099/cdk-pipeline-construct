@@ -154,6 +154,16 @@ def test_only_the_approver_role_may_answer_and_only_listed_pipelines(approving):
     assert all(a.startswith(("codepipeline:Get", "codepipeline:List")) for a in actions)
 
 
+def test_a_star_lets_the_approver_answer_every_pipeline_including_later_ones():
+    t = synth(approvable_pipelines=("*",))
+    (statement,) = _statements(t, "ApproverDefaultPolicy")
+    assert statement["Action"] == "codepipeline:PutApprovalResult"
+    assert ":*/*/*" in json.dumps(statement["Resource"])
+    text = json.dumps(t.to_json())
+    assert '"APPROVABLE_PIPELINES": "*"' in text
+    t.resource_count_is("AWS::DynamoDB::Table", 1)
+
+
 def test_the_approve_function_checks_assumes_and_records_but_cannot_decide_itself(approving):
     actions = {a for st in _statements(approving, "ApproveServiceRole") for a in _as_list(st["Action"])}
     assert actions == {

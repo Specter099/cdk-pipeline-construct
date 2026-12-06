@@ -69,7 +69,11 @@ class Settings:
                 raise ValueError(f"{name} must be at least 1")
         if self.cache_seconds < 0:
             raise ValueError("cache_seconds cannot be negative")
+        if "*" in self.approvable_pipelines and self.approvable_pipelines != ("*",):
+            raise ValueError('approvable_pipelines: "*" (every pipeline) goes alone')
         for name in self.approvable_pipelines:
+            if name == "*":
+                continue
             if not re.fullmatch(r"[A-Za-z0-9.@_-]{1,100}", name):
                 raise ValueError(f"approvable_pipelines: {name!r} is not a pipeline name")
         if not 1 <= self.fresh_sign_in_minutes <= 60:

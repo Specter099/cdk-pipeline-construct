@@ -152,11 +152,11 @@ class SourceBackup:
 
     def policy_statements(self, repo: str, *, history: bool = False) -> list[iam.PolicyStatement]:
         """Put objects under the repo's prefix, in a bucket the expected account owns. Nothing
-        else in the backup bucket: no read, list or delete. (AbortMultipartUpload lets a failed
-        large upload clean up its parts; it cannot touch a stored object.)"""
+        else in the backup bucket: no read, list or delete. The upload is one ``PutObject``
+        (``aws s3api put-object``, up to 5 GB), so no multipart permission is needed."""
         return [
             iam.PolicyStatement(
-                actions=["s3:PutObject", "s3:AbortMultipartUpload"],
+                actions=["s3:PutObject"],
                 resources=[f"arn:{cdk.Aws.PARTITION}:s3:::{self.bucket}/{self.environment(repo, history=history)[PREFIX_ENV]}*"],
                 conditions={"StringEquals": {"aws:ResourceAccount": self.owner()}},
             )
@@ -173,9 +173,10 @@ def backup_commands() -> list[str]:
         ),
         # tar stores symlinks as links and never follows one out of the checkout.
         f'tar -czf {ARCHIVE} -C "$CODEBUILD_SRC_DIR" .',
+        # s3api, not `aws s3 cp`: only the s3api commands take --expected-bucket-owner.
         (
-            f'aws s3 cp --only-show-errors --expected-bucket-owner "${OWNER_ENV}" {ARCHIVE} '
-            f'"s3://${BUCKET_ENV}/${PREFIX_ENV}${COMMIT_ENV}.tar.gz"'
+            f'aws s3api put-object --expected-bucket-owner "${OWNER_ENV}" --bucket "${BUCKET_ENV}" '
+            f'--key "${PREFIX_ENV}${COMMIT_ENV}.tar.gz" --body {ARCHIVE} --output text --query ETag'
         ),
         f'echo "backed up to s3://${BUCKET_ENV}/${PREFIX_ENV}${COMMIT_ENV}.tar.gz"',
     ]
@@ -195,8 +196,9 @@ def history_commands() -> list[str]:
         f"git bundle create {BUNDLE} --all",
         f"git bundle verify {BUNDLE}",
         (
-            f'aws s3 cp --only-show-errors --expected-bucket-owner "${OWNER_ENV}" {BUNDLE} '
-            f'"s3://${BUCKET_ENV}/${PREFIX_ENV}$(date -u +%Y-%m-%d)-$(git rev-parse HEAD).bundle"'
+            f'aws s3api put-object --expected-bucket-owner "${OWNER_ENV}" --bucket "${BUCKET_ENV}" '
+            f'--key "${PREFIX_ENV}$(date -u +%Y-%m-%d)-$(git rev-parse HEAD).bundle" --body {BUNDLE} '
+            "--output text --query ETag"
         ),
         f'echo "history backed up to s3://${BUCKET_ENV}/${PREFIX_ENV}"',
     ]

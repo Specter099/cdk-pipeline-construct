@@ -19,12 +19,14 @@ bucket so no backup is ever lost to an overwrite.
 
 Git history (``history_schedule=``): the source artifact has no ``.git``, so history comes from a
 separate CodeBuild project on a schedule, like the Terraform drift check. It clones the pipeline's
-branch with full history through the shared connection, refuses a shallow clone, packs every ref it
-has with ``git bundle create --all``, verifies the bundle and uploads it to
+branch with full history through the shared connection and refuses a shallow clone. CodeBuild's
+clone keeps every other branch as ``refs/remotes/origin/*``, so each is first made a local branch;
+then every branch and tag is packed with ``git bundle create``, verified, and uploaded to
 
     s3://<bucket>/<history prefix><date>-<commit>.bundle   default: pipeline-history/<owner>/<name>/
 
-Restore with ``git clone <file>.bundle``. Same put-only, owner-pinned role as the per-run backup,
+Restore with ``git clone --mirror <file>.bundle``: every branch and tag comes back as it is on
+GitHub. Same put-only, owner-pinned role as the per-run backup,
 plus the connection token for its own checkout. A failed run is published to the pipeline's topic.
 """
 
@@ -191,9 +193,15 @@ def history_commands() -> list[str]:
             '[ "$(git rev-parse --is-shallow-repository)" = false ] '
             '|| { echo "shallow clone: the history is incomplete"; exit 1; }'
         ),
-        # What the bundle holds, in the log: every branch and tag the clone brought.
-        "git for-each-ref --format='%(refname) %(objectname:short)'",
-        f"git bundle create {BUNDLE} --all",
+        # The clone has only the checked-out branch under refs/heads; the others are remote-tracking
+        # refs, which a restore would not bring back as branches. Make each one a local branch.
+        (
+            "git for-each-ref --format='%(refname:lstrip=3)' refs/remotes/origin/ | while read -r b; do "
+            '[ "$b" = HEAD ] || git update-ref "refs/heads/$b" "refs/remotes/origin/$b" || exit 1; done'
+        ),
+        # What the bundle holds, in the log: every branch and tag.
+        "git for-each-ref --format='%(refname) %(objectname:short)' refs/heads refs/tags",
+        f"git bundle create {BUNDLE} HEAD --branches --tags",
         f"git bundle verify {BUNDLE}",
         (
             f'aws s3api put-object --expected-bucket-owner "${OWNER_ENV}" --bucket "${BUCKET_ENV}" '

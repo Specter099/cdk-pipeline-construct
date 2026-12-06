@@ -540,21 +540,37 @@ def test_history_prefix_needs_a_schedule_and_folders():
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
-def test_history_commands_bundle_every_ref_and_restore(tmp_path):
+@pytest.mark.parametrize("detached", [False, True], ids=["on-branch", "detached"])
+def test_history_commands_bundle_every_ref_and_restore(tmp_path, detached):
+    """Laid out like CodeBuild's clone: only the checked-out branch is under refs/heads; every
+    other branch is refs/remotes/origin/*. The restore must bring back every branch and tag as on
+    GitHub, including a commit that exists only on another branch."""
+    env_git = {**os.environ, "HOME": str(tmp_path), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+    origin = tmp_path / "origin"
+    origin.mkdir()
     src = tmp_path / "src"
-    src.mkdir()
-    def git(*args, cwd=src):
-        return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
-                              env={**os.environ, "HOME": str(tmp_path), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
-                                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}).stdout
+
+    def git(*args, cwd=origin):
+        return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True, env=env_git).stdout
+
     git("init", "-q", "-b", "main")
     for i in range(3):
-        (src / "f.txt").write_text(f"v{i}\n")
+        (origin / "f.txt").write_text(f"v{i}\n")
         git("add", "f.txt")
         git("commit", "-q", "-m", f"c{i}")
     git("tag", "v1")
-    git("branch", "feature")
-    head = git("rev-parse", "HEAD").strip()
+    git("checkout", "-q", "-b", "claude/feature")
+    (origin / "g.txt").write_text("only on the feature branch\n")
+    git("add", "g.txt")
+    git("commit", "-q", "-m", "feature only")
+    feature_only = git("rev-parse", "HEAD").strip()
+    git("checkout", "-q", "main")
+    git("clone", "-q", str(origin), str(src), cwd=tmp_path)
+    if detached:
+        git("checkout", "-q", "--detach", cwd=src)
+    assert "refs/heads/claude/feature" not in git("for-each-ref", "--format=%(refname)", cwd=src)
+    head = git("rev-parse", "HEAD", cwd=src).strip()
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     calls = tmp_path / "aws-calls"
@@ -573,13 +589,18 @@ def test_history_commands_bundle_every_ref_and_restore(tmp_path):
     assert args[6] == "--key"
     assert re.fullmatch(rf"pipeline-history/Specter099/demo/\d{{4}}-\d{{2}}-\d{{2}}-{head}\.bundle", args[7])
     assert args[8:] == ["--body", str(bundle), "--output", "text", "--query", "ETag"]
-    assert "refs/tags/v1" in done.stdout and "refs/heads/feature" in done.stdout
+    assert "refs/tags/v1" in done.stdout and "refs/heads/claude/feature" in done.stdout
+    # the documented restore: every branch and tag, exactly as on the origin, and nothing else
     restored = tmp_path / "restored"
     git("clone", "-q", "--mirror", str(tmp_path / "uploaded.bundle"), str(restored), cwd=tmp_path)
+    refs = set(git("for-each-ref", "--format=%(refname) %(objectname)", cwd=restored).splitlines())
+    assert refs == set(git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags").splitlines())
     assert git("rev-list", "--count", "main", cwd=restored).strip() == "3"
-    assert {"refs/heads/main", "refs/heads/feature", "refs/tags/v1"} <= set(
-        git("for-each-ref", "--format=%(refname)", cwd=restored).split()
-    )
+    assert git("cat-file", "-t", feature_only, cwd=restored).strip() == "commit"
+    # a plain clone also gets every commit (the other branches as origin/*)
+    plain = tmp_path / "plain"
+    git("clone", "-q", str(tmp_path / "uploaded.bundle"), str(plain), cwd=tmp_path)
+    assert git("cat-file", "-t", feature_only, cwd=plain).strip() == "commit"
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

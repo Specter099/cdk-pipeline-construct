@@ -26,6 +26,8 @@ Design rules baked in:
   ``application_stage`` that is the Synth output; with ``deploy_step`` an ``Assembly`` step
   builds it at the start of the Gates stage, and the deploy step snapshots it and deploys the
   snapshot with a command the construct writes (``DeployStep(stacks=[...])``).
+* Optional source backup (``source_backup=SourceBackup(...)``): a ``Backup`` action beside Synth
+  copies each run's code to ``s3://<bucket>/<prefix><commit>.tar.gz`` (see ``backup.py``).
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ from collections.abc import Sequence
 import aws_cdk as cdk
 from aws_cdk import aws_codebuild as codebuild
 from aws_cdk import aws_codepipeline as codepipeline
+from aws_cdk import aws_codepipeline_actions as codepipeline_actions
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_sns as sns
@@ -44,6 +47,7 @@ from aws_cdk import aws_sns_subscriptions as subscriptions
 from aws_cdk import pipelines
 from constructs import Construct
 
+from .backup import BACKUP_ACTION, COMMIT_ENV, SourceBackup, backup_commands
 from .brief import (
     BRIEF_LINE_VAR,
     BRIEF_MODEL_ENV,
@@ -217,10 +221,15 @@ class StandardPipeline(Construct):
         ignore_paths: Sequence[str] = (),
         monthly_budget_usd: float | None = None,
         arch: Arch = Arch.X86_64,
+        source_backup: SourceBackup | None = None,
     ) -> None:
         super().__init__(scope, construct_id)
         if not isinstance(arch, Arch):
             raise TypeError(f"arch must be an Arch (Arch.X86_64 or Arch.ARM64), got {arch!r}")
+        if source_backup is not None and not isinstance(source_backup, SourceBackup):
+            raise TypeError(
+                f"source_backup must be a SourceBackup(bucket=...), got {source_backup!r}"
+            )
         approval_minutes = int(
             (approval_timeout or DEFAULT_APPROVAL_TIMEOUT).to_minutes()
         )
@@ -718,6 +727,48 @@ class StandardPipeline(Construct):
             self.pipeline.add_wave(DEPLOY_WAVE, pre=pre, post=[*steps, *post])
 
         self.pipeline.build_pipeline()
+
+        # --- source backup: each run's code to S3, beside Synth --------------
+        # In the Build stage, not the Gates wave, so a commit whose synth or self-mutation fails
+        # is still backed up. Construct-only commands; the repo's files are only packed.
+        self.source_backup: codebuild.PipelineProject | None = None
+        if source_backup is not None:
+            (source_action,) = cp_pipeline.stages[0].actions
+            (source_artifact,) = source_action.action_properties.outputs or []
+            # source.source_attribute() resolves only inside CDK Pipelines' own steps; this is
+            # a plain action, so name the source action's variable directly.
+            namespace = source_action.action_properties.variables_namespace
+            assert namespace, "the source action has no variables namespace"
+            (build_stage,) = [s for s in cp_pipeline.stages if s.stage_name == "Build"]
+            self.source_backup = codebuild.PipelineProject(
+                self,
+                "SourceBackup",
+                description=f"Pipeline step {name}-pipeline/Build/{BACKUP_ACTION}",
+                environment=_environment(Runtime.PYTHON, 1, arch=arch),
+                environment_variables={
+                    key: codebuild.BuildEnvironmentVariable(value=value)
+                    for key, value in {**BASE_ENV, **source_backup.environment(repo)}.items()
+                },
+                build_spec=codebuild.BuildSpec.from_object(
+                    {"version": "0.2", "phases": {"build": {"commands": backup_commands()}}}
+                ),
+            )
+            for statement in source_backup.policy_statements(repo):
+                self.source_backup.add_to_role_policy(statement)
+            build_stage.add_action(
+                codepipeline_actions.CodeBuildAction(
+                    action_name=BACKUP_ACTION,
+                    project=self.source_backup,
+                    input=source_artifact,
+                    # Beside Synth (same run order): no slower, and runs even if Synth fails.
+                    run_order=1,
+                    environment_variables={
+                        COMMIT_ENV: codebuild.BuildEnvironmentVariable(
+                            value=f"#{{{namespace}.CommitId}}"
+                        )
+                    },
+                )
+            )
 
         # --- pushes that change only ignored paths do not start a run --------
         # GitHub Actions' `on.push.paths-ignore`, for the pipeline. A V2 push trigger with file

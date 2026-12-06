@@ -122,6 +122,7 @@ Lambda compute has no instance, so there is no EC2 user data. The per-repo hooks
 | Skip runs for docs-only pushes | `StandardPipeline(ignore_paths=["docs/**", "**/*.md"])` (below) |
 | Track what the pipeline costs | always tagged `specter:pipeline=<repo name>`; `monthly_budget_usd=5` adds a budget (below) |
 | Half-price Lambda steps (ARM) | `StandardPipeline(arch=Arch.ARM64)` (below) |
+| Back up each run's code to S3 | `StandardPipeline(source_backup=SourceBackup(bucket="..."))` (below) |
 
 ### Pushes that change only ignored paths (`ignore_paths`)
 
@@ -176,6 +177,52 @@ publishing, the gates, the deploy, post-deploy steps and every pull-request chec
 from specter_pipeline import Arch, StandardPipeline
 StandardPipeline(self, "Pipeline", ..., arch=Arch.ARM64)
 ```
+
+### Back up the code to S3 (`source_backup`)
+
+```python
+from specter_pipeline import SourceBackup, StandardPipeline
+StandardPipeline(self, "Pipeline", ..., source_backup=SourceBackup(bucket="my-backups"))
+```
+
+Every run then copies the commit it fetched to
+`s3://<bucket>/pipeline-source/<owner>/<name>/<commit>.tar.gz`. Off by default.
+
+* **Where.** A `Backup` action in the Build stage, beside Synth: no slower, and a commit whose
+  synth or self-mutation fails is still backed up. No new stage, so the stage order and the
+  per-stage commit statuses do not change.
+* **What.** The source artifact: the files at the commit as CodePipeline fetched them, packed
+  with `tar` (symlinks stay links, file modes are kept). No `.git` history: keep that with a
+  Git-level backup (a mirror or `git bundle`). A push that `ignore_paths` skips starts no run,
+  so its files are backed up with the next run.
+* **Who can write.** A CodeBuild project on 1 GB Lambda compute that runs only the construct's
+  commands; nothing from the repo runs. It refuses a commit variable that is not a commit id.
+  Its role may `s3:PutObject` under the repo's prefix only, in a bucket owned by `bucket_owner`
+  (default: the pipeline's account), enforced twice: an `aws:ResourceAccount` condition and
+  `--expected-bucket-owner` on the upload, so a bucket name that changed hands never gets the
+  code. It cannot read, list or delete anything in the backup bucket.
+* **A failed backup fails the run**, so you learn it from the failure email, not on the day you
+  need the backup. To release while the bucket is being fixed, remove `source_backup` in a
+  reviewed change.
+* **The bucket is yours, not the construct's.** Turn versioning on: a re-run of a commit writes
+  the same key, and versions keep both copies. For protection from the pipeline's own account,
+  put the bucket in another account or turn on Object Lock. A lifecycle rule on
+  `pipeline-source/` moves old backups to Glacier or expires them, for every repo at once.
+* **Another account.** `SourceBackup(bucket=..., bucket_owner="<account id>")`, and the bucket's
+  policy must allow `s3:PutObject` on `<prefix>*` to the project's role
+  (`StandardPipeline.source_backup.role`). With S3's default *Bucket owner enforced* object
+  ownership the objects belong to the bucket's account. A bucket in another Region should work
+  (the AWS CLI follows a bucket's Region), but a bucket in the pipeline's Region is simplest.
+* **Many repos, one bucket.** Each repo writes under its own `pipeline-source/<owner>/<name>/`
+  and cannot write anywhere else. Set `prefix="..."` (folders ending in `/`) for another layout.
+* **Restore.** `aws s3 cp s3://<bucket>/pipeline-source/<owner>/<name>/<commit>.tar.gz - | tar -xzf - -C restored/`
+* **Cost.** One CodePipeline V2 action minute per run ($0.002; the first 100 a month in an
+  account are free) and about 10 seconds of 1 GB Lambda compute (about $0.0002), plus S3
+  storage for one compressed copy per run.
+* **Why not CodePipeline's S3 deploy action.** Its object key documents only `{datetime}` and
+  `{uuid}`, not the commit, and CDK grants its role `s3:DeleteObject*` on the whole bucket.
+* Not yet proven on a live pipeline: turn it on for one repo and check that the object appears
+  after a run before rolling it out.
 
 ## Runtimes (verified against live Lambda compute images)
 
@@ -522,7 +569,9 @@ def test_pipeline(template):
 ```
 
 Pass `assembly=`, `deploy_step=` and `post_deploy=` too, so that each step's expected runtime and
-compute are known and its pinned toolchain is checked exactly. `post_deploy=` is required whenever
+compute are known and its pinned toolchain is checked exactly. Pass `source_backup=` exactly as
+the pipeline gets it: the Build stage must then back up the source (`assert_source_backup`), and
+without it must be Synth alone. `post_deploy=` is required whenever
 the pipeline has post-deploy steps: an undeclared `Post-*` step fails the contract instead of
 skipping its checks.
 

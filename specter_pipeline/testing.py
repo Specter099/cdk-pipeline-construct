@@ -26,6 +26,15 @@ from collections.abc import Iterable, Mapping, Sequence
 
 from aws_cdk.assertions import Template
 
+from .backup import (
+    BACKUP_ACTION,
+    BUCKET_ENV,
+    COMMIT_ENV,
+    OWNER_ENV,
+    PREFIX_ENV,
+    SourceBackup,
+    backup_commands,
+)
 from .brief import (
     BRIEF_LINE_VAR,
     BRIEF_MODEL_ENV,
@@ -1675,6 +1684,106 @@ def assert_artifact_bucket(template: Template, name: str) -> None:
     ), "artifact bucket allows public access"
 
 
+#: What the backup role must never do to the backup bucket or its objects: read the code back,
+#: list it, delete or overwrite history, or change the bucket's protection.
+_BACKUP_FORBIDDEN = (
+    "s3:GetObject",
+    "s3:GetObjectVersion",
+    "s3:ListBucket",
+    "s3:ListBucketVersions",
+    "s3:DeleteObject",
+    "s3:DeleteObjectVersion",
+    "s3:PutObjectAcl",
+    "s3:PutObjectRetention",
+    "s3:PutObjectLegalHold",
+    "s3:BypassGovernanceRetention",
+    "s3:PutBucketPolicy",
+    "s3:PutBucketVersioning",
+    "s3:PutLifecycleConfiguration",
+    "s3:DeleteBucket",
+)
+
+
+def assert_source_backup(template: Template, repo: str, backup: SourceBackup | None) -> None:
+    """Without ``source_backup`` the Build stage is Synth alone. With it, a ``Backup`` action runs
+    beside Synth on the source artifact with the commit from the source action's variables, its
+    project runs exactly the construct's commands, and its role may only put objects under the
+    repo's prefix in a bucket owned by the expected account: no read, list, delete or bucket
+    changes."""
+    stage = _stage(template, "Build")
+    names = sorted(a["Name"] for a in stage["Actions"])
+    expected = sorted(["Synth", *([BACKUP_ACTION] if backup is not None else [])])
+    assert names == expected, f"Build stage actions are {names}, expected {expected}"
+    backup_projects = [
+        lid for lid, r in projects(template).items()
+        if str(r["Properties"].get("Description", "")).startswith("Pipeline step ")
+        and _project_step_name(r["Properties"]) == BACKUP_ACTION
+    ]
+    if backup is None:
+        assert not backup_projects, "a Backup project exists but source_backup is not set"
+        return
+    actions = {a["Name"]: a for a in stage["Actions"]}
+    synth, action = actions["Synth"], actions[BACKUP_ACTION]
+    assert action["ActionTypeId"] == {
+        "Category": "Build", "Owner": "AWS", "Provider": "CodeBuild", "Version": "1"
+    }, f"Backup is not a CodeBuild action: {action['ActionTypeId']}"
+    assert action["InputArtifacts"] == synth["InputArtifacts"], (
+        "Backup does not read the source artifact Synth reads"
+    )
+    assert not action.get("OutputArtifacts"), "Backup produces an artifact"
+    # beside Synth: a commit whose synth fails is still backed up
+    assert action["RunOrder"] == synth["RunOrder"], "Backup does not run beside Synth"
+    namespace = _stage(template, "Source")["Actions"][0].get("Namespace")
+    action_env = json.loads(action["Configuration"].get("EnvironmentVariables", "[]"))
+    assert action_env == [
+        {"name": COMMIT_ENV, "type": "PLAINTEXT", "value": f"#{{{namespace}.CommitId}}"}
+    ], f"Backup is not given the source action's commit: {action_env}"
+
+    ref = action["Configuration"]["ProjectName"]
+    assert ref.get("Ref") in backup_projects, "Backup runs a project that is not the backup step's"
+    props = projects(template)[ref["Ref"]]["Properties"]
+    assert _buildspec_commands(props) == backup_commands(), (
+        f"Backup runs commands other than the construct's: {_buildspec_commands(props)}"
+    )
+    spec = _read_buildspec(props) or {}
+    assert set(spec.get("phases", {})) == {"build"} and set(spec) == {"version", "phases"}, (
+        "Backup's buildspec has more than the construct's build phase"
+    )
+    env = {v["Name"]: v["Value"] for v in props["Environment"].get("EnvironmentVariables", [])}
+    assert set(env) == {"CI", BUCKET_ENV, PREFIX_ENV, OWNER_ENV}, (
+        f"Backup's project variables are {sorted(env)}: only CI and the backup's own"
+    )
+    for key, value in {"CI": "true", **backup.environment(repo)}.items():
+        if isinstance(value, str) and not re.search(r"\$\{Token\[", value):
+            assert env[key] == value, f"Backup's {key} is {env[key]!r}, expected {value!r}"
+    prefix = backup.key_prefix(repo)
+    assert env[PREFIX_ENV] == prefix, f"Backup writes under {env[PREFIX_ENV]!r}, expected {prefix!r}"
+
+    # The role: put under the prefix, nothing else on the backup bucket.
+    role = props["ServiceRole"]["Fn::GetAtt"][0]
+    ctx = _Ctx(template)
+    bucket = _resource_text(env[BUCKET_ENV], ctx)
+    bucket_arn = f"arn:aws:s3:::{bucket}"
+    key = f"{bucket_arn}/{prefix}{'0' * 40}.tar.gz"
+    assert _grants(template, role, "s3:PutObject", key), (
+        f"the Backup role cannot put {prefix}<commit>.tar.gz in the backup bucket"
+    )
+    outside = [f"{bucket_arn}/x.tar.gz", f"{bucket_arn}/{prefix.rstrip('/')}-other/x.tar.gz"]
+    assert not _grants(template, role, "s3:PutObject", outside), (
+        f"the Backup role can write outside {prefix!r} in the backup bucket"
+    )
+    for denied in _BACKUP_FORBIDDEN:
+        assert not _grants(template, role, denied, [bucket_arn, key]), (
+            f"the Backup role is allowed {denied} on the backup bucket"
+        )
+    owner = env[OWNER_ENV]
+    for _, stmt in _role_policy_statements(template, {role}):
+        if any(f":s3:::{bucket}" in _resource_text(r, ctx) for r in _as_list(stmt.get("Resource", []))):
+            assert stmt.get("Condition") == {"StringEquals": {"aws:ResourceAccount": owner}}, (
+                f"a Backup role statement on the backup bucket does not pin the bucket owner: {stmt}"
+            )
+
+
 def assert_pr_checks(
     template: Template,
     gates: Sequence[Gate],
@@ -1857,8 +1966,12 @@ def assert_standard_contract(
     commit_statuses: bool = True,
     approval_brief: bool = False,
     brief_model: str = DEFAULT_BRIEF_MODEL,
+    source_backup: SourceBackup | None = None,
 ) -> None:
     """Every invariant a StandardPipeline must satisfy. Repo-specific checks go alongside.
+
+    ``source_backup`` as given to the pipeline: with it the Build stage must back up the source
+    (``assert_source_backup``), and without it the Build stage must be Synth alone.
 
     ``approval_brief`` (and ``brief_model``, when it is not the default) as given to the
     pipeline: each Terraform root then has a ``Brief-<name>`` step, and otherwise none.
@@ -1955,6 +2068,7 @@ def assert_standard_contract(
     assert_restart_on_update(template)
     assert_artifact_bucket(template, name)
     assert_source(template, repo, base_branch)
+    assert_source_backup(template, repo, source_backup)
     if pull_request_checks:
         assert_pr_checks(template, gates, name, base_branch)
         assert_pr_roles_least_privilege(template, name)
@@ -2012,6 +2126,7 @@ __all__ = [
     "assert_pr_roles_least_privilege",
     "assert_restart_on_update",
     "assert_source",
+    "assert_source_backup",
     "assert_stage_order",
     "assert_standard_contract",
     "assert_state_bucket",

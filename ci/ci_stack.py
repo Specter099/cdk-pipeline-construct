@@ -63,6 +63,8 @@ class LibraryCiStack(cdk.Stack):
             connection_arn=connection_arn,
             gates=CI_GATES,
             name_prefix=NAME_PREFIX,
+            # The reporter below posts specter/<check>; CodeBuild's own would show each check twice.
+            report_build_status=False,
         )
         # Results as specter/<check>: CodeBuild reports its own under its default name only.
         self.statuses = CommitStatusReporter(

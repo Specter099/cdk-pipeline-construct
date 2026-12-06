@@ -5,9 +5,9 @@ trigger runs the *whole* pipeline, including the self-mutation step that
 rewrites the pipeline from the checked-out revision. A pull-request branch
 would then be able to rewrite the production pipeline before any approval.
 Plain CodeBuild webhook projects have no self-mutation and no deploy rights,
-and they report a commit status back to the PR (one per gate, under CodeBuild's
-default name; ``CommitStatusReporter`` adds ``specter/<gate>``), which a
-CodePipeline PR trigger does not.
+and they report a commit status back to the PR, which a CodePipeline PR trigger
+does not: ``specter/<gate>`` from ``CommitStatusReporter`` when the pipeline has
+one, otherwise CodeBuild's own (``report_build_status``), never both.
 
 Authorization uses the shared CodeConnections connection through the project
 source's ``Auth`` block (type ``CODECONNECTIONS``).
@@ -63,6 +63,7 @@ class PullRequestChecks(Construct):
         assembly_memory_gb: int = 4,
         assembly_ec2: Ec2 | None = None,
         arch: Arch = Arch.X86_64,
+        report_build_status: bool = True,
     ) -> None:
         super().__init__(scope, construct_id)
         owner, _, repo_name = repo.partition("/")
@@ -111,10 +112,11 @@ class PullRequestChecks(Construct):
                     owner=owner,
                     repo=repo_name,
                     webhook=True,
-                    # Under CodeBuild's default name: with a custom context CodeBuild posted
-                    # "started" under it but the result under the default name, so the custom
-                    # status never left pending. ``CommitStatusReporter`` posts specter/<gate>.
-                    report_build_status=True,
+                    # Off when ``CommitStatusReporter`` posts specter/<gate>, so each check
+                    # shows once. CodeBuild's own status cannot be renamed instead: with a custom
+                    # context it posted "started" under it but the result under its default
+                    # name, so the custom status never left pending.
+                    report_build_status=report_build_status,
                     webhook_filters=[
                         codebuild.FilterGroup.in_event_of(
                             codebuild.EventAction.PULL_REQUEST_CREATED,

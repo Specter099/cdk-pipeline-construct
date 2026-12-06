@@ -12,8 +12,9 @@ from specter_pipeline import DEFAULT_APP_KEY
 from specter_pipeline.testing import assert_no_wildcard_resources
 
 sys.modules.setdefault("boto3", types.SimpleNamespace(client=lambda name: None))
-from test_pipeline import build
+from test_pipeline import GATES, build
 
+from specter_pipeline import testing as contract
 from specter_pipeline.commit_status import handler as h
 
 SHA = "a" * 40
@@ -92,16 +93,40 @@ def test_reporter_reads_only_its_pipeline_its_builds_and_signs_with_the_app_key(
     assert kms["Condition"] == {"ForAnyValue:StringEquals": {"kms:ResourceAliases": [DEFAULT_APP_KEY]}}
 
 
-def test_pr_checks_report_under_codebuilds_own_name(tpl):
-    """With a custom context CodeBuild posted "started" under it but the result under its default
-    name, so every PR kept statuses that never finished. The reporter posts specter/<gate>."""
-    sources = [
+def _pr_sources(t):
+    return [
         r["Properties"]["Source"]
-        for r in tpl.find_resources("AWS::CodeBuild::Project").values()
+        for r in t.find_resources("AWS::CodeBuild::Project").values()
         if r["Properties"].get("Name", "").startswith("demo-pr-")
     ]
+
+
+def test_each_pr_check_reports_once_as_specter_gate(tpl):
+    """The reporter posts specter/<gate>, so CodeBuild's own status is off: one status per check.
+    (CodeBuild's cannot be renamed instead: with a custom context it posted "started" under it but
+    the result under its default name, so the custom status never left pending.)"""
+    sources = _pr_sources(tpl)
     assert sources
-    assert all(s["ReportBuildStatus"] and "BuildStatusConfig" not in s for s in sources)
+    assert all(s.get("ReportBuildStatus") in (False, "false") for s in sources)
+    assert all("BuildStatusConfig" not in s for s in sources)
+
+
+def test_without_the_reporter_codebuild_reports_pr_checks_itself():
+    sources = _pr_sources(build(commit_statuses=False))
+    assert sources
+    assert all(s["ReportBuildStatus"] in (True, "true") for s in sources)
+    contract.assert_pr_checks(build(commit_statuses=False), GATES, "demo")
+
+
+def test_contract_rejects_a_pr_check_that_reports_twice(tpl):
+    import copy
+
+    raw = copy.deepcopy(tpl.to_json())
+    for r in raw["Resources"].values():
+        if r["Type"] == "AWS::CodeBuild::Project" and r["Properties"].get("Name", "").startswith("demo-pr-"):
+            r["Properties"]["Source"]["ReportBuildStatus"] = True
+    with pytest.raises(AssertionError, match="reports twice"):
+        contract.assert_pr_checks(Template.from_json(raw), GATES, "demo")
 
 
 def test_commit_statuses_can_be_turned_off():

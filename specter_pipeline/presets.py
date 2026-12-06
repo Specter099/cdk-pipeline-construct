@@ -109,6 +109,17 @@ def access_analyzer_commands(
     ]
 
 
+def ruff_install(dev_requirements: str) -> str:
+    """Install only the ruff line of ``dev_requirements`` (same version, seconds instead of the
+    whole dev set with aws-cdk-lib). Without a top-level ruff line, install the whole file as
+    before, so a ruff that comes in through ``-r`` or another package is still found."""
+    req = shlex.quote(dev_requirements)
+    return (
+        f"RUFF_REQ=\"$(grep -iE '^ruff([<>=!~ ;[]|$)' {req} | sed -E 's/[[:space:]]+#.*$//' | head -n 1)\"; "
+        f'if [ -n "$RUFF_REQ" ]; then pip install "$RUFF_REQ"; else pip install -r {req}; fi'
+    )
+
+
 def python_cdk_gates(
     *,
     tests: bool = True,
@@ -147,7 +158,7 @@ def python_cdk_gates(
                 'if command -v ruff >/dev/null 2>&1; then ruff check .; else echo "ruff not installed - skipping lint"; fi'
             ],
             Runtime.PYTHON,
-            install=[dev_deps],
+            install=[ruff_install(dev_requirements)],
         ),
         Gate(
             "sast",

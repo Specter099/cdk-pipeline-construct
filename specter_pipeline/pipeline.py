@@ -75,6 +75,7 @@ from .runtimes import (
     DEFAULT_CDK_CLI_VERSION,
     DEFAULT_NODE_VERSION,
     DEFAULT_TERRAFORM_VERSION,
+    Arch,
     Runtime,
     cdk_cli_install,
     join,
@@ -127,9 +128,9 @@ def artifact_bucket_purpose(name: str) -> str:
 
 
 def _environment(
-    runtime: Runtime, memory_gb: int, ec2: Ec2 | None = None
+    runtime: Runtime, memory_gb: int, ec2: Ec2 | None = None, arch: Arch = Arch.X86_64
 ) -> codebuild.BuildEnvironment:
-    return build_environment(runtime, memory_gb, ec2)
+    return build_environment(runtime, memory_gb, ec2, arch)
 
 
 def _secrets_spec(root: TerraformRoot) -> codebuild.BuildSpec | None:
@@ -146,6 +147,7 @@ def _codebuild_step(
     node_version: str,
     terraform_version: str = DEFAULT_TERRAFORM_VERSION,
     cdk_cli_version: str | None = None,
+    arch: Arch = Arch.X86_64,
     extra_policies: Sequence[iam.PolicyStatement] = (),
     additional_inputs: dict[str, pipelines.IFileSetProducer] | None = None,
     primary_output_directory: str | None = None,
@@ -158,14 +160,14 @@ def _codebuild_step(
         additional_inputs=additional_inputs or None,
         primary_output_directory=primary_output_directory,
         commands=join(
-            prelude(spec.runtime, node_version, terraform_version, ec2=spec.ec2 is not None),
+            prelude(spec.runtime, node_version, terraform_version, ec2=spec.ec2 is not None, arch=arch),
             cdk_cli_install(cdk_cli_version) if cdk_cli_version else (),
             spec.install,
             spec.commands,
         ),
         env=spec.environment,
         role_policy_statements=[*extra_policies, *spec.policy_statements],
-        build_environment=_environment(spec.runtime, spec.memory_gb, spec.ec2),
+        build_environment=_environment(spec.runtime, spec.memory_gb, spec.ec2, arch),
         timeout=build_timeout(spec.ec2),
     )
 
@@ -214,8 +216,11 @@ class StandardPipeline(Construct):
         claude_can_start: bool = False,
         ignore_paths: Sequence[str] = (),
         monthly_budget_usd: float | None = None,
+        arch: Arch = Arch.X86_64,
     ) -> None:
         super().__init__(scope, construct_id)
+        if not isinstance(arch, Arch):
+            raise TypeError(f"arch must be an Arch (Arch.X86_64 or Arch.ARM64), got {arch!r}")
         approval_minutes = int(
             (approval_timeout or DEFAULT_APPROVAL_TIMEOUT).to_minutes()
         )
@@ -399,19 +404,19 @@ class StandardPipeline(Construct):
             "Synth",
             input=source,
             commands=join(
-                prelude(Runtime.PYTHON_NODE, node_version),
+                prelude(Runtime.PYTHON_NODE, node_version, arch=arch),
                 cdk_cli_install(cdk_cli_version),
                 synth_install,
                 synth_commands,
             ),
             env={**BASE_ENV, **(synth_env or {})},
             primary_output_directory=synth_output_dir,
-            build_environment=_environment(Runtime.PYTHON, synth_memory_gb),
+            build_environment=_environment(Runtime.PYTHON, synth_memory_gb, arch=arch),
         )
 
         # CDK Pipelines' own projects default to EC2 compute; pin them all.
         node_small = pipelines.CodeBuildOptions(
-            build_environment=_environment(Runtime.NODE, 2)
+            build_environment=_environment(Runtime.NODE, 2, arch=arch)
         )
 
         cp_pipeline = codepipeline.Pipeline(
@@ -459,6 +464,7 @@ class StandardPipeline(Construct):
                 source=source,
                 node_version=node_version,
                 terraform_version=terraform_version,
+                arch=arch,
                 cdk_cli_version=cdk_cli_version,
                 primary_output_directory=assembly.output_dir,
             )
@@ -475,6 +481,7 @@ class StandardPipeline(Construct):
                 source=source,
                 node_version=node_version,
                 terraform_version=terraform_version,
+                arch=arch,
                 additional_inputs=assembly_inputs if gate.uses_assembly else None,
             )
             for gate in gates
@@ -512,7 +519,7 @@ class StandardPipeline(Construct):
                     f"Gate-tf-plan-check-{root.name}",
                     input=plans[root.name],
                     commands=join(
-                        prelude(Runtime.PYTHON, node_version),
+                        prelude(Runtime.PYTHON, node_version, arch=arch),
                         [f"pip install {TF_CHECKOV}"],
                         plan_check_commands(root, root.path),
                     ),
@@ -525,7 +532,7 @@ class StandardPipeline(Construct):
                     role_policy_statements=plan_bucket_policy(
                         self.plan_bucket.bucket_arn, root, write=False
                     ),
-                    build_environment=_environment(Runtime.PYTHON, 2),
+                    build_environment=_environment(Runtime.PYTHON, 2, arch=arch),
                 )
             )
         # Advice for the approver, never a gate: Claude on Bedrock reads Plan's digest (no
@@ -536,7 +543,7 @@ class StandardPipeline(Construct):
                 f"Brief-{root.name}",
                 input=plans[root.name],
                 commands=join(
-                    prelude(Runtime.PYTHON, node_version),
+                    prelude(Runtime.PYTHON, node_version, arch=arch),
                     brief_commands(root.path, root.name),
                 ),
                 env={
@@ -546,7 +553,7 @@ class StandardPipeline(Construct):
                     BRIEF_PLAN_ENV: plans[root.name].exported_variable(PLAN_SHA256_VAR),
                 },
                 role_policy_statements=bedrock_policy(brief_model),
-                build_environment=_environment(Runtime.PYTHON, 2),
+                build_environment=_environment(Runtime.PYTHON, 2, arch=arch),
             )
             # The console reads the JSON from the action's output variables.
             briefs[root.name].exported_variable(BRIEF_VAR)
@@ -588,6 +595,7 @@ class StandardPipeline(Construct):
                 source=source,
                 node_version=node_version,
                 terraform_version=terraform_version,
+                arch=arch,
             )
             for step in post_deploy
         ]
@@ -660,6 +668,7 @@ class StandardPipeline(Construct):
                             source=source,
                             node_version=node_version,
                             terraform_version=terraform_version,
+                            arch=arch,
                         )
                     )
                 steps.append(
@@ -668,7 +677,7 @@ class StandardPipeline(Construct):
                         input=assemble,
                         commands=join(
                             # On EC2, the pinned Node (not the image's) runs the CLI.
-                            prelude(Runtime.NODE, node_version, ec2=deploy_step.ec2 is not None),
+                            prelude(Runtime.NODE, node_version, ec2=deploy_step.ec2 is not None, arch=arch),
                             snapshot_commands("."),
                             cdk_cli_install(cdk_cli_version),
                             [deploy_command(deploy_step.stacks, deploy_step.deploy_args)],
@@ -677,7 +686,7 @@ class StandardPipeline(Construct):
                         env=dict(BASE_ENV),
                         role_policy_statements=[assume_bootstrap],
                         build_environment=_environment(
-                            Runtime.NODE, deploy_step.memory_gb, deploy_step.ec2
+                            Runtime.NODE, deploy_step.memory_gb, deploy_step.ec2, arch
                         ),
                         timeout=build_timeout(deploy_step.ec2),
                     )
@@ -690,6 +699,7 @@ class StandardPipeline(Construct):
                         source=source,
                         node_version=node_version,
                         terraform_version=terraform_version,
+                        arch=arch,
                         cdk_cli_version=cdk_cli_version,
                         extra_policies=[assume_bootstrap],
                     )
@@ -851,6 +861,7 @@ class StandardPipeline(Construct):
                 name_prefix=name,
                 node_version=node_version,
                 terraform_version=terraform_version,
+                arch=arch,
                 assembly_commands=join(
                     cdk_cli_install(cdk_cli_version),
                     assembly.install if assembly else synth_install,

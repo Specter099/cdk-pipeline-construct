@@ -1,0 +1,76 @@
+# Keep the specter-pipeline pin in requirements-pipeline.txt on the construct's latest release.
+# Copied from Specter099/cdk-pipeline-construct (consumer/specter-pipeline-update.yml).
+#
+# Weekly (and on demand): if the latest release of the construct is not the pinned commit, open a
+# PR that pins the release's commit SHA, with the tag in a comment. The pin stays a SHA, never a
+# branch or tag. The PR runs this repo's checks like any other and is merged by a person.
+#
+# Needs: Settings > Actions > General > "Allow GitHub Actions to create and approve pull
+# requests". No third-party actions and no checkout: everything goes through the GitHub API.
+name: Update specter-pipeline
+
+on:
+  schedule:
+    - cron: "23 14 * * 1"   # Mondays 14:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: specter-pipeline-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Open a PR if a newer release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CONSTRUCT: Specter099/cdk-pipeline-construct
+          FILE: requirements-pipeline.txt
+        run: |
+          set -euo pipefail
+          base="$(gh api "repos/$REPO" --jq .default_branch)"
+          if ! tag="$(gh api "repos/$CONSTRUCT/releases/latest" --jq .tag_name 2>/dev/null)" || [ -z "$tag" ]; then
+            echo "$CONSTRUCT has no release yet; nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          sha="$(gh api "repos/$CONSTRUCT/commits/$tag" --jq .sha)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "bad commit for $tag: $sha"; exit 1; }
+          gh api "repos/$REPO/contents/$FILE?ref=$base" > file.json
+          jq -r .content file.json | base64 -d > current.txt
+          pattern='cdk-pipeline-construct\.git@[0-9a-f]{40}'
+          grep -qE "$pattern" current.txt || { echo "no SHA-pinned specter-pipeline line in $FILE"; exit 1; }
+          if grep -qE "cdk-pipeline-construct\.git@$sha([^0-9a-f]|$)" current.txt; then
+            echo "Already on $tag ($sha)." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          sed -E "s~(cdk-pipeline-construct\.git@)[0-9a-f]{40}.*$~\1$sha  # $tag~" current.txt > new.txt
+          branch="specter-pipeline/$tag"
+          if gh api "repos/$REPO/git/ref/heads/$branch" >/dev/null 2>&1; then
+            echo "Branch $branch already exists; its PR is open or was closed on purpose." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          head="$(gh api "repos/$REPO/git/ref/heads/$base" --jq .object.sha)"
+          gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$head" >/dev/null
+          gh api -X PUT "repos/$REPO/contents/$FILE" -f branch="$branch" \
+            -f message="build(deps): specter-pipeline $tag" \
+            -f content="$(base64 -w0 new.txt)" -f sha="$(jq -r .sha file.json)" >/dev/null
+          body="Moves the specter-pipeline pin to [$tag](https://github.com/$CONSTRUCT/releases/tag/$tag) (\`$sha\`).
+
+          Release notes: https://github.com/$CONSTRUCT/releases/tag/$tag
+          Changes since the current pin: https://github.com/$CONSTRUCT/compare/$(grep -oE "$pattern" current.txt | head -n 1 | cut -d@ -f2)...$sha
+
+          Opened by .github/workflows/specter-pipeline-update.yml."
+          if ! url="$(gh api -X POST "repos/$REPO/pulls" -f title="build(deps): specter-pipeline $tag" \
+                -f head="$branch" -f base="$base" -f body="$body" --jq .html_url)"; then
+            echo "Could not open the PR (is 'Allow GitHub Actions to create and approve pull requests' on?)." \
+              "Open it by hand: https://github.com/$REPO/compare/$base...$branch" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "Opened $url" | tee -a "$GITHUB_STEP_SUMMARY"

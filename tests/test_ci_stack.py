@@ -89,3 +89,17 @@ def test_every_gate_installs_with_the_exact_versions():
 def test_lint_covers_the_whole_repo():
     (lint,) = [g for g in CI_GATES if g.name == "lint"]
     assert lint.commands == ["ruff check ."]
+
+
+def test_lint_installs_only_the_pinned_ruff():
+    import re
+    from pathlib import Path
+
+    assert _install("lint") == ["pip install ruff -c constraints-dev.txt"]
+    pins = Path(__file__).parent.parent.joinpath("constraints-dev.txt").read_text()
+    assert re.search(r"^ruff==\d", pins, re.MULTILINE), "constraints-dev.txt must pin ruff"
+
+
+def test_the_suite_runs_in_parallel():
+    (tests,) = [g for g in CI_GATES if g.name == "tests"]
+    assert tests.commands == ["pytest -q -n auto"]

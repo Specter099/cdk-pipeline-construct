@@ -17,12 +17,13 @@ pipeline; the comments say which.
 
 from __future__ import annotations
 
+import copy
 import fnmatch
 import json
 import re
+import weakref
 from collections.abc import Iterable, Mapping, Sequence
 
-from aws_cdk import aws_codebuild as codebuild
 from aws_cdk.assertions import Template
 
 from .brief import (
@@ -50,6 +51,7 @@ from .pipeline import artifact_bucket_purpose
 from .runtimes import (
     NODE_LINUX_X64_SHA256,
     TERRAFORM_LINUX_SHA256,
+    Arch,
     Runtime,
     cdk_cli_install,
     node_tarball_prelude,
@@ -93,6 +95,36 @@ _PR_ROLE_ALLOWED_ACTIONS = frozenset(
 )
 
 
+#: A Template never changes once made, but every ``find_resources``/``to_json`` call is a round
+#: trip into the jsii Node process that serializes the whole template again: measured at about
+#: 94% of a contract check's time. Read it across once per Template and filter in Python.
+_TEMPLATE_JSON: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _template_json(template: Template) -> dict:
+    """The template's JSON, read once per ``Template``. Callers must not mutate it. Anything
+    else that quacks like a Template (a test's editable stand-in) is read every time."""
+    if not isinstance(template, Template):
+        return template.to_json()
+    try:
+        return _TEMPLATE_JSON[template]
+    except KeyError:
+        doc = _TEMPLATE_JSON[template] = template.to_json()
+        return doc
+
+
+def _find_resources(template: Template, cfn_type: str) -> dict:
+    """``template.find_resources(cfn_type)`` from the cached JSON. Each result is a copy, as
+    jsii's is, so a caller that edits it cannot change what the next check reads."""
+    if not isinstance(template, Template):
+        return template.find_resources(cfn_type)
+    return {
+        lid: copy.deepcopy(res)
+        for lid, res in (_template_json(template).get("Resources") or {}).items()
+        if res.get("Type") == cfn_type
+    }
+
+
 def _as_list(value) -> list:
     return value if isinstance(value, list) else [value]
 
@@ -118,13 +150,13 @@ def _role_policy_statements(template: Template, role_ids: set[str]) -> list[tupl
     AWS::IAM::Policy resources and the role's own inline policies. A role with managed policies
     attached is itself a failure here, so it never reaches the caller silently."""
     out: list[tuple[str, dict]] = []
-    roles = template.find_resources("AWS::IAM::Role")
+    roles = _find_resources(template, "AWS::IAM::Role")
     for rid in role_ids:
         props = roles[rid]["Properties"]
         assert not props.get("ManagedPolicyArns"), f"{rid} has managed policies attached"
         for inline in props.get("Policies", []):
             out += [(rid, st) for st in _as_list(inline["PolicyDocument"]["Statement"])]
-    for pol in template.find_resources("AWS::IAM::Policy").values():
+    for pol in _find_resources(template, "AWS::IAM::Policy").values():
         attached = {r["Ref"] for r in pol["Properties"].get("Roles", []) if "Ref" in r}
         for rid in attached & role_ids:
             out += [(rid, st) for st in _as_list(pol["Properties"]["PolicyDocument"]["Statement"])]
@@ -137,13 +169,13 @@ def _role_policy_statements(template: Template, role_ids: set[str]) -> list[tupl
 
 def pipeline(template: Template) -> dict:
     """Properties of the single CodePipeline in ``template``."""
-    found = template.find_resources("AWS::CodePipeline::Pipeline")
+    found = _find_resources(template, "AWS::CodePipeline::Pipeline")
     assert len(found) == 1, f"expected exactly one pipeline, found {len(found)}"
     return next(iter(found.values()))["Properties"]
 
 
 def projects(template: Template) -> dict:
-    return template.find_resources("AWS::CodeBuild::Project")
+    return _find_resources(template, "AWS::CodeBuild::Project")
 
 
 def _read_buildspec(props: dict) -> dict | None:
@@ -238,11 +270,17 @@ def _ec2_preludes(
     runtimes: Iterable[Runtime] = tuple(Runtime), *, ec2: bool = True
 ) -> list[list[str]]:
     return [
-        prelude(rt, v, tf, ec2=ec2)
+        prelude(rt, v, tf, ec2=ec2, arch=arch)
         for rt in runtimes
         for v in NODE_LINUX_X64_SHA256
         for tf in TERRAFORM_LINUX_SHA256
+        # EC2 is always x86; a Lambda step may run on either CPU (StandardPipeline(arch=...)).
+        for arch in ((Arch.X86_64,) if ec2 else tuple(Arch))
     ]
+
+
+#: CodeBuild's environment types for Lambda compute, x86 and ARM.
+_LAMBDA_TYPES = ("LINUX_LAMBDA_CONTAINER", "ARM_LAMBDA_CONTAINER")
 
 
 #: Toolchain set-up that must only appear in a prelude, never after it. (A step's own venv for
@@ -309,7 +347,7 @@ def assert_lambda_compute(
                 assert cmds is not None, f"{step}: cannot read its buildspec commands"
                 _assert_ec2_toolchain(step, cmds, (runtimes or {}).get(step))
             continue
-        assert env["Type"] == "LINUX_LAMBDA_CONTAINER", (
+        assert env["Type"] in _LAMBDA_TYPES, (
             f"{logical_id} ({step}) is not on Lambda compute and is not declared in ec2_steps"
         )
         for key in ("TimeoutInMinutes", "QueuedTimeoutInMinutes"):
@@ -479,10 +517,10 @@ def _assert_construct_deploy(template: Template, action: dict) -> None:
             f"{step} is on EC2 but not on the pinned EC2 image and an EC2 size: {env}"
         )
     else:
-        assert env["Type"] == "LINUX_LAMBDA_CONTAINER" and env["ComputeType"].startswith("BUILD_LAMBDA_"), (
+        assert env["Type"] in _LAMBDA_TYPES and env["ComputeType"].startswith("BUILD_LAMBDA_"), (
             f"{step} is neither on Lambda nor on EC2: {env['Type']}"
         )
-        assert env["Image"] == codebuild.LinuxLambdaBuildImage.AMAZON_LINUX_2023_NODE_22.image_id, (
+        assert env["Image"] in {Runtime.NODE.lambda_image(a).image_id for a in Arch}, (
             f"{step} on Lambda does not run on the Node Lambda image: {env['Image']}"
         )
     variables = {
@@ -595,9 +633,9 @@ class _Ctx:
     placeholders) and its parameters (replaced by their default, or ``*`` without one)."""
 
     def __init__(self, template: Template) -> None:
-        doc = template.to_json()
-        secrets = template.find_resources("AWS::SecretsManager::Secret")
-        self.distinct = frozenset(template.find_resources("AWS::S3::Bucket")) | frozenset(secrets)
+        doc = _template_json(template)
+        secrets = _find_resources(template, "AWS::SecretsManager::Secret")
+        self.distinct = frozenset(_find_resources(template, "AWS::S3::Bucket")) | frozenset(secrets)
         # a secret given a literal Name is known by its ARN: name plus a 6-character suffix
         self.secret_arns = {
             lid: f"arn:*:secretsmanager:*:*:secret:{name}-??????"
@@ -829,7 +867,7 @@ def _policy_principals(template: Template) -> list[tuple[str, list]]:
     by_name: dict[tuple[str, str], str] = {}
     found: dict[str, list] = {}
     for kind, (cfn, name_prop) in _PRINCIPALS.items():
-        for pid, res in template.find_resources(cfn).items():
+        for pid, res in _find_resources(template, cfn).items():
             props = res.get("Properties", {}) or {}
             found[pid] = []
             if isinstance(props.get(name_prop), str):
@@ -861,7 +899,7 @@ def _policy_principals(template: Template) -> list[tuple[str, list]]:
     managed: dict[str, list] = {}
     managed_names: dict[str, str] = {}  # template managed policy -> its name, as a pattern
     for cfn in ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy"):
-        for lid, res in template.find_resources(cfn).items():
+        for lid, res in _find_resources(template, cfn).items():
             props = res.get("Properties", {}) or {}
             stmts = _doc_statements(props.get("PolicyDocument"))
             if cfn == "AWS::IAM::ManagedPolicy":
@@ -872,13 +910,13 @@ def _policy_principals(template: Template) -> list[tuple[str, list]]:
                 if kind in props:
                     attach(lid, kind, props[kind], stmts)
     for cfn, (kind, name_prop) in _SINGLE.items():
-        for lid, res in template.find_resources(cfn).items():
+        for lid, res in _find_resources(template, cfn).items():
             props = res.get("Properties", {}) or {}
             attach(lid, kind, props.get(name_prop), _doc_statements(props.get("PolicyDocument")))
     # managed policies a principal lists: Ref, GetAtt PolicyArn or Sub of a template policy;
     # any other intrinsic may be any of them; a literal ARN is from elsewhere and unreadable
     for kind, (cfn, _) in _PRINCIPALS.items():
-        for pid, res in template.find_resources(cfn).items():
+        for pid, res in _find_resources(template, cfn).items():
             for arn in _as_list((res.get("Properties", {}) or {}).get("ManagedPolicyArns", [])):
                 mid = None
                 if isinstance(arn, dict) and set(arn) == {"Ref"}:
@@ -942,7 +980,7 @@ def _tf_bucket(template: Template, name: str | None, suffix: str, what: str) -> 
     want = artifact_bucket_purpose(name).removesuffix("-pipeline") + suffix if name else None
     found = [
         (lid, r)
-        for lid, r in template.find_resources("AWS::S3::Bucket").items()
+        for lid, r in _find_resources(template, "AWS::S3::Bucket").items()
         if (
             (r.get("Properties") or {}).get("BucketNamePrefix") == want
             if name
@@ -974,10 +1012,10 @@ def _assert_private_bucket(template: Template, lid: str, res: dict, what: str) -
     block = props.get("PublicAccessBlockConfiguration", {})
     for flag in ("BlockPublicAcls", "BlockPublicPolicy", "IgnorePublicAcls", "RestrictPublicBuckets"):
         assert block.get(flag) in (True, "true"), f"{what} does not set {flag}"
-    others = {k for k in template.find_resources("AWS::S3::Bucket") if k != lid}
+    others = {k for k in _find_resources(template, "AWS::S3::Bucket") if k != lid}
     ctx = _Ctx(template)
     tls_deny = False
-    for pol in template.find_resources("AWS::S3::BucketPolicy").values():
+    for pol in _find_resources(template, "AWS::S3::BucketPolicy").values():
         pp = pol.get("Properties", {})
         bucket = pp.get("Bucket")
         if isinstance(bucket, dict) and bucket.get("Ref") in others:
@@ -1000,7 +1038,7 @@ def _assert_private_bucket(template: Template, lid: str, res: dict, what: str) -
             )
     assert tls_deny, f"{what} has no TLS-only deny policy"
     # An access point is a second door with its own policy: none may allow anything.
-    for ap_lid, ap in template.find_resources("AWS::S3::AccessPoint").items():
+    for ap_lid, ap in _find_resources(template, "AWS::S3::AccessPoint").items():
         app = ap.get("Properties") or {}
         target = app.get("Bucket")
         if isinstance(target, dict) and target.get("Ref") in others:
@@ -1351,7 +1389,7 @@ def assert_approval_brief(
         "CI": ("PLAINTEXT", "true"), BRIEF_MODEL_ENV: ("PLAINTEXT", model),
     }, f"{name} has environment variables besides CI=true and {BRIEF_MODEL_ENV}"
     env = _project_of(template, name)["Environment"]
-    assert env["Type"] == "LINUX_LAMBDA_CONTAINER", f"{name} is not on Lambda compute"
+    assert env["Type"] in _LAMBDA_TYPES, f"{name} is not on Lambda compute"
 
     base = model.split(".", 1)[1] if not model.startswith("anthropic.") else model
     allowed = (f":inference-profile/{model}", f"::foundation-model/{base}")
@@ -1421,7 +1459,7 @@ def assert_drift_checks(
     its connection (when ``repo``/``branch`` are given); no webhook; started by an enabled
     schedule rule; failed or stopped builds published to an SNS topic by an enabled rule; and a
     role that can read the state but not write it or take the lock."""
-    rules = {k: r["Properties"] for k, r in template.find_resources("AWS::Events::Rule").items()}
+    rules = {k: r["Properties"] for k, r in _find_resources(template, "AWS::Events::Rule").items()}
     enabled = {k: p for k, p in rules.items() if p.get("State", "ENABLED") == "ENABLED"}
     scheduled = {
         json.dumps(tg["Arn"])
@@ -1434,7 +1472,7 @@ def assert_drift_checks(
     # A topic EventBridge may publish to: its policy lets events.amazonaws.com sns:Publish.
     topics = {
         pp.get("Topics", [{}])[0].get("Ref")
-        for pol in template.find_resources("AWS::SNS::TopicPolicy").values()
+        for pol in _find_resources(template, "AWS::SNS::TopicPolicy").values()
         if (pp := pol.get("Properties") or {})
         for st in _as_list(pp.get("PolicyDocument", {}).get("Statement", []))
         if st.get("Effect") == "Allow"
@@ -1602,7 +1640,7 @@ def assert_artifact_bucket(template: Template, name: str) -> None:
     BucketName fails to create (found on a real deploy attempt)."""
     prefixed = [
         r["Properties"]
-        for r in template.find_resources("AWS::S3::Bucket").values()
+        for r in _find_resources(template, "AWS::S3::Bucket").values()
         if "BucketNamePrefix" in (r.get("Properties") or {})
     ]
     # Every house-named bucket (the artifact bucket, a Terraform state bucket) must be in the
@@ -1726,12 +1764,12 @@ def assert_no_wildcard_resources(
     resource part is '*', and role-inline policies are scanned as well as AWS::IAM::Policy. The
     two CDK-internal wildcards are honoured only on the self-mutation role."""
     allow = set(allowed_actions)
-    roles = template.find_resources("AWS::IAM::Role")
+    roles = _find_resources(template, "AWS::IAM::Role")
     statements: list[tuple[str, dict]] = []
     for lid, role in roles.items():
         for inline in role["Properties"].get("Policies", []):
             statements += [(lid, st) for st in _as_list(inline["PolicyDocument"]["Statement"])]
-    for lid, pol in template.find_resources("AWS::IAM::Policy").items():
+    for lid, pol in _find_resources(template, "AWS::IAM::Policy").items():
         attached = [r["Ref"] for r in pol["Properties"].get("Roles", []) if "Ref" in r]
         owner = attached[0] if attached else lid
         statements += [(owner, st) for st in _as_list(pol["Properties"]["PolicyDocument"]["Statement"])]
@@ -1756,7 +1794,7 @@ def assert_commit_statuses(
     repo and its GitHub App key."""
     functions = {
         k: r["Properties"]
-        for k, r in template.find_resources("AWS::Lambda::Function").items()
+        for k, r in _find_resources(template, "AWS::Lambda::Function").items()
         if r["Properties"].get("Handler") == "handler.handler"
         and {"REPO", "APP_KEY", "PR_CHECKS"}
         <= set(r["Properties"].get("Environment", {}).get("Variables", {}))
@@ -1765,7 +1803,7 @@ def assert_commit_statuses(
     (lid,) = functions
     rules = [
         r["Properties"]
-        for r in template.find_resources("AWS::Events::Rule").values()
+        for r in _find_resources(template, "AWS::Events::Rule").values()
         if r["Properties"].get("State", "ENABLED") == "ENABLED"
         and any(
             t.get("Arn", {}).get("Fn::GetAtt", [None])[0] == lid

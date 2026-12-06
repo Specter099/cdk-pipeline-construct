@@ -3,6 +3,7 @@
 import copy
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -18,10 +19,12 @@ from specter_pipeline import testing as c
 from specter_pipeline.backup import (
     ARCHIVE,
     BUCKET_ENV,
+    BUNDLE,
     COMMIT_ENV,
     OWNER_ENV,
     PREFIX_ENV,
     backup_commands,
+    history_commands,
 )
 
 REPO = "Specter099/demo"
@@ -404,3 +407,183 @@ def test_sha256_commit_ids_are_accepted(run_env):
     done = _run({**env, COMMIT_ENV: "a" * 64}, env["CODEBUILD_SRC_DIR"])
     assert done.returncode == 0, done.stderr
     assert calls.read_text().splitlines()[-1].endswith("a" * 64 + ".tar.gz")
+
+
+# --- Git history (history_schedule) -----------------------------------------------------------
+
+HISTORY = SourceBackup(bucket="my-backups", history_schedule="cron(17 3 * * ? *)")
+
+
+@pytest.fixture(scope="module")
+def htpl() -> Template:
+    return build(source_backup=HISTORY)
+
+
+def history_project(t: Template) -> tuple[str, dict]:
+    (found,) = [
+        (lid, r["Properties"]) for lid, r in t.find_resources("AWS::CodeBuild::Project").items()
+        if r["Properties"].get("Name") == "demo-history-backup"
+    ]
+    return found
+
+
+def test_no_history_backup_unless_scheduled(tpl):
+    assert not [
+        r for r in tpl.find_resources("AWS::CodeBuild::Project").values()
+        if r["Properties"].get("Name") == "demo-history-backup"
+    ]
+
+
+def test_history_backup_clones_the_branch_in_full_through_the_connection(htpl):
+    _, props = history_project(htpl)
+    assert props["Source"]["Location"] == "https://github.com/Specter099/demo.git"
+    assert props["Source"]["Auth"] == {
+        "Type": "CODECONNECTIONS", "Resource": "arn:aws:codeconnections:us-east-1:000000000000:connection/abc"
+    }
+    assert "GitCloneDepth" not in props["Source"], "no depth means CodeBuild clones every commit"
+    assert props["SourceVersion"] == "main"
+    assert props["Triggers"] == {"Webhook": False}
+    assert props["Environment"]["Type"] == "LINUX_LAMBDA_CONTAINER"
+    assert json.loads(props["Source"]["BuildSpec"])["phases"]["build"]["commands"] == history_commands()
+
+
+def test_history_backup_writes_under_its_own_prefix(htpl):
+    _, props = history_project(htpl)
+    env = {v["Name"]: v["Value"] for v in props["Environment"]["EnvironmentVariables"]}
+    assert env[PREFIX_ENV] == "pipeline-history/Specter099/demo/"
+    assert env[OWNER_ENV] == {"Ref": "AWS::AccountId"}
+
+
+def test_history_backup_is_scheduled_and_reports_failures(htpl):
+    lid, _ = history_project(htpl)
+    rules = htpl.find_resources("AWS::Events::Rule").values()
+    schedules = [r["Properties"]["ScheduleExpression"] for r in rules
+                 if r["Properties"].get("Targets", [{}])[0].get("Arn") == {"Fn::GetAtt": [lid, "Arn"]}]
+    assert schedules == ["cron(17 3 * * ? *)"]
+    (failed,) = [r["Properties"] for r in rules
+                 if r["Properties"].get("EventPattern", {}).get("detail", {}).get("project-name") == [{"Ref": lid}]]
+    assert failed["Targets"][0]["Arn"] == {"Ref": "PNotifications26739D75"}
+
+
+def test_history_connection_grant_is_ordered_before_the_project(htpl):
+    doc = htpl.to_json()["Resources"]
+    lid, _ = history_project(htpl)
+    (grant,) = [d for d in doc[lid].get("DependsOn", []) if "ConnectionGrant" in d]
+    assert doc[grant]["Properties"]["PolicyDocument"]["Statement"][0]["Action"] == [
+        "codeconnections:GetConnectionToken", "codeconnections:GetConnection"
+    ]
+
+
+def test_standard_contract_holds_with_history(htpl):
+    contract(htpl, HISTORY)
+
+
+def test_contract_needs_the_history_declared(htpl):
+    with pytest.raises(AssertionError, match="history_schedule is not set"):
+        c.assert_source_backup(htpl, REPO, BACKUP)
+    with pytest.raises(AssertionError, match="expected one Git history"):
+        c.assert_source_backup(build(source_backup=BACKUP), REPO, HISTORY)
+
+
+def _hmutated(change) -> Template:
+    doc = copy.deepcopy(build(source_backup=HISTORY).to_json())
+    res = doc["Resources"]
+    (props,) = [r["Properties"] for r in res.values() if r["Properties"] and r["Properties"].get("Name") == "demo-history-backup"]
+    change(res, props)
+    return Template.from_json(doc)
+
+
+def _hrole_policy(res, props) -> list:
+    role = props["ServiceRole"]["Fn::GetAtt"][0]
+    return next(
+        r["Properties"]["PolicyDocument"]["Statement"] for r in res.values()
+        if r["Type"] == "AWS::IAM::Policy" and {x["Ref"] for x in r["Properties"]["Roles"]} == {role}
+        and "DefaultPolicy" in json.dumps(r["Properties"]["PolicyName"])
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        (lambda res, p: p["Source"].update(GitCloneDepth=1), "shallow"),
+        (lambda res, p: p.update(SourceVersion="dev"), "checks out"),
+        (lambda res, p: p["Source"].update(Location="https://github.com/Specter099/other.git"), "clones"),
+        (lambda res, p: p["Source"]["Auth"].update(Resource="arn:aws:codeconnections:us-east-1:000000000000:connection/x"), "another connection"),
+        (lambda res, p: p["Source"].update(BuildSpec=json.dumps({"version": "0.2", "phases": {"build": {"commands": ["./backup.sh"]}}})), "commands other than"),
+        (lambda res, p: _hrole_policy(res, p).append({"Effect": "Allow", "Action": "s3:DeleteObject", "Resource": "arn:aws:s3:::my-backups/*"}), "DeleteObject"),
+        (lambda res, p: _hrole_policy(res, p).append({"Effect": "Allow", "Action": "codeconnections:UseConnection", "Resource": "*"}), "more of the connection"),
+    ],
+)
+def test_contract_rejects_a_weaker_history_backup(change, match):
+    with pytest.raises(AssertionError, match=match):
+        c.assert_source_backup(_hmutated(change), REPO, HISTORY)
+
+
+@pytest.mark.parametrize("schedule", ["daily", "cron(0 3 * * ? *", "at(2026-01-01T00:00)"])
+def test_history_schedule_must_be_cron_or_rate(schedule):
+    with pytest.raises(ValueError, match="history_schedule"):
+        SourceBackup(bucket="my-backups", history_schedule=schedule)
+
+
+def test_history_prefix_needs_a_schedule_and_folders():
+    with pytest.raises(ValueError, match="needs history_schedule"):
+        SourceBackup(bucket="my-backups", history_prefix="h/")
+    with pytest.raises(ValueError, match="history_prefix must be"):
+        SourceBackup(bucket="my-backups", history_schedule="rate(1 day)", history_prefix="h")
+    assert SourceBackup(bucket="b-b", history_schedule="rate(1 day)", history_prefix="h/x/").history_key_prefix(REPO) == "h/x/"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_history_commands_bundle_every_ref_and_restore(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    def git(*args, cwd=src):
+        return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+                              env={**os.environ, "HOME": str(tmp_path), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}).stdout
+    git("init", "-q", "-b", "main")
+    for i in range(3):
+        (src / "f.txt").write_text(f"v{i}\n")
+        git("add", "f.txt")
+        git("commit", "-q", "-m", f"c{i}")
+    git("tag", "v1")
+    git("branch", "feature")
+    head = git("rev-parse", "HEAD").strip()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "aws-calls"
+    (bin_dir / "aws").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {calls}\ncp "$6" {tmp_path}/uploaded.bundle\n')
+    (bin_dir / "aws").chmod(0o755)
+    bundle = tmp_path / "history.bundle"
+    script = "\n".join(f"{cmd.replace(BUNDLE, str(bundle))} || exit $?" for cmd in history_commands())
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path), "CODEBUILD_SRC_DIR": str(src),
+           BUCKET_ENV: "my-backups", PREFIX_ENV: "pipeline-history/Specter099/demo/", OWNER_ENV: "111122223333"}
+    done = subprocess.run(["sh", "-c", script], env=env, cwd=src, capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stdout + done.stderr
+    args = calls.read_text().splitlines()
+    assert args[:5] == ["s3", "cp", "--only-show-errors", "--expected-bucket-owner", "111122223333"]
+    assert re.fullmatch(rf"s3://my-backups/pipeline-history/Specter099/demo/\d{{4}}-\d{{2}}-\d{{2}}-{head}\.bundle", args[6])
+    assert "refs/tags/v1" in done.stdout and "refs/heads/feature" in done.stdout
+    restored = tmp_path / "restored"
+    git("clone", "-q", "--mirror", str(tmp_path / "uploaded.bundle"), str(restored), cwd=tmp_path)
+    assert git("rev-list", "--count", "main", cwd=restored).strip() == "3"
+    assert {"refs/heads/main", "refs/heads/feature", "refs/tags/v1"} <= set(
+        git("for-each-ref", "--format=%(refname)", cwd=restored).split()
+    )
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_history_commands_refuse_a_shallow_clone(tmp_path):
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    env_git = {**os.environ, "HOME": str(tmp_path), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+    for cmd in (["init", "-q", "-b", "main"], ["commit", "-q", "--allow-empty", "-m", "a"], ["commit", "-q", "--allow-empty", "-m", "b"]):
+        subprocess.run(["git", *cmd], cwd=origin, check=True, env=env_git)
+    shallow = tmp_path / "shallow"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{origin}", str(shallow)], check=True, env=env_git)
+    script = "\n".join(f"{cmd} || exit $?" for cmd in history_commands()[:2])
+    done = subprocess.run(["sh", "-c", script], env={**env_git, "CODEBUILD_SRC_DIR": str(shallow)}, cwd=shallow,
+                          capture_output=True, text=True, check=False)
+    assert done.returncode != 0
+    assert "shallow clone" in done.stdout

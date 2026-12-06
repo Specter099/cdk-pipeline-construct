@@ -34,6 +34,7 @@ from .backup import (
     PREFIX_ENV,
     SourceBackup,
     backup_commands,
+    history_commands,
 )
 from .brief import (
     BRIEF_LINE_VAR,
@@ -1719,6 +1720,7 @@ def assert_source_backup(template: Template, repo: str, backup: SourceBackup | N
         if str(r["Properties"].get("Description", "")).startswith("Pipeline step ")
         and _project_step_name(r["Properties"]) == BACKUP_ACTION
     ]
+    _assert_history_backup(template, repo, backup)
     if backup is None:
         assert not backup_projects, "a Backup project exists but source_backup is not set"
         return
@@ -1759,29 +1761,106 @@ def assert_source_backup(template: Template, repo: str, backup: SourceBackup | N
     prefix = backup.key_prefix(repo)
     assert env[PREFIX_ENV] == prefix, f"Backup writes under {env[PREFIX_ENV]!r}, expected {prefix!r}"
 
-    # The role: put under the prefix, nothing else on the backup bucket.
+    _assert_put_only(template, props, prefix, "Backup")
+
+
+def _assert_put_only(template: Template, props: dict, prefix: str, what: str) -> None:
+    """A backup project's role may put under ``prefix`` in its bucket, owner pinned; nothing else
+    on that bucket."""
+    env = {v["Name"]: v["Value"] for v in props["Environment"].get("EnvironmentVariables", [])}
     role = props["ServiceRole"]["Fn::GetAtt"][0]
     ctx = _Ctx(template)
     bucket = _resource_text(env[BUCKET_ENV], ctx)
     bucket_arn = f"arn:aws:s3:::{bucket}"
     key = f"{bucket_arn}/{prefix}{'0' * 40}.tar.gz"
     assert _grants(template, role, "s3:PutObject", key), (
-        f"the Backup role cannot put {prefix}<commit>.tar.gz in the backup bucket"
+        f"the {what} role cannot put under {prefix} in the backup bucket"
     )
     outside = [f"{bucket_arn}/x.tar.gz", f"{bucket_arn}/{prefix.rstrip('/')}-other/x.tar.gz"]
     assert not _grants(template, role, "s3:PutObject", outside), (
-        f"the Backup role can write outside {prefix!r} in the backup bucket"
+        f"the {what} role can write outside {prefix!r} in the backup bucket"
     )
     for denied in _BACKUP_FORBIDDEN:
         assert not _grants(template, role, denied, [bucket_arn, key]), (
-            f"the Backup role is allowed {denied} on the backup bucket"
+            f"the {what} role is allowed {denied} on the backup bucket"
         )
     owner = env[OWNER_ENV]
     for _, stmt in _role_policy_statements(template, {role}):
         if any(f":s3:::{bucket}" in _resource_text(r, ctx) for r in _as_list(stmt.get("Resource", []))):
             assert stmt.get("Condition") == {"StringEquals": {"aws:ResourceAccount": owner}}, (
-                f"a Backup role statement on the backup bucket does not pin the bucket owner: {stmt}"
+                f"a {what} role statement on the backup bucket does not pin the bucket owner: {stmt}"
             )
+
+
+def _assert_history_backup(template: Template, repo: str, backup: SourceBackup | None) -> None:
+    """With ``history_schedule``: one scheduled project that clones the pipeline's repo and branch
+    through the pipeline's connection, runs exactly the construct's commands, has a put-only role
+    plus the connection token, and reports failures. Without it: no such project."""
+    name = repo.partition("/")[2]
+    found = {
+        lid: r for lid, r in projects(template).items()
+        if r["Properties"].get("Name") == f"{name}-history-backup"
+        or str(r["Properties"].get("Description", "")).startswith("Git history backup ")
+    }
+    if backup is None or backup.history_schedule is None:
+        assert not found, "a Git history backup project exists but history_schedule is not set"
+        return
+    assert len(found) == 1, f"expected one Git history backup project, found {len(found)}"
+    (lid, res), = found.items()
+    props = res["Properties"]
+    assert props.get("Name") == f"{name}-history-backup", f"history backup is named {props.get('Name')!r}"
+    assert _buildspec_commands(props) == history_commands(), (
+        f"the history backup runs commands other than the construct's: {_buildspec_commands(props)}"
+    )
+    spec = _read_buildspec(props) or {}
+    assert set(spec) == {"version", "phases"} and set(spec.get("phases", {})) == {"build"}, (
+        "the history backup's buildspec has more than the construct's build phase"
+    )
+    source = props["Source"]
+    assert source.get("Type") == "GITHUB" and source.get("Location") == f"https://github.com/{repo}.git", (
+        f"the history backup clones {source.get('Location')}, not {repo}"
+    )
+    assert source.get("Auth", {}).get("Type") == "CODECONNECTIONS", (
+        "the history backup does not clone through the shared connection"
+    )
+    connection = _stage(template, "Source")["Actions"][0]["Configuration"]["ConnectionArn"]
+    assert source["Auth"].get("Resource") == connection, "the history backup uses another connection"
+    branch = _stage(template, "Source")["Actions"][0]["Configuration"]["BranchName"]
+    assert props.get("SourceVersion") == branch, (
+        f"the history backup checks out {props.get('SourceVersion')!r}, not {branch!r}"
+    )
+    assert "GitCloneDepth" not in source or source["GitCloneDepth"] == 0, (
+        "the history backup clones shallow: the bundle would miss history"
+    )
+    assert not props.get("Triggers", {}).get("Webhook"), "the history backup runs on pushes"
+    env = {v["Name"]: v["Value"] for v in props["Environment"].get("EnvironmentVariables", [])}
+    assert set(env) == {"CI", BUCKET_ENV, PREFIX_ENV, OWNER_ENV}, (
+        f"the history backup's variables are {sorted(env)}: only CI and the backup's own"
+    )
+    prefix = backup.history_key_prefix(repo)
+    assert env[PREFIX_ENV] == prefix, f"history goes under {env[PREFIX_ENV]!r}, expected {prefix!r}"
+    _assert_put_only(template, props, prefix, "history backup")
+    role = props["ServiceRole"]["Fn::GetAtt"][0]
+    for _, stmt in _role_policy_statements(template, {role}):
+        actions = [a for a in _as_list(stmt.get("Action", [])) if str(a).startswith("codeconnections:")]
+        assert set(actions) <= {"codeconnections:GetConnectionToken", "codeconnections:GetConnection"}, (
+            f"the history backup role holds more of the connection than its checkout needs: {actions}"
+        )
+    rules = _find_resources(template, "AWS::Events::Rule").values()
+    targeted = [
+        r["Properties"] for r in rules
+        if any(t.get("Arn") == {"Fn::GetAtt": [lid, "Arn"]} for t in r["Properties"].get("Targets", []))
+    ]
+    assert [r.get("ScheduleExpression") for r in targeted] == [backup.history_schedule], (
+        f"the history backup is not scheduled {backup.history_schedule!r}: {targeted}"
+    )
+    watched = [
+        r["Properties"] for r in rules
+        if r["Properties"].get("EventPattern", {}).get("detail", {}).get("project-name") == [{"Ref": lid}]
+    ]
+    assert watched and set(watched[0]["EventPattern"]["detail"]["build-status"]) >= {"FAILED", "TIMED_OUT"}, (
+        "a failed history backup is not reported"
+    )
 
 
 def assert_pr_checks(

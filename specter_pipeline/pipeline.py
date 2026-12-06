@@ -47,7 +47,13 @@ from aws_cdk import aws_sns_subscriptions as subscriptions
 from aws_cdk import pipelines
 from constructs import Construct
 
-from .backup import BACKUP_ACTION, COMMIT_ENV, SourceBackup, backup_commands
+from .backup import (
+    BACKUP_ACTION,
+    COMMIT_ENV,
+    GitHistoryBackup,
+    SourceBackup,
+    backup_commands,
+)
 from .brief import (
     BRIEF_LINE_VAR,
     BRIEF_MODEL_ENV,
@@ -830,12 +836,13 @@ class StandardPipeline(Construct):
                 )
         else:
             self.notification_topic = notification_topic
-            if not isinstance(notification_topic, sns.Topic) and (
-                drift_schedule is not None or not readable_emails
-            ):
+            scheduled = drift_schedule is not None or (
+                source_backup is not None and source_backup.history_schedule is not None
+            )
+            if not isinstance(notification_topic, sns.Topic) and (scheduled or not readable_emails):
                 publishers = " and ".join(
                     ([] if readable_emails else ["codestar-notifications.amazonaws.com"])
-                    + (["events.amazonaws.com"] if drift_schedule is not None else [])
+                    + (["events.amazonaws.com"] if scheduled else [])
                 )
                 cdk.Annotations.of(self).add_warning(
                     "notification_topic is imported, so CDK cannot edit its policy: it must already "
@@ -897,6 +904,21 @@ class StandardPipeline(Construct):
                 name_prefix=name,
                 node_version=node_version,
                 terraform_version=terraform_version,
+            )
+
+        # --- Git history backup (scheduled, outside the pipeline's stages) ------
+        self.history_backup: GitHistoryBackup | None = None
+        if source_backup is not None and source_backup.history_schedule is not None:
+            self.history_backup = GitHistoryBackup(
+                self,
+                "HistoryBackup",
+                repo=repo,
+                branch=branch,
+                connection_arn=connection_arn,
+                backup=source_backup,
+                topic=self.notification_topic,
+                name_prefix=name,
+                arch=arch,
             )
 
         # --- PR validation (separate, deploy-less path) ----------------------

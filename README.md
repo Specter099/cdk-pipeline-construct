@@ -123,6 +123,7 @@ Lambda compute has no instance, so there is no EC2 user data. The per-repo hooks
 | Track what the pipeline costs | always tagged `specter:pipeline=<repo name>`; `monthly_budget_usd=5` adds a budget (below) |
 | Half-price Lambda steps (ARM) | `StandardPipeline(arch=Arch.ARM64)` (below) |
 | Back up each run's code to S3 | `StandardPipeline(source_backup=SourceBackup(bucket="..."))` (below) |
+| Back up the Git history too | `SourceBackup(..., history_schedule="cron(17 3 * * ? *)")` (below) |
 
 ### Pushes that change only ignored paths (`ignore_paths`)
 
@@ -194,7 +195,8 @@ Every run then copies the commit it fetched to
 * **What.** The source artifact: the files at the commit as CodePipeline fetched them, packed
   with `tar`. CodePipeline's zip has no `.git` history and drops symlinks, so neither is in the
   backup; keep history with a Git-level backup (a mirror or `git bundle`). A push that
-  `ignore_paths` skips starts no run, so its files are backed up with the next run.
+  `ignore_paths` skips starts no run, so its files are backed up with the next run. For history,
+  add `history_schedule` (next section).
 * **Who can write.** A CodeBuild project on 1 GB Lambda compute that runs only the construct's
   commands; nothing from the repo runs. It refuses a commit variable that is not a commit id.
   Its role may `s3:PutObject` under the repo's prefix only, in a bucket owned by `bucket_owner`
@@ -223,6 +225,32 @@ Every run then copies the commit it fetched to
   `{uuid}`, not the commit, and CDK grants its role `s3:DeleteObject*` on the whole bucket.
 * Not yet proven on a live pipeline: turn it on for one repo and check that the object appears
   after a run before rolling it out.
+
+#### Git history (`history_schedule`)
+
+```python
+SourceBackup(bucket="my-backups", history_schedule="cron(17 3 * * ? *)")   # daily, 03:17 UTC
+```
+
+The per-run backup has no history, so a separate CodeBuild project backs it up on a schedule,
+built like the Terraform drift check. Each run clones the pipeline's branch through the shared
+connection with full history, refuses a shallow clone, logs every branch and tag it got, runs
+`git bundle create --all` and `git bundle verify`, and uploads
+`s3://<bucket>/pipeline-history/<owner>/<name>/<date>-<commit>.bundle` (`history_prefix=` to change).
+
+* **Restore.** `aws s3 cp s3://<bucket>/pipeline-history/<owner>/<name>/<file>.bundle /tmp/` then
+  `git clone /tmp/<file>.bundle restored` (or `git clone --mirror` for every ref).
+* **Same rules as the per-run backup**: construct-only commands on 1 GB Lambda compute, put-only
+  under its prefix, bucket owner pinned, no read, list or delete. It also holds the connection token
+  for its own checkout, as the PR checks and drift checks do. A failed or stopped run is published to
+  the pipeline's notification topic.
+* **Which refs.** The branch's full history is certain. Whether CodeBuild's clone also brings every
+  other branch and tag is not yet proven: the build log lists the refs that went into the bundle.
+* **Limits.** Lambda compute stops at 15 minutes; a very large repo would need EC2 compute.
+* **Cost.** About 20 seconds of 1 GB Lambda a run (about $0.0004), plus storage of one full
+  bundle a run. Expire old bundles with a lifecycle rule on `pipeline-history/`.
+* `StandardPipeline.history_backup.project` is the project; in another account, allow its role to
+  put under the history prefix.
 
 ## Runtimes (verified against live Lambda compute images)
 

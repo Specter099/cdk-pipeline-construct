@@ -58,7 +58,7 @@ def test_bandit_excludes_and_requirement_paths_are_configurable():
     )
     assert g["sast"].commands == ["bandit -r . -ll --exclude ./x"]
     assert g["dependency-audit"].commands == ["pip-audit -r infra/req.txt"]
-    assert "pip install -r infra/dev.txt" in g["lint"].install
+    assert "pip install -r infra/dev.txt" in g["lint"].install[0]
     assert "pip install -r infra/req.txt" in g["cdk-synth"].install
 
 
@@ -182,3 +182,23 @@ def test_lint_gate_skips_when_ruff_is_not_installed():
         check=False,
     )
     assert result.returncode == 0 and "skipping lint" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize(
+    ("dev", "installs"),
+    [
+        ("-r requirements.txt\npytest>=8\nruff==0.15.12\n", "ruff==0.15.12"),
+        ("RUFF>=0.9.0  # lint\n", "RUFF>=0.9.0"),
+        ("ruff\n", "ruff"),
+        ("ruff-lsp==1\npytest\n", "-r dev.txt"),
+        ("-r other.txt\n", "-r dev.txt"),
+    ],
+)
+def test_lint_installs_only_the_pinned_ruff_line(tmp_path, dev, installs):
+    from specter_pipeline.presets import ruff_install
+
+    (tmp_path / "dev.txt").write_text(dev)
+    script = "pip() { echo \"pip $*\"; }; " + ruff_install("dev.txt")
+    out = subprocess.run([shutil.which("bash"), "-c", script], cwd=tmp_path, capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == f"pip install {installs}"

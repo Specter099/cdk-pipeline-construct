@@ -120,6 +120,7 @@ Lambda compute has no instance, so there is no EC2 user data. The per-repo hooks
 | Repo-specific logic | the repo's own script (e.g. `scripts/ci-local.sh`), called from `commands` |
 | Inspect the deployed templates | `Gate(uses_assembly=True)` reads `cdk.out` |
 | Skip runs for docs-only pushes | `StandardPipeline(ignore_paths=["docs/**", "**/*.md"])` (below) |
+| Half-price Lambda steps (ARM) | `StandardPipeline(arch=Arch.ARM64)` (below) |
 
 ### Pushes that change only ignored paths (`ignore_paths`)
 
@@ -132,6 +133,31 @@ that touches code and docs runs as usual. Pull-request checks are unaffected and
 A brand-new branch's first push never matches a file filter (CodePipeline has no file list for
 it), which does not matter for the pipeline's long-lived branch. Release a skipped commit with
 `aws codepipeline start-pipeline-execution` if you ever need to.
+
+### ARM (Graviton) Lambda compute (`arch`)
+
+`StandardPipeline(arch=Arch.ARM64)` runs every Lambda step on ARM: synth, self-mutation, asset
+publishing, the gates, the deploy, post-deploy steps and every pull-request check. The default is
+`Arch.X86_64`, so nothing changes until a repo opts in.
+
+* **Cost.** In us-east-1 ARM Lambda compute is $0.00001 per GB-second against $0.00002 for x86
+  (AWS price list, December 2026): the same build at the same memory costs half.
+* **Speed.** Use part of the saving for memory: Lambda gives CPU in proportion to memory, so
+  `memory_gb=4` on ARM costs what `memory_gb=2` costs on x86, and CPU-bound steps (pip installs, tests, synth) can finish sooner.
+* **Toolchain.** The ARM Python 3.12 and Node 22 images, the `linux-arm64` Node tarball checked
+  against its own committed SHA-256 (`NODE_LINUX_ARM64_SHA256`, from Node's signed
+  `SHASUMS256.txt`) and, for `Runtime.TERRAFORM`, the `linux_arm64` Terraform zip.
+* **EC2 steps stay on x86** (`ec2=Ec2(...)`, Terraform plan and apply, drift checks): their image
+  and toolchain set-up are only proven on x86.
+* **What to check first.** Your own `install` must work on arm64: a Python package with native
+  code and no `aarch64` wheel builds from source (or fails), and a downloaded binary must be the
+  arm64 build. Not yet proven on a live pipeline: try it on one repo, watch a full run and a PR
+  check, then roll it out.
+
+```python
+from specter_pipeline import Arch, StandardPipeline
+StandardPipeline(self, "Pipeline", ..., arch=Arch.ARM64)
+```
 
 ## Runtimes (verified against live Lambda compute images)
 
@@ -703,6 +729,22 @@ deploys it through the bootstrap roles):
 ```bash
 cdk -a "python3 ci_app.py" deploy -c connection_arn=<the SpecterGitHubConnection ARN>
 ```
+
+## Releases, and how consumer repos pick them up
+
+Consumers pin the construct by commit SHA in `requirements-pipeline.txt`, so nothing changes in
+them until that pin moves. Releases make moving it routine:
+
+1. **Release.** Bump `version` in `pyproject.toml` in a PR. When it merges,
+   `.github/workflows/release.yml` tags the merge commit `v<version>` and publishes a GitHub
+   release with generated notes. A merge that keeps the version releases nothing.
+2. **Pick it up.** Each consumer has `.github/workflows/specter-pipeline-update.yml`, a copy of
+   [`consumer/specter-pipeline-update.yml`](consumer/specter-pipeline-update.yml). Every Monday
+   (or on demand) it reads the latest release, and if the pin is older it opens a PR that moves
+   `requirements-pipeline.txt` to the release's commit SHA with the tag in a comment
+   (`...git@<sha>  # v0.6.0`). The pin stays a SHA; the PR runs the repo's checks like any other.
+   It needs the repository setting *Actions > General > Allow GitHub Actions to create and approve
+   pull requests*; without it the run fails and its summary links the change to open by hand.
 
 ## Development
 

@@ -4,13 +4,14 @@ from .gate import Assembly, DeployStep, Gate, PostDeployStep
 from .notifications import PipelineEmails
 from .pipeline import StandardPipeline, artifact_bucket_purpose
 from .pull_request import PullRequestChecks
-from .runtimes import Runtime
+from .runtimes import Arch, Runtime
 from .status import DEFAULT_APP_KEY, CommitStatusReporter
 from .terraform import TerraformRoot
 from .tools_role import PipelineToolsRole, PipelineToolsStack
 
 __all__ = [
     "DEFAULT_APP_KEY",
+    "Arch",
     "Assembly",
     "CommitStatusReporter",
     "DeployStep",

@@ -24,7 +24,6 @@ import re
 import weakref
 from collections.abc import Iterable, Mapping, Sequence
 
-from aws_cdk import aws_codebuild as codebuild
 from aws_cdk.assertions import Template
 
 from .brief import (
@@ -52,6 +51,7 @@ from .pipeline import artifact_bucket_purpose
 from .runtimes import (
     NODE_LINUX_X64_SHA256,
     TERRAFORM_LINUX_SHA256,
+    Arch,
     Runtime,
     cdk_cli_install,
     node_tarball_prelude,
@@ -270,11 +270,17 @@ def _ec2_preludes(
     runtimes: Iterable[Runtime] = tuple(Runtime), *, ec2: bool = True
 ) -> list[list[str]]:
     return [
-        prelude(rt, v, tf, ec2=ec2)
+        prelude(rt, v, tf, ec2=ec2, arch=arch)
         for rt in runtimes
         for v in NODE_LINUX_X64_SHA256
         for tf in TERRAFORM_LINUX_SHA256
+        # EC2 is always x86; a Lambda step may run on either CPU (StandardPipeline(arch=...)).
+        for arch in ((Arch.X86_64,) if ec2 else tuple(Arch))
     ]
+
+
+#: CodeBuild's environment types for Lambda compute, x86 and ARM.
+_LAMBDA_TYPES = ("LINUX_LAMBDA_CONTAINER", "ARM_LAMBDA_CONTAINER")
 
 
 #: Toolchain set-up that must only appear in a prelude, never after it. (A step's own venv for
@@ -341,7 +347,7 @@ def assert_lambda_compute(
                 assert cmds is not None, f"{step}: cannot read its buildspec commands"
                 _assert_ec2_toolchain(step, cmds, (runtimes or {}).get(step))
             continue
-        assert env["Type"] == "LINUX_LAMBDA_CONTAINER", (
+        assert env["Type"] in _LAMBDA_TYPES, (
             f"{logical_id} ({step}) is not on Lambda compute and is not declared in ec2_steps"
         )
         for key in ("TimeoutInMinutes", "QueuedTimeoutInMinutes"):
@@ -511,10 +517,10 @@ def _assert_construct_deploy(template: Template, action: dict) -> None:
             f"{step} is on EC2 but not on the pinned EC2 image and an EC2 size: {env}"
         )
     else:
-        assert env["Type"] == "LINUX_LAMBDA_CONTAINER" and env["ComputeType"].startswith("BUILD_LAMBDA_"), (
+        assert env["Type"] in _LAMBDA_TYPES and env["ComputeType"].startswith("BUILD_LAMBDA_"), (
             f"{step} is neither on Lambda nor on EC2: {env['Type']}"
         )
-        assert env["Image"] == codebuild.LinuxLambdaBuildImage.AMAZON_LINUX_2023_NODE_22.image_id, (
+        assert env["Image"] in {Runtime.NODE.lambda_image(a).image_id for a in Arch}, (
             f"{step} on Lambda does not run on the Node Lambda image: {env['Image']}"
         )
     variables = {
@@ -1383,7 +1389,7 @@ def assert_approval_brief(
         "CI": ("PLAINTEXT", "true"), BRIEF_MODEL_ENV: ("PLAINTEXT", model),
     }, f"{name} has environment variables besides CI=true and {BRIEF_MODEL_ENV}"
     env = _project_of(template, name)["Environment"]
-    assert env["Type"] == "LINUX_LAMBDA_CONTAINER", f"{name} is not on Lambda compute"
+    assert env["Type"] in _LAMBDA_TYPES, f"{name} is not on Lambda compute"
 
     base = model.split(".", 1)[1] if not model.startswith("anthropic.") else model
     allowed = (f":inference-profile/{model}", f"::foundation-model/{base}")

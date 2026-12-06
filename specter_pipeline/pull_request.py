@@ -38,6 +38,7 @@ from .gate import BASE_ENV, Gate
 from .runtimes import (
     DEFAULT_NODE_VERSION,
     DEFAULT_TERRAFORM_VERSION,
+    Arch,
     Runtime,
     join,
     prelude,
@@ -61,6 +62,7 @@ class PullRequestChecks(Construct):
         assembly_env: Mapping[str, str] | None = None,
         assembly_memory_gb: int = 4,
         assembly_ec2: Ec2 | None = None,
+        arch: Arch = Arch.X86_64,
     ) -> None:
         super().__init__(scope, construct_id)
         owner, _, repo_name = repo.partition("/")
@@ -124,7 +126,7 @@ class PullRequestChecks(Construct):
                         ).and_base_ref_is(f"^refs/heads/{re.escape(base_branch)}$")
                     ],
                 ),
-                environment=build_environment(runtime, memory_gb, ec2),
+                environment=build_environment(runtime, memory_gb, ec2, arch),
                 timeout=build_timeout(ec2),
                 environment_variables={
                     key: codebuild.BuildEnvironmentVariable(value=value)
@@ -136,7 +138,7 @@ class PullRequestChecks(Construct):
                         "phases": {
                             "build": {
                                 "commands": join(
-                                    prelude(runtime, node_version, terraform_version, ec2=ec2 is not None),
+                                    prelude(runtime, node_version, terraform_version, ec2=ec2 is not None, arch=arch),
                                     pre,
                                     gate.install,
                                     gate.commands,

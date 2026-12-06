@@ -56,6 +56,7 @@ def test_a_missing_file_says_what_to_copy(tmp_path):
         (("approvable_pipelines = []", 'approvable_pipelines = "demo"'), "must be a list"),
         (("approvable_pipelines = []", 'approvable_pipelines = ["a/b"]'), "not a pipeline name"),
         (("approvable_pipelines = []", "approvable_pipelines = [1]"), "list of non-empty strings"),
+        (("approvable_pipelines = []", 'approvable_pipelines = ["*", "a"]'), "goes alone"),
         (("fresh_sign_in_minutes = 10", "fresh_sign_in_minutes = 0"), "1 to 60"),
         (("notification_emails = []", 'notification_emails = ["nope"]'), "not an email"),
     ],
@@ -69,3 +70,8 @@ def test_mistakes_are_refused(tmp_path, change, message):
 def test_lists_load_as_tuples(tmp_path):
     text = EXAMPLE.replace("approvable_pipelines = []", 'approvable_pipelines = ["a", "b"]')
     assert settings.load(write(tmp_path, text)).approvable_pipelines == ("a", "b")
+
+
+def test_a_star_approves_every_pipeline(tmp_path):
+    text = EXAMPLE.replace("approvable_pipelines = []", 'approvable_pipelines = ["*"]')
+    assert settings.load(write(tmp_path, text)).approvable_pipelines == ("*",)

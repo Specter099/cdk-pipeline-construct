@@ -73,7 +73,8 @@ function toast(text, kind = "ok") {
   toast.timer = setTimeout(() => (toastBox.hidden = true), 6000);
 }
 
-const canApprove = (pipeline, w) => Boolean(w.commit) && (config.approvable || []).includes(pipeline.name);
+const approvable = (name) => (config.approvable || []).some((n) => n === "*" || n === name);
+const canApprove = (pipeline, w) => Boolean(w.commit) && approvable(pipeline.name);
 
 // --- the approval card -------------------------------------------------------------------------
 //

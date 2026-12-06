@@ -36,7 +36,10 @@ jobs:
         run: |
           set -euo pipefail
           base="$(gh api "repos/$REPO" --jq .default_branch)"
-          tag="$(gh api "repos/$CONSTRUCT/releases/latest" --jq .tag_name)"
+          if ! tag="$(gh api "repos/$CONSTRUCT/releases/latest" --jq .tag_name 2>/dev/null)" || [ -z "$tag" ]; then
+            echo "$CONSTRUCT has no release yet; nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           sha="$(gh api "repos/$CONSTRUCT/commits/$tag" --jq .sha)"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "bad commit for $tag: $sha"; exit 1; }
           gh api "repos/$REPO/contents/$FILE?ref=$base" > file.json

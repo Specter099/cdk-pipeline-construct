@@ -12,4 +12,6 @@ typeguard==2.13.3
 attrs==26.1.0
 cattrs==26.2.1
 pytest==9.2.0
+pytest-xdist==3.8.0
+execnet==2.1.2
 ruff==0.17.6

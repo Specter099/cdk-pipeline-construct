@@ -192,9 +192,9 @@ Every run then copies the commit it fetched to
   synth or self-mutation fails is still backed up. No new stage, so the stage order and the
   per-stage commit statuses do not change.
 * **What.** The source artifact: the files at the commit as CodePipeline fetched them, packed
-  with `tar` (symlinks stay links, file modes are kept). No `.git` history: keep that with a
-  Git-level backup (a mirror or `git bundle`). A push that `ignore_paths` skips starts no run,
-  so its files are backed up with the next run.
+  with `tar`. CodePipeline's zip has no `.git` history and drops symlinks, so neither is in the
+  backup; keep history with a Git-level backup (a mirror or `git bundle`). A push that
+  `ignore_paths` skips starts no run, so its files are backed up with the next run.
 * **Who can write.** A CodeBuild project on 1 GB Lambda compute that runs only the construct's
   commands; nothing from the repo runs. It refuses a commit variable that is not a commit id.
   Its role may `s3:PutObject` under the repo's prefix only, in a bucket owned by `bucket_owner`

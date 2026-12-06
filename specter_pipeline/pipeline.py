@@ -17,8 +17,8 @@ Design rules baked in:
   the pipeline's definition and its live state cannot disagree. (CloudFormation
   only acts on a property *diff*, so a manual console change is not reliably
   reverted by a later no-change update.)
-* Results go back to GitHub (``commit_statuses``, on by default): ``specter/deploy`` for the
-  whole run, ``specter/deploy/<Stage>`` per stage and ``specter/<gate>`` per PR check, each
+* Results go back to GitHub (``commit_statuses``, on by default): ``specter/pipeline`` for the
+  whole run, ``specter/pipeline/<Stage>`` per stage and ``specter/<gate>`` per PR check, each
   ending in success, failure or error (see ``status.CommitStatusReporter``; needs the GitHub App's
   key in KMS under ``status_app_key``). ``console_url`` is where they link.
 * The artifact bucket has an explicit ``{purpose}-{account}-{region}-an`` name.

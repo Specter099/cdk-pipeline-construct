@@ -599,8 +599,8 @@ with GitHub Actions:
 
 | Context | What it reports |
 | --- | --- |
-| `specter/deploy` | the whole execution: pending, then success (every stage, so the deploy and post-deploy steps, succeeded), failure or error |
-| `specter/deploy/<Stage>` | each stage: Source, Build, UpdatePipeline, Assets, Gates, Deploy. The deploy stage says "Waiting for approval" while it waits |
+| `specter/pipeline` | the whole execution: pending, then success (every stage, so the deploy and post-deploy steps, succeeded), failure or error |
+| `specter/pipeline/<Stage>` | each stage: Source, Build, UpdatePipeline, Assets, Gates, Deploy. The deploy stage says "Waiting for approval" while it waits |
 | `specter/<gate>` | each PR check (CodeBuild also posts its own `AWS CodeBuild <region> (<project>)` status) |
 
 Every status ends in success, failure or error. A run that is superseded by a newer one, stopped,

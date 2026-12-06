@@ -5,9 +5,9 @@ and CodeBuild state changes for the PR-check projects. Each becomes a commit sta
 who can read the repository (a person, a bot, a Claude session without AWS access) sees whether
 a deploy or a check passed:
 
-* ``specter/deploy``          the whole pipeline execution for that commit
-* ``specter/deploy/<Stage>``  each pipeline stage (Source, Build, Gates, Deploy ...)
-* ``specter/<gate>``          each PR check
+* ``specter/pipeline``          the whole pipeline execution for that commit
+* ``specter/pipeline/<Stage>``  each pipeline stage (Source, Build, Gates, Deploy ...)
+* ``specter/<gate>``            each PR check
 
 Every status this function leaves pending ends in success, failure or error:
 
@@ -47,7 +47,9 @@ LOG = logging.getLogger()
 LOG.setLevel(logging.INFO)
 
 PREFIX = "specter"
-DEPLOY = f"{PREFIX}/deploy"
+#: The whole pipeline run, and the parent of every per-stage status. Not "deploy": the run
+#: covers Source, Build and Gates too, and only its Deploy stage deploys.
+RUN = f"{PREFIX}/pipeline"
 GITHUB_API = "https://api.github.com"
 SHA = re.compile(r"[0-9a-f]{40}")
 #: GitHub's limit for a status description.
@@ -326,16 +328,16 @@ def on_pipeline(event: dict) -> None:
         # Only approvals are routed here: say what the Deploy stage is waiting for.
         stage, action = detail["stage"], detail["action"]
         if state == "STARTED":
-            commit.post(f"{DEPLOY}/{stage}", PENDING, f"Waiting for approval ({action})", url, execution_id)
+            commit.post(f"{RUN}/{stage}", PENDING, f"Waiting for approval ({action})", url, execution_id)
         elif state == "SUCCEEDED":
-            commit.post(f"{DEPLOY}/{stage}", PENDING, "Approved, deploying", url, execution_id)
+            commit.post(f"{RUN}/{stage}", PENDING, "Approved, deploying", url, execution_id)
         return  # a rejection fails the stage, which reports it
 
     if kind == "CodePipeline Stage Execution State Change":
-        context = f"{DEPLOY}/{detail['stage']}"
+        context = f"{RUN}/{detail['stage']}"
         # The run's overall status, if its own STARTED event never made it (seen live once):
-        # whoever watches specter/deploy sees the run from its first stage on.
-        commit.post(DEPLOY, PENDING, "Running", url, execution_id, first=True)
+        # whoever watches specter/pipeline sees the run from its first stage on.
+        commit.post(RUN, PENDING, "Running", url, execution_id, first=True)
         if state in ("STARTED", "RESUMED", "STOPPING"):
             text = {"STARTED": "Running", "RESUMED": "Retrying", "STOPPING": "Stopping"}[state]
             commit.post(
@@ -355,24 +357,24 @@ def on_pipeline(event: dict) -> None:
         text = {"STARTED": "Running", "RESUMED": "Retrying", "STOPPING": "Stopping"}.get(
             state, state.title()
         )
-        commit.post(DEPLOY, PENDING, text, url, execution_id, resumed=resumed)
+        commit.post(RUN, PENDING, text, url, execution_id, resumed=resumed)
         return
     actions = action_executions(pipeline, execution_id)
     if state == "SUCCEEDED":
-        commit.post(DEPLOY, SUCCESS, "Deployed: every stage succeeded", url, execution_id)
+        commit.post(RUN, SUCCESS, "Succeeded: every stage", url, execution_id)
     elif state == "FAILED":
-        commit.post(DEPLOY, FAILURE, failure_summary(actions), url, execution_id)
+        commit.post(RUN, FAILURE, failure_summary(actions), url, execution_id)
     else:
-        commit.post(DEPLOY, ERROR, UNFINISHED[state], url, execution_id)
+        commit.post(RUN, ERROR, UNFINISHED[state], url, execution_id)
     # Nothing of this run stays pending.
     tag = run_tag(execution_id)
     for context, status in list(commit.latest().items()):
         if (
-            context.startswith(f"{DEPLOY}/")
+            context.startswith(f"{RUN}/")
             and status["state"] == PENDING
             and tag in (status.get("description") or "")
         ):
-            outcome, text = stage_outcome(actions, context[len(DEPLOY) + 1 :], state)
+            outcome, text = stage_outcome(actions, context[len(RUN) + 1 :], state)
             commit.post(context, outcome, text, url, execution_id)
 
 

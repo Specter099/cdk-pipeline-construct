@@ -128,6 +128,18 @@ def test_pr_checks_only():
         CommitStatusReporter(stack, "Empty", repo="o/r", pipeline_name=None)
 
 
+def test_a_pr_check_cannot_take_the_pipeline_runs_status_name():
+    import aws_cdk as cdk
+
+    from specter_pipeline import CommitStatusReporter
+
+    stack = cdk.Stack(cdk.App(), "S", env=cdk.Environment(account="0" * 12, region="us-east-1"))
+    with pytest.raises(ValueError, match="cannot be named 'pipeline'"):
+        CommitStatusReporter(
+            stack, "R", repo="o/r", pipeline_name="p", pr_checks={"r-pr-pipeline": "pipeline"}
+        )
+
+
 def test_console_url_must_be_https():
     with pytest.raises(ValueError, match="https"):
         build(console_url="http://console.example.com")
@@ -257,42 +269,42 @@ def test_a_successful_deploy_ends_all_green_and_links_the_console(gh):
         h.handler(stage_event(stage, "SUCCEEDED"))
     h.handler(pipeline_event("SUCCEEDED"))
     assert gh.state() == {
-        "specter/deploy": "success",
-        "specter/deploy/Source": "success",
-        "specter/deploy/Build": "success",
-        "specter/deploy/Deploy": "success",
+        "specter/pipeline": "success",
+        "specter/pipeline/Source": "success",
+        "specter/pipeline/Build": "success",
+        "specter/pipeline/Deploy": "success",
     }
     assert all(b["target_url"] == "https://console.example.com/#pipeline/demo-pipeline" for _, b in gh.posts)
-    assert gh.description("specter/deploy").endswith("[run 11111111]")
+    assert gh.description("specter/pipeline").endswith("[run 11111111]")
 
 
 def test_a_late_pending_does_not_undo_a_result(gh):
     h.handler(stage_event("Build", "SUCCEEDED"))
     h.handler(stage_event("Build", "STARTED"))  # delivered out of order
-    assert gh.state()["specter/deploy/Build"] == "success"
+    assert gh.state()["specter/pipeline/Build"] == "success"
 
 
 def test_a_late_stage_start_keeps_the_approval_wait(gh):
     """Seen live: the approval's STARTED arrived 4 s before its stage's, which said "Running"."""
     h.handler(approval_event("STARTED"))
     h.handler(stage_event("Deploy", "STARTED"))
-    assert gh.description("specter/deploy/Deploy").startswith("Waiting for approval")
+    assert gh.description("specter/pipeline/Deploy").startswith("Waiting for approval")
 
 
 def test_a_lost_execution_start_is_covered_by_the_first_stage(gh):
     h.handler(stage_event("Source", "SUCCEEDED"))
-    assert gh.state()["specter/deploy"] == "pending"
+    assert gh.state()["specter/pipeline"] == "pending"
     h.handler(pipeline_event("SUCCEEDED"))
     h.handler(stage_event("Deploy", "SUCCEEDED"))  # late: must not reopen the run
-    assert gh.state()["specter/deploy"] == "success"
+    assert gh.state()["specter/pipeline"] == "success"
 
 
 def test_a_retry_goes_back_to_pending(gh):
     gh.pipeline.actions[RUN] = [action("Build", "Synth", "Failed")]
     h.handler(stage_event("Build", "FAILED"))
-    assert gh.state()["specter/deploy/Build"] == "failure"
+    assert gh.state()["specter/pipeline/Build"] == "failure"
     h.handler(stage_event("Build", "RESUMED"))
-    assert gh.state()["specter/deploy/Build"] == "pending"
+    assert gh.state()["specter/pipeline/Build"] == "pending"
 
 
 def test_a_failed_stage_names_the_action_and_its_message(gh):
@@ -302,21 +314,21 @@ def test_a_failed_stage_names_the_action_and_its_message(gh):
     ]
     h.handler(stage_event("Gates", "FAILED"))
     h.handler(pipeline_event("FAILED"))
-    assert gh.state() == {"specter/deploy/Gates": "failure", "specter/deploy": "failure"}
-    assert gh.description("specter/deploy").startswith("Gate-unit failed: Build terminated")
+    assert gh.state() == {"specter/pipeline/Gates": "failure", "specter/pipeline": "failure"}
+    assert gh.description("specter/pipeline").startswith("Gate-unit failed: Build terminated")
 
 
 def test_approval_waits_then_a_rejection_fails_the_deploy(gh):
     h.handler(stage_event("Deploy", "STARTED"))
     h.handler(approval_event("STARTED"))
-    assert gh.state()["specter/deploy/Deploy"] == "pending"
-    assert gh.description("specter/deploy/Deploy").startswith("Waiting for approval")
+    assert gh.state()["specter/pipeline/Deploy"] == "pending"
+    assert gh.description("specter/pipeline/Deploy").startswith("Waiting for approval")
     gh.pipeline.actions[RUN] = [action("Deploy", "Approve-Deploy", "Failed", category="Approval")]
     h.handler(approval_event("FAILED"))  # leaves it to the stage
     h.handler(stage_event("Deploy", "FAILED"))
     h.handler(pipeline_event("FAILED"))
-    assert gh.state()["specter/deploy/Deploy"] == "failure"
-    assert "approval rejected or expired" in gh.description("specter/deploy")
+    assert gh.state()["specter/pipeline/Deploy"] == "failure"
+    assert "approval rejected or expired" in gh.description("specter/pipeline")
 
 
 @pytest.mark.parametrize(
@@ -330,12 +342,12 @@ def test_a_run_that_ends_early_leaves_nothing_pending(gh, state, text):
     h.handler(stage_event("Deploy", "STARTED"))
     h.handler(pipeline_event(state))
     assert gh.state() == {
-        "specter/deploy": "error",
-        "specter/deploy/Source": "success",
-        "specter/deploy/Deploy": "error",
+        "specter/pipeline": "error",
+        "specter/pipeline/Source": "success",
+        "specter/pipeline/Deploy": "error",
     }
-    assert gh.description("specter/deploy").startswith(text)
-    assert gh.description("specter/deploy/Deploy").startswith("Did not finish")
+    assert gh.description("specter/pipeline").startswith(text)
+    assert gh.description("specter/pipeline/Deploy").startswith("Did not finish")
 
 
 def test_an_older_run_ending_does_not_hide_a_newer_run_of_the_same_commit(gh):
@@ -343,14 +355,14 @@ def test_an_older_run_ending_does_not_hide_a_newer_run_of_the_same_commit(gh):
     h.handler(pipeline_event("STARTED", RUN))
     h.handler(pipeline_event("STARTED", RUN2))
     h.handler(pipeline_event("STOPPED", RUN))
-    assert gh.state()["specter/deploy"] == "pending"
-    assert gh.description("specter/deploy").endswith("[run 99999999]")
+    assert gh.state()["specter/pipeline"] == "pending"
+    assert gh.description("specter/pipeline").endswith("[run 99999999]")
 
 
 def test_a_new_run_replaces_an_old_result(gh):
     h.handler(pipeline_event("SUCCEEDED", RUN))
     h.handler(pipeline_event("STARTED", RUN2))
-    assert gh.state()["specter/deploy"] == "pending"
+    assert gh.state()["specter/pipeline"] == "pending"
 
 
 def test_an_execution_without_a_commit_is_skipped(gh):

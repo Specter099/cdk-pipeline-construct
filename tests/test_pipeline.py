@@ -301,7 +301,8 @@ def test_one_pr_project_per_gate_with_webhook_and_status(tpl):
     for res in prs.values():
         props = res["Properties"]
         assert props["Source"]["Type"] == "GITHUB"
-        assert props["Source"]["ReportBuildStatus"] in (True, "true")
+        # specter/<gate> comes from the commit-status reporter; CodeBuild's own is off.
+        assert props["Source"]["ReportBuildStatus"] in (False, "false")
         assert props["Source"]["Auth"] == {"Type": "CODECONNECTIONS", "Resource": CONN}
         groups = props["Triggers"]["FilterGroups"]
         flat = json.dumps(groups)

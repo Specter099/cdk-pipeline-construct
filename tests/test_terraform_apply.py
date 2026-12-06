@@ -16,6 +16,9 @@ from specter_pipeline import testing as c
 from specter_pipeline.compute import EC2_IMAGE
 from specter_pipeline.presets import terraform_gates
 from specter_pipeline.terraform import (
+    APPROVED_PLAN_ENV,
+    PLAN_SHA256_VAR,
+    PLAN_SUMMARY_VAR,
     apply_commands,
     plan_check_commands,
     plan_commands,
@@ -93,16 +96,23 @@ def test_plan_commands():
 
 def test_apply_is_exactly_the_saved_plan():
     cmds = apply_commands(ROOT)
-    assert cmds[-1].startswith("rc=0; terraform apply -input=false -no-color -lock-timeout=5m tfplan || rc=$?")
+    assert cmds[-1].startswith("rc=0; if terraform show -json tfplan | python3 -I -c")
+    assert "else terraform apply -input=false -no-color -lock-timeout=5m tfplan || rc=$?" in cmds[-1]
     assert not any("terraform plan" in x or "-auto-approve" in x or "-replace" in x or "-target" in x for x in cmds)
 
 
 # --- the destroy check, on real Terraform plans -------------------------------------------------
 
 
+def _destroy_check(root):
+    """The plan check's destroy guard: the command right after it fetches the plan JSON."""
+    (cmd,) = [x for x in plan_check_commands(root, ".") if x.startswith("python3 -I -c")]
+    return cmd
+
+
 def _check(fixture, allow, tmp_path):
     shutil.copy(FIXTURES / fixture, tmp_path / "tfplan.json")
-    cmd = plan_check_commands(TerraformRoot(".", allow_destroy=allow), ".")[0]
+    cmd = _destroy_check(TerraformRoot(".", allow_destroy=allow))
     return subprocess.run(["bash", "-c", cmd], check=False, cwd=tmp_path, capture_output=True, text=True)
 
 
@@ -293,7 +303,7 @@ def test_backend_guard(tmp_path, backend, ok):
     assert (r.returncode == 0) is ok, r.stdout + r.stderr
 
 
-def _fake_terraform(tmp_path, apply_rc, errored):
+def _fake_terraform(tmp_path, apply_rc, errored, show=None):
     bin_ = tmp_path / "bin"
     bin_.mkdir(exist_ok=True)
     log = tmp_path / "calls"
@@ -301,7 +311,8 @@ def _fake_terraform(tmp_path, apply_rc, errored):
         "#!/bin/sh\n"
         f'echo "$@" >> {log}\n'
         f'if [ "$1" = apply ]; then {"touch errored.tfstate;" if errored else ""} exit {apply_rc}; fi\n'
-        "exit 0\n"
+        + (f'if [ "$1" = show ]; then cat {show}; fi\n' if show else "")
+        + "exit 0\n"
     )
     (bin_ / "terraform").chmod(0o755)
     return bin_, log
@@ -318,6 +329,45 @@ def test_apply_wrapper_pushes_errored_state_and_fails(tmp_path, apply_rc, errore
     assert ("state push errored.tfstate" in log.read_text()) is pushed
     if not ok:
         assert "release again" in r.stdout
+
+
+def _output_only(tmp_path):
+    plan = json.loads((FIXTURES / "no_changes.json").read_text())
+    plan["output_changes"]["o"]["actions"] = ["update"]
+    out = tmp_path / "output_only.json"
+    out.write_text(json.dumps(plan))
+    return out
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize(
+    "plan,applied",
+    [
+        ("no_changes.json", False),  # real Terraform plan: every change a no-op
+        ("create.json", True),
+        ("delete.json", True),
+        ("forget.json", True),
+        ("output_only", True),  # an output change is still a change
+        ("not json", True),  # anything unreadable applies, as before
+    ],
+)
+def test_deploy_applies_only_a_plan_that_changes_something(tmp_path, plan, applied):
+    if plan == "output_only":
+        show = _output_only(tmp_path)
+    elif plan == "not json":
+        show = tmp_path / "garbage"
+        show.write_text("not json")
+    else:
+        show = FIXTURES / plan
+    bin_, log = _fake_terraform(tmp_path, 0, False, show=show)
+    r = subprocess.run(["bash", "-c", apply_commands(ROOT)[-1]], check=False, cwd=tmp_path,
+                       capture_output=True, text=True, env={"PATH": f"{bin_}:/usr/bin:/bin"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    calls = log.read_text()
+    assert ("apply -input=false" in calls) is applied
+    assert ("changes nothing, so it is not applied" in r.stdout) is (not applied)
+    # the plan JSON carries clear-text values: it is never printed
+    assert '"format_version"' not in r.stdout + r.stderr
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
@@ -338,7 +388,7 @@ def test_destroy_check_on_more_real_plans(tmp_path, fixture, ok, says):
 @pytest.mark.parametrize("doc", ["{}", '{"resource_changes": []}', "[]"])
 def test_destroy_check_refuses_what_is_not_a_plan(tmp_path, doc):
     (tmp_path / "tfplan.json").write_text(doc)
-    cmd = plan_check_commands(TerraformRoot("."), ".")[0]
+    cmd = _destroy_check(TerraformRoot("."))
     r = subprocess.run(["bash", "-c", cmd], check=False, cwd=tmp_path, capture_output=True, text=True)
     assert r.returncode != 0
 
@@ -485,7 +535,7 @@ def _action_env(step, stage):
         (_sub_bucket_write, "Plan-main can write"),  # an unrecognised intrinsic fails closed
         (_other_role_writes, "Gate-tf-validate can write"),
         (_action_env("Plan-main", "Gates"), "action-level environment"),
-        (_action_env("Deploy-main", "Deploy"), "action-level environment"),
+        (_action_env("Deploy-main", "Deploy"), "must get exactly TF_APPROVED_PLAN_SHA256"),
         (lambda r: _stage_actions(r, "Gates")["Plan-main"].__setitem__("InputArtifacts", [{"Name": "Synth_Output"}]), "not the source checkout"),
         (lambda r: _project(r, "Gate-tf-plan-check-main")["Environment"]["EnvironmentVariables"].append({"Name": "X", "Type": "PLAINTEXT", "Value": "1"}), "besides CI=true"),
     ],
@@ -689,6 +739,15 @@ def _state_object(res):
     return {"Fn::Join": ["", [{"Fn::GetAtt": [_state_lid(res), "Arn"]}, "/*"]]}
 
 
+def _plan_lid(res):
+    return next(k for k, r in res.items() if r["Type"] == "AWS::S3::Bucket"
+                and r["Properties"].get("BucketNamePrefix") == "demo-tfplan")
+
+
+def _plan_object(res):
+    return {"Fn::Join": ["", [{"Fn::GetAtt": [_plan_lid(res), "Arn"]}, "/*"]]}
+
+
 @pytest.mark.parametrize(
     "attach",
     [
@@ -775,10 +834,13 @@ def test_a_sub_built_post_deploy_resource_is_not_a_false_positive():
     "stmts",
     [
         lambda res: [{"Effect": "Allow", "Action": "s3:*", "NotResource": [
-            {"Fn::GetAtt": [_state_lid(res), "Arn"]}, _state_object(res)]}],
+            {"Fn::GetAtt": [_state_lid(res), "Arn"]}, _state_object(res),
+            {"Fn::GetAtt": [_plan_lid(res), "Arn"]}, _plan_object(res)]}],
         lambda res: [{"Effect": "Allow", "Action": "s3:*", "Resource": "*"},
                      {"Effect": "Deny", "Action": "s3:*", "Resource": _state_object(res)},
-                     {"Effect": "Deny", "Action": "s3:*", "Resource": {"Fn::GetAtt": [_state_lid(res), "Arn"]}}],
+                     {"Effect": "Deny", "Action": "s3:*", "Resource": {"Fn::GetAtt": [_state_lid(res), "Arn"]}},
+                     {"Effect": "Deny", "Action": "s3:*", "Resource": _plan_object(res)},
+                     {"Effect": "Deny", "Action": "s3:*", "Resource": {"Fn::GetAtt": [_plan_lid(res), "Arn"]}}],
     ],
     ids=["not-resource-excludes-state", "explicit-deny"],
 )
@@ -1023,3 +1085,317 @@ def test_a_non_literal_managed_policy_name_is_still_matched(name):
     doc.setdefault("Parameters", {})["PolicyName"] = {"Type": "String", "Default": "state-writer"}
     with pytest.raises(AssertionError, match="OtherRole can write the Terraform state"):
         c.assert_applies_plan(Template.from_json(doc), ROOT)
+
+
+
+# --- the approver sees the plan, and Deploy applies exactly that plan ---------------------------
+
+
+def test_plan_exports_its_hash_and_summary(tpl):
+    gates = actions(tpl, "Gates")
+    assert gates["Plan-main"]["Namespace"] == "Gates@Plan-main"
+    exported = c._step_buildspec(tpl, "Plan-main")["env"]["exported-variables"]
+    assert sorted(exported) == [PLAN_SHA256_VAR, PLAN_SUMMARY_VAR]
+
+
+def test_the_approval_shows_the_plan_before_the_commit(tpl):
+    data = actions(tpl, "Deploy")["Approve-Deploy"]["Configuration"]["CustomData"]
+    first, second = data.split("\n")[:2]
+    assert first == "#{Gates@Plan-main.TF_PLAN_SUMMARY}"
+    assert second.startswith("Specter099/demo commit #{Source@")
+
+
+def test_deploy_gets_the_hash_plan_recorded(tpl):
+    env = json.loads(actions(tpl, "Deploy")["Deploy-main"]["Configuration"]["EnvironmentVariables"])
+    assert env == [{"name": APPROVED_PLAN_ENV, "type": "PLAINTEXT", "value": "#{Gates@Plan-main.TF_PLAN_SHA256}"}]
+
+
+def test_without_an_approval_deploy_still_checks_the_hash():
+    t = tf_build(require_approval=False)
+    deploy = actions(t, "Deploy")
+    assert not any(a["ActionTypeId"]["Category"] == "Approval" for a in deploy.values())
+    assert APPROVED_PLAN_ENV in deploy["Deploy-main"]["Configuration"]["EnvironmentVariables"]
+    c.assert_applies_plan(t, ROOT)
+
+
+def _approval_data(edit):
+    def change(res):
+        cfg = _stage_actions(res, "Deploy")["Approve-Deploy"]["Configuration"]
+        cfg["CustomData"] = edit(cfg["CustomData"])
+    return change
+
+
+def _deploy_vars(value):
+    def change(res):
+        _stage_actions(res, "Deploy")["Deploy-main"]["Configuration"]["EnvironmentVariables"] = value
+    return change
+
+
+def _exported(names):
+    def change(res):
+        p = _project(res, "Plan-main")
+        spec = json.loads(p["Source"]["BuildSpec"])
+        spec["env"]["exported-variables"] = names
+        p["Source"]["BuildSpec"] = json.dumps(spec)
+    return change
+
+
+@pytest.mark.parametrize(
+    "change,message",
+    [
+        (_approval_data(lambda d: d.split("\n", 1)[1]), "does not show Plan-main's summary"),
+        (_deploy_vars(json.dumps([{"name": APPROVED_PLAN_ENV, "type": "PLAINTEXT", "value": "0" * 64}])),
+         "must get exactly"),
+        (_deploy_vars(json.dumps([{"name": APPROVED_PLAN_ENV, "type": "PLAINTEXT",
+                                   "value": "#{Gates@Plan-main.TF_PLAN_SUMMARY}"}])), "must get exactly"),
+        (_deploy_vars(json.dumps([{"name": APPROVED_PLAN_ENV, "type": "PLAINTEXT",
+                                   "value": "#{Gates@Plan-main.TF_PLAN_SHA256}"},
+                                  {"name": "TF_CLI_ARGS", "type": "PLAINTEXT", "value": "-auto-approve"}])),
+         "must get exactly"),
+        (_deploy_vars(None), "must get exactly"),
+        (lambda r: _stage_actions(r, "Gates")["Plan-main"].pop("Namespace"), "exports no variables"),
+        (_exported(["TF_PLAN_SHA256"]), "not exactly the plan's hash and summary"),
+        (_exported(["TF_PLAN_SHA256", "TF_PLAN_SUMMARY", "AWS_SESSION_TOKEN"]), "not exactly the plan's hash"),
+    ],
+    ids=["approval-without-summary", "fixed-hash", "wrong-variable", "extra-variable", "no-variable",
+         "no-namespace", "missing-export", "extra-export"],
+)
+def test_the_contract_ties_the_approval_and_deploy_to_the_plan(change, message):
+    with pytest.raises(AssertionError, match=message):
+        c.assert_applies_plan(mutated(change), ROOT)
+
+
+def _fake_aws(tmp_path):
+    """An `aws` that serves `s3 cp` from a directory standing in for the plan bucket."""
+    bin_ = tmp_path / "awsbin"
+    bin_.mkdir(exist_ok=True)
+    (tmp_path / "bucket").mkdir(exist_ok=True)
+    (bin_ / "aws").write_text(
+        "#!/bin/sh\n"
+        '[ "$1 $2 $3" = "s3 cp --only-show-errors" ] || exit 2\n'
+        f'src=$(printf %s "$4" | sed "s#^s3://[^/]*/#{tmp_path}/bucket/#")\n'
+        f'dst=$(printf %s "$5" | sed "s#^s3://[^/]*/#{tmp_path}/bucket/#")\n'
+        'mkdir -p "$(dirname "$dst")" && cp "$src" "$dst"\n'
+    )
+    (bin_ / "aws").chmod(0o755)
+    return bin_
+
+
+def _run(cmds, cwd, env=None):
+    import os
+    env = dict(os.environ if env is None else env)
+    env["PATH"] = f"{_fake_aws(pathlib.Path(cwd))}:{env.get('PATH', '/usr/bin:/bin')}"
+    env.setdefault("TF_PLAN_BUCKET", "plans")
+    return subprocess.run(["bash", "-c", "\n".join(["set -e", *cmds])], check=False, cwd=cwd,
+                          capture_output=True, text=True, env=env)
+
+
+def _hash_and_summary_commands(root=ROOT):
+    """Plan's commands from the hash on, up to removing .terraform: what runs after `show`."""
+    cmds = plan_commands(root)
+    start = next(i for i, x in enumerate(cmds) if x.startswith(f"{PLAN_SHA256_VAR}=$("))
+    return cmds[start:-1]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("sha256sum") is None,
+                    reason="needs bash and sha256sum")
+@pytest.mark.parametrize(
+    "fixture,says",
+    [
+        ("create.json", "infra: 1 to add, 0 to change, 0 to destroy (plan "),
+        ("replace.json", "infra: 1 to add, 0 to change, 1 to destroy (plan "),
+        ("forget.json", "infra: 0 to add, 0 to change, 0 to destroy, 1 to forget (plan "),
+    ],
+)
+def test_plan_records_the_hash_and_summary_it_exports(tmp_path, fixture, says):
+    import hashlib
+    shutil.copy(FIXTURES / fixture, tmp_path / "tfplan.json")
+    (tmp_path / "tfplan").write_bytes(b"a saved plan")
+    digest = hashlib.sha256(b"a saved plan").hexdigest()
+    root = TerraformRoot("infra", name="infra")
+    r = _run([*_hash_and_summary_commands(root),
+              f'echo "SHA=${PLAN_SHA256_VAR}"', f'echo "SUM=${PLAN_SUMMARY_VAR}"'], tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"SHA={digest}\n" in r.stdout
+    assert f"SUM={says}{digest[:12]})\n" in r.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_an_empty_plan_says_no_changes(tmp_path):
+    (tmp_path / "tfplan.json").write_text(json.dumps({"format_version": "1.2", "resource_changes": [
+        {"address": "a.b", "change": {"actions": ["no-op"]}}]}))
+    (tmp_path / "tfplan").write_bytes(b"x")
+    r = _run([*_hash_and_summary_commands(), f'echo "SUM=${PLAN_SUMMARY_VAR}"'], tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "SUM=main: no changes (plan " in r.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_a_missing_plan_fails_instead_of_exporting_an_empty_hash(tmp_path):
+    shutil.copy(FIXTURES / "create.json", tmp_path / "tfplan.json")
+    r = _run(_hash_and_summary_commands(), tmp_path)
+    assert r.returncode != 0
+
+
+def _hash_check_command(root=ROOT):
+    return next(x for x in apply_commands(root) if APPROVED_PLAN_ENV in x and "sha256sum" in x)
+
+
+def test_deploy_checks_the_hash_before_it_initialises():
+    cmds = apply_commands(ROOT)
+    check = cmds.index(_hash_check_command())
+    assert check < next(i for i, x in enumerate(cmds) if x.startswith("terraform init"))
+    assert check < next(i for i, x in enumerate(cmds) if "terraform apply" in x)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("sha256sum") is None,
+                    reason="needs bash and sha256sum")
+@pytest.mark.parametrize(
+    "approved,ok",
+    [("match", True), ("other", False), ("", False), ("unset", False)],
+)
+def test_deploy_applies_only_the_approved_plan(tmp_path, approved, ok):
+    import hashlib
+    import os
+    (tmp_path / "tfplan").write_bytes(b"the approved plan")
+    env = {k: v for k, v in os.environ.items() if k != APPROVED_PLAN_ENV}
+    if approved != "unset":
+        env[APPROVED_PLAN_ENV] = {"match": hashlib.sha256(b"the approved plan").hexdigest(),
+                                  "other": hashlib.sha256(b"another plan").hexdigest(), "": ""}[approved]
+    r = _run([_hash_check_command(), "echo APPLYING"], tmp_path, env=env)
+    assert ("APPLYING" in r.stdout) is ok, r.stdout + r.stderr
+    if not ok:
+        assert "not the plan this execution made and the approver saw" in r.stdout
+
+
+# --- the saved plan stays out of the artifact bucket ------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("sha256sum") is None,
+                    reason="needs bash and sha256sum")
+def test_plan_moves_the_saved_plan_to_the_plan_bucket(tmp_path):
+    import hashlib
+    shutil.copy(FIXTURES / "create.json", tmp_path / "tfplan.json")
+    (tmp_path / "tfplan").write_bytes(b"a saved plan")
+    (tmp_path / "tfplan.txt").write_text("redacted rendering")
+    digest = hashlib.sha256(b"a saved plan").hexdigest()
+    r = _run(_hash_and_summary_commands(TerraformRoot("infra", name="infra")), tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    # neither clear-text file is left for the artifact; the redacted rendering is
+    assert not (tmp_path / "tfplan").exists() and not (tmp_path / "tfplan.json").exists()
+    assert (tmp_path / "tfplan.txt").exists()
+    assert (tmp_path / "bucket" / "infra" / digest / "tfplan").read_bytes() == b"a saved plan"
+    assert (tmp_path / "bucket" / "infra" / digest / "tfplan.json").exists()
+
+
+def _deploy_until_init(root=ROOT):
+    cmds = apply_commands(root)
+    return cmds[1:next(i for i, x in enumerate(cmds) if x.startswith("terraform init"))]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("sha256sum") is None,
+                    reason="needs bash and sha256sum")
+@pytest.mark.parametrize("in_artifact", [None, b"a plan someone put in the artifact"])
+def test_deploy_fetches_the_approved_plan_from_the_plan_bucket(tmp_path, in_artifact):
+    import hashlib
+    import os
+    digest = hashlib.sha256(b"the approved plan").hexdigest()
+    (tmp_path / "bucket" / "main" / digest).mkdir(parents=True)
+    (tmp_path / "bucket" / "main" / digest / "tfplan").write_bytes(b"the approved plan")
+    if in_artifact is not None:
+        (tmp_path / "tfplan").write_bytes(in_artifact)
+    env = {**os.environ, APPROVED_PLAN_ENV: digest}
+    r = _run([*_deploy_until_init(), "echo APPLYING"], tmp_path, env=env)
+    assert "APPLYING" in r.stdout, r.stdout + r.stderr
+    assert (tmp_path / "tfplan").read_bytes() == b"the approved plan"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize("bad", ["../../other/" + "0" * 52, "0" * 63, "A" * 64, "0" * 64 + "\nx", ""])
+def test_a_hash_that_is_not_a_sha256_never_becomes_an_s3_key(tmp_path, bad):
+    import os
+    for cmds, var in ((_deploy_until_init(), APPROVED_PLAN_ENV),
+                      (plan_check_commands(ROOT, "infra")[:3], "TF_CHECK_PLAN_SHA256")):
+        r = _run([*cmds, "echo FETCHED"], tmp_path, env={**os.environ, var: bad})
+        assert r.returncode != 0 and "FETCHED" not in r.stdout
+        assert "is not the SHA-256" in r.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_the_plan_check_reads_the_json_plan_made(tmp_path):
+    import hashlib
+    import os
+    digest = hashlib.sha256(b"x").hexdigest()
+    (tmp_path / "bucket" / "main" / digest).mkdir(parents=True)
+    shutil.copy(FIXTURES / "delete.json", tmp_path / "bucket" / "main" / digest / "tfplan.json")
+    (tmp_path / "infra").mkdir()
+    (tmp_path / "infra" / "tfplan.json").write_text('{"format_version": "1.2", "resource_changes": []}')
+    cmds = plan_check_commands(TerraformRoot("infra"), "infra")
+    fetch_and_check = [*cmds[:3], next(x for x in cmds if x.startswith("python3 -I -c"))]
+    r = _run(fetch_and_check, tmp_path, env={**os.environ, "TF_CHECK_PLAN_SHA256": digest})
+    assert r.returncode != 0 and "delete: terraform_data.b" in r.stdout, r.stdout + r.stderr
+
+
+def test_plan_bucket(tpl):
+    (res,) = [r for r in tpl.find_resources("AWS::S3::Bucket").values()
+              if r["Properties"].get("BucketNamePrefix") == "demo-tfplan"]
+    rules = res["Properties"]["LifecycleConfiguration"]["Rules"]
+    # 48-hour default approval timeout: kept 2 days, plus one
+    assert [r["ExpirationInDays"] for r in rules] == [3]
+    c.assert_plan_bucket(tpl, "demo")
+
+
+def test_plan_retention_outlasts_a_long_approval():
+    from aws_cdk import Duration
+    t = tf_build(approval_timeout=Duration.days(10))
+    (res,) = [r for r in t.find_resources("AWS::S3::Bucket").values()
+              if r["Properties"].get("BucketNamePrefix") == "demo-tfplan"]
+    assert [r["ExpirationInDays"] for r in res["Properties"]["LifecycleConfiguration"]["Rules"]] == [11]
+
+
+def test_who_can_reach_the_saved_plan(tpl):
+    plan, apply, check = (policies_of(tpl, s) for s in ("Plan-main", "Deploy-main", "Gate-tf-plan-check-main"))
+    assert "TerraformPlans" in plan and "TerraformPlans" in apply and "TerraformPlans" in check
+    assert "TerraformState" not in check
+    for step in ("Gate-tf-fmt", "Gate-tf-validate", "Gate-tf-checkov"):
+        assert "TerraformPlans" not in policies_of(tpl, step)
+
+
+@pytest.mark.parametrize(
+    "change,message",
+    [
+        (lambda r: _role_policy(r, "Gate-tf-validate").append(
+            {"Effect": "Allow", "Action": "s3:GetObject", "Resource": _plan_object(r)}),
+         "Gate-tf-validate can read main's saved plan"),
+        (lambda r: _role_policy(r, "Deploy-main").append(
+            {"Effect": "Allow", "Action": "s3:PutObject", "Resource": _plan_object(r)}),
+         "Deploy-main can write main's saved plan"),
+        (lambda r: _role_policy(r, "Plan-main").append(
+            {"Effect": "Allow", "Action": "s3:DeleteObject", "Resource": _plan_object(r)}),
+         "can delete main's saved plan"),
+        (lambda r: _role_policy(r, "Plan-main").append(
+            {"Effect": "Allow", "Action": "s3:PutLifecycleConfiguration",
+             "Resource": {"Fn::GetAtt": [_plan_lid(r), "Arn"]}}),
+         "can change the Terraform plan bucket"),
+        (lambda r: _stage_actions(r, "Gates")["Gate-tf-plan-check-main"]["Configuration"].pop(
+            "EnvironmentVariables"), "must get exactly TF_CHECK_PLAN_SHA256"),
+        (_edit_cmds("Plan-main", lambda cmds: cmds.remove("rm -f tfplan tfplan.json")), "runs more or other"),
+    ],
+)
+def test_the_contract_guards_the_saved_plan(change, message):
+    with pytest.raises(AssertionError, match=message):
+        c.assert_applies_plan(mutated(change), ROOT)
+
+
+@pytest.mark.parametrize(
+    "change,message",
+    [
+        (lambda r: r[_plan_lid(r)]["Properties"].pop("LifecycleConfiguration"), "never expire"),
+        (lambda r: r[_plan_lid(r)]["Properties"]["PublicAccessBlockConfiguration"].update(
+            {"BlockPublicPolicy": False}), "does not set BlockPublicPolicy"),
+        (lambda r: r[_plan_lid(r)].update({"DeletionPolicy": "Delete"}), "not retained"),
+    ],
+)
+def test_assert_plan_bucket_rejects(change, message):
+    with pytest.raises(AssertionError, match=message):
+        c.assert_plan_bucket(mutated(change), "demo")

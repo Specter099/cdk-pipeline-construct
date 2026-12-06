@@ -10,13 +10,19 @@ infrastructure it deploys is a Terraform root module::
 Shape, mirroring the CDK build-once design:
 
 * ``Plan-<name>`` (Gates stage, EC2): ``init`` against the construct's state bucket, then
-  ``plan -out=tfplan``, ``show -json``. Its output is the checkout plus the saved plan (without
-  ``.terraform``). Plan can read state and hold the lock; it cannot write state.
-* ``Gate-tf-plan-check-<name>`` (Gates stage, Lambda, no AWS access): reads the plan JSON. Fails
-  on any delete or replace unless ``allow_destroy=True``; runs Checkov's plan checks.
+  ``plan -out=tfplan``, ``show -json``. The saved plan and its JSON hold the prior state and every
+  sensitive value in clear text, so they go to the construct's plan bucket under
+  ``<name>/<sha256>/``, not into the pipeline's artifact bucket that every step can read. Its
+  output is the checkout plus the redacted text rendering and a digest with no values at all
+  (``tfplan.digest.json``, see ``brief``), without ``.terraform``. Plan can read
+  state and hold the lock; it cannot write state.
+* ``Gate-tf-plan-check-<name>`` (Gates stage, no other AWS access): fetches the plan JSON by the
+  hash Plan exported. Fails on any delete or replace unless ``allow_destroy=True``; runs Checkov's
+  plan checks.
 * ``Deploy-<name>`` (Deploy stage, after approval, EC2): construct-only. Its only input is the
-  plan artifact. It re-initialises against the committed lock file and runs exactly
-  ``terraform apply tfplan``; Terraform refuses a saved plan whose state has moved on.
+  plan artifact. It fetches the saved plan by the approved hash, re-initialises against the
+  committed lock file and runs exactly ``terraform apply tfplan``; Terraform refuses a saved plan
+  whose state has moved on.
 
 What the construct cannot promise: Terraform itself runs the configuration's code during plan and
 apply (provider plugins, ``external`` data sources, ``local-exec`` provisioners). That code comes
@@ -33,6 +39,7 @@ from collections.abc import Mapping, Sequence
 
 from aws_cdk import aws_iam as iam
 
+from .brief import digest_command
 from .compute import Ec2
 from .gate import BASE_ENV, validate_name
 from .presets import (
@@ -43,6 +50,17 @@ from .presets import (
 PLAN_FILE = "tfplan"
 PLAN_JSON = "tfplan.json"
 PLAN_TEXT = "tfplan.txt"
+
+#: Exported by ``Plan-<name>``: the saved plan's SHA-256, and a one-line summary for the approver.
+PLAN_SHA256_VAR = "TF_PLAN_SHA256"
+PLAN_SUMMARY_VAR = "TF_PLAN_SUMMARY"
+#: ``Deploy-<name>`` gets Plan's hash under this name and applies no other file.
+APPROVED_PLAN_ENV = "TF_APPROVED_PLAN_SHA256"
+#: The plan bucket, in Plan, the plan check and Deploy. The saved plan and its JSON live there
+#: under ``<root name>/<sha256>/``, never in the artifact bucket.
+PLAN_BUCKET_ENV = "TF_PLAN_BUCKET"
+#: The plan check gets Plan's hash under this name, to fetch the plan JSON it checks.
+CHECK_PLAN_ENV = "TF_CHECK_PLAN_SHA256"
 
 #: Checkov for the plan checks; the same pin as the static gate.
 CHECKOV = "checkov==3.4.4"
@@ -184,6 +202,25 @@ class TerraformRoot:
         return {**BASE_ENV, **self.env}
 
 
+def plan_prefix(root: TerraformRoot) -> str:
+    """The root's objects in the plan bucket: ``<name>/<sha256>/tfplan`` and ``tfplan.json``."""
+    return f"{root.name}/"
+
+
+def _plan_object(root: TerraformRoot, sha_var: str, filename: str) -> str:
+    return f'"s3://${PLAN_BUCKET_ENV}/{root.name}/${{{sha_var}}}/{filename}"'
+
+
+def _require_hash(sha_var: str, what: str) -> str:
+    """Fail unless the variable is exactly a SHA-256: it becomes part of an S3 key. A glob, not
+    ``grep -x``, which matches line by line and so passes a hash followed by a newline and more."""
+    msg = shlex.quote(f"{sha_var} is not the SHA-256 of {what}; refusing")
+    return (
+        f'case "${sha_var}" in *[!0123456789abcdef]*) false ;; *) [ "${{#{sha_var}}}" -eq 64 ] ;; esac '
+        f"|| {{ echo {msg}; exit 1; }}"
+    )
+
+
 def init_command(root: TerraformRoot) -> str:
     """``init`` against the construct's state bucket and the committed provider lock file."""
     return " ".join(
@@ -216,6 +253,27 @@ def backend_check(root: TerraformRoot) -> str:
     return f"python3 -I -c {shlex.quote('exec(' + repr(script) + ')')}"
 
 
+#: One line for the approver, counted as Terraform's own "Plan:" line counts (a replace is one add
+#: and one destroy): ``infra: 3 to add, 1 to change, 0 to destroy (plan 1a2b3c4d5e6f)``.
+_SUMMARY = r"""
+import json, sys
+plan = json.load(open(sys.argv[1]))
+n = {"add": 0, "change": 0, "destroy": 0, "import": 0, "forget": 0}
+for rc in plan.get("resource_changes", []):
+    change = rc.get("change", {})
+    actions = change.get("actions", [])
+    n["add"] += "create" in actions
+    n["change"] += "update" in actions
+    n["destroy"] += "delete" in actions
+    n["forget"] += "forget" in actions
+    n["import"] += bool(change.get("importing"))
+parts = [f"{n[k]} to {k}" for k in ("add", "change", "destroy")]
+parts += [f"{n[k]} to {k}" for k in ("import", "forget") if n[k]]
+what = ", ".join(parts) if any(n.values()) else "no changes"
+print(f"{sys.argv[2]}: {what} (plan {sys.argv[3][:12]})")
+""".strip()
+
+
 def plan_commands(root: TerraformRoot) -> list[str]:
     var_files = " ".join(f"-var-file={shlex.quote(v)}" for v in root.var_files)
     lock = shlex.quote(
@@ -233,30 +291,93 @@ def plan_commands(root: TerraformRoot) -> list[str]:
         # Not `| tee`: a pipe would hide a failing show.
         f"terraform show -no-color {PLAN_FILE} > {PLAN_TEXT}",
         f"cat {PLAN_TEXT}",
+        # For the approval and Deploy: the plan's hash and what it does. An assignment fails
+        # with its command substitution; `export VAR=$(...)` would not.
+        f"{PLAN_SHA256_VAR}=$(sha256sum {PLAN_FILE})",
+        f'{PLAN_SHA256_VAR}="${{{PLAN_SHA256_VAR}%% *}}"; export {PLAN_SHA256_VAR}',
+        f'test "${{#{PLAN_SHA256_VAR}}}" -eq 64',
+        (
+            f"{PLAN_SUMMARY_VAR}=$(python3 -I -c {shlex.quote('exec(' + repr(_SUMMARY) + ')')} "
+            f'{PLAN_JSON} {shlex.quote(root.name)} "${PLAN_SHA256_VAR}")'
+        ),
+        f"export {PLAN_SUMMARY_VAR}",
+        f'echo "${PLAN_SUMMARY_VAR}"',
+        # For an approval brief: what the plan does without any of its values, so it may go
+        # into the artifact. Written whether or not the pipeline asks for a brief.
+        digest_command(PLAN_JSON, root.name, PLAN_SHA256_VAR),
+        # The saved plan and its JSON carry the prior state and sensitive values in clear text:
+        # they go to the plan bucket, which only this root's Plan, plan check and Deploy reach,
+        # and never into the artifact. Deploy and the plan check fetch them by this hash.
+        _require_hash(PLAN_SHA256_VAR, "the saved plan"),
+        f"aws s3 cp --only-show-errors {PLAN_FILE} {_plan_object(root, PLAN_SHA256_VAR, PLAN_FILE)}",
+        f"aws s3 cp --only-show-errors {PLAN_JSON} {_plan_object(root, PLAN_SHA256_VAR, PLAN_JSON)}",
+        f"rm -f {PLAN_FILE} {PLAN_JSON}",
         # Providers are re-fetched at apply against the lock file; keep the artifact small.
         "rm -rf .terraform",
     ]
 
 
+#: Exit 0 only when the saved plan (JSON on stdin) changes nothing: every resource and output
+#: change is a no-op (or a data source read). Anything else, including JSON that does not parse,
+#: exits 1, so Deploy applies as before.
+_NOTHING_TO_APPLY = r"""
+import json, sys
+try:
+    plan = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+if "format_version" not in plan:
+    sys.exit(1)
+resources = [set(rc.get("change", {}).get("actions", [])) for rc in plan.get("resource_changes", [])]
+outputs = [set(oc.get("actions", [])) for oc in (plan.get("output_changes") or {}).values()]
+quiet = all(a <= {"no-op", "read"} for a in resources) and all(a <= {"no-op"} for a in outputs)
+imports = any(rc.get("change", {}).get("importing") for rc in plan.get("resource_changes", []))
+sys.exit(0 if quiet and not imports else 1)
+""".strip()
+
+
 def apply_commands(root: TerraformRoot) -> list[str]:
-    """Exactly: into the root, re-initialise, apply the saved plan."""
+    """Exactly: into the root, re-initialise, apply the saved plan.
+
+    A plan that changes nothing is not applied. Applying it would only write state again (with
+    whatever refresh found), which makes every other run's saved plan stale: two runs queued
+    behind one approval would then always fail the second one's Deploy.
+    """
+    mismatch = shlex.quote(
+        f"{PLAN_FILE} is not the plan this execution made and the approver saw; refusing to apply"
+    )
     stale = shlex.quote(
         "apply failed. 'Saved plan is stale' means another run changed the state since this plan: "
         "release again to plan afresh"
     )
+    nothing = shlex.quote(
+        f"{root.name}: the approved plan changes nothing, so it is not applied (state left as it is)"
+    )
     return [
         f"cd {shlex.quote(root.path)}",
-        f"test -f {PLAN_FILE} || {{ echo 'no saved plan in the artifact'; exit 1; }}",
+        # Exactly the plan this execution made and the approver saw: its hash came from Plan
+        # through CodePipeline, and the file from the plan bucket, not the artifact bucket.
+        _require_hash(APPROVED_PLAN_ENV, "the approved plan"),
+        f"rm -f {PLAN_FILE}",
+        f"aws s3 cp --only-show-errors {_plan_object(root, APPROVED_PLAN_ENV, PLAN_FILE)} {PLAN_FILE}",
+        (
+            f'test -n "${APPROVED_PLAN_ENV}" && test "$(sha256sum {PLAN_FILE} | cut -d " " -f 1)" = '
+            f'"${APPROVED_PLAN_ENV}" || {{ echo {mismatch}; exit 1; }}'
+        ),
         init_command(root),
         backend_check(root),
         # Only an errored.tfstate written by this apply may be pushed.
         "rm -f errored.tfstate",
         (
-            f"rc=0; terraform apply -input=false -no-color -lock-timeout=5m {PLAN_FILE} || rc=$?; "
+            "rc=0; "
+            f"if terraform show -json {PLAN_FILE} | python3 -I -c {shlex.quote('exec(' + repr(_NOTHING_TO_APPLY) + ')')}; "
+            f"then echo {nothing}; else "
+            f"terraform apply -input=false -no-color -lock-timeout=5m {PLAN_FILE} || rc=$?; "
             # A failed state write leaves the real state in errored.tfstate, on this machine only.
             'if [ "$rc" -ne 0 ] && [ -f errored.tfstate ]; then '
             "terraform state push errored.tfstate && echo 'pushed errored.tfstate to the backend'; fi; "
             f'if [ "$rc" -ne 0 ]; then echo {stale}; fi; '
+            "fi; "
             '[ "$rc" -eq 0 ]'
         ),
     ]
@@ -292,6 +413,10 @@ def plan_check_commands(root: TerraformRoot, plan_dir: str) -> list[str]:
     plan_json = shlex.quote(posixpath.join(plan_dir, PLAN_JSON))
     allow = "allow" if root.allow_destroy else "deny"
     return [
+        # The plan JSON this execution's Plan made, fetched by the hash Plan exported.
+        _require_hash(CHECK_PLAN_ENV, "this execution's plan"),
+        f"rm -f {plan_json}",
+        f"aws s3 cp --only-show-errors {_plan_object(root, CHECK_PLAN_ENV, PLAN_JSON)} {plan_json}",
         # First: Checkov exits 0 on a missing or unreadable file.
         f"python3 -I -c {shlex.quote('exec(' + repr(_DESTROY_CHECK) + ')')} {plan_json} {allow}",
         # --repo-root-for-plan-enrichment: the checkout is in the plan artifact, so reviewed
@@ -320,6 +445,16 @@ def secrets_policy(root: TerraformRoot) -> list[iam.PolicyStatement]:
         iam.PolicyStatement(
             actions=["secretsmanager:GetSecretValue"],
             resources=sorted({secret_base_arn(a) for a in root.secrets.values()}),
+        )
+    ]
+
+
+def plan_bucket_policy(bucket_arn: str, root: TerraformRoot, *, write: bool) -> list[iam.PolicyStatement]:
+    """Plan writes this root's saved plans; the plan check and Deploy read them. Nothing else."""
+    return [
+        iam.PolicyStatement(
+            actions=["s3:PutObject"] if write else ["s3:GetObject"],
+            resources=[f"{bucket_arn}/{plan_prefix(root)}*"],
         )
     ]
 

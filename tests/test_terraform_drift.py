@@ -1,6 +1,7 @@
 """Scheduled, read-only Terraform drift checks."""
 
 import copy
+import functools
 import json
 import shutil
 import subprocess
@@ -114,8 +115,14 @@ def test_drift_exit_codes(tmp_path, plan_rc, ok, drift):
 # --- the contract rejects ----------------------------------------------------------------------
 
 
+@functools.cache
+def _base_doc():
+    """The drift pipeline's template, synthesized once: every mutation edits a copy."""
+    return tf_build(drift_schedule=CRON).to_json()
+
+
 def mutated(change):
-    doc = copy.deepcopy(tf_build(drift_schedule=CRON).to_json())
+    doc = copy.deepcopy(_base_doc())
     change(doc["Resources"])
     return Template.from_json(doc)
 
@@ -329,9 +336,11 @@ def test_a_minimized_topic_policy_passes_the_drift_contract():
 
     app = cdk.App(context={"@aws-cdk/aws-iam:minimizePolicies": True})
     stack = cdk.Stack(app, "PipelineStack", env=ENV)
+    # The CodeStar rule (readable_emails=False) and drift both publish: one statement, two services.
     StandardPipeline(stack, "P", repo=REPO, connection_arn=CONN, gates=GATES, terraform=ROOTS,
                      drift_schedule=CRON, synth_commands=["cdk -a 'python3 pipeline_app.py' synth"],
-                     synth_install=["pip install -r requirements.txt"], post_deploy=[POST])
+                     synth_install=["pip install -r requirements.txt"], post_deploy=[POST],
+                     readable_emails=False)
     t = Template.from_stack(stack)
     services = [st["Principal"].get("Service") for pol in t.find_resources("AWS::SNS::TopicPolicy").values()
                 for st in pol["Properties"]["PolicyDocument"]["Statement"] if isinstance(st.get("Principal"), dict)]

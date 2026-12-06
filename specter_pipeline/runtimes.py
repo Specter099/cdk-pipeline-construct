@@ -37,6 +37,24 @@ NODE_HOME = _NODE_HOME
 _JSII_CACHE = "/tmp/jsii-cache"
 
 
+class Arch(enum.Enum):
+    """The CPU of Lambda compute steps. ARM (Graviton) Lambda compute costs half as much per
+    second as x86 in us-east-1 ($0.00001 vs $0.00002 per GB-second). EC2 steps stay on x86."""
+
+    X86_64 = "x86_64"
+    ARM64 = "arm64"
+
+    @property
+    def node(self) -> str:
+        """Node's name for it in release file names (``node-<v>-linux-<node>.tar.gz``)."""
+        return "arm64" if self is Arch.ARM64 else "x64"
+
+    @property
+    def terraform(self) -> str:
+        """HashiCorp's name for it in release file names."""
+        return "arm64" if self is Arch.ARM64 else "amd64"
+
+
 class Runtime(enum.Enum):
     """Which toolchain a step needs."""
 
@@ -49,9 +67,16 @@ class Runtime(enum.Enum):
 
     @property
     def image(self) -> codebuild.IBuildImage:
+        """The x86 Lambda image (see ``lambda_image`` for ARM)."""
+        return self.lambda_image(Arch.X86_64)
+
+    def lambda_image(self, arch: Arch = Arch.X86_64) -> codebuild.IBuildImage:
+        images = (
+            codebuild.LinuxArmLambdaBuildImage if arch is Arch.ARM64 else codebuild.LinuxLambdaBuildImage
+        )
         if self is Runtime.NODE:
-            return codebuild.LinuxLambdaBuildImage.AMAZON_LINUX_2023_NODE_22
-        return codebuild.LinuxLambdaBuildImage.AMAZON_LINUX_2023_PYTHON_3_12
+            return images.AMAZON_LINUX_2023_NODE_22
+        return images.AMAZON_LINUX_2023_PYTHON_3_12
 
 
 #: The Python every step's venv is built from. Lambda's python3.12 image provides it as
@@ -107,17 +132,28 @@ NODE_LINUX_X64_SHA256 = {
     "v22.22.0": "c33c39ed9c80deddde77c960d00119918b9e352426fd604ba41638d6526a4744",
 }
 
+#: SHA-256 of ``node-<version>-linux-arm64.tar.gz``, for ARM Lambda steps. Copied from
+#: ``SHASUMS256.txt`` after verifying ``SHASUMS256.txt.sig`` with the releaser's key listed in
+#: nodejs/node's README (v22.22.0: Marco Ippolito, CC68 F5A3 106F F448 322E 48ED 27F5 E38D
+#: 5B0A 215F). Add a version only with the matching x64 hash, in a reviewed change.
+NODE_LINUX_ARM64_SHA256 = {
+    "v22.22.0": "25ba95dfb96871fa2ef977f11f95ea90818c8fa15c0f2110771db08d4ba423be",
+}
 
-def node_tarball_prelude(node_version: str = DEFAULT_NODE_VERSION) -> list[str]:
+_NODE_SHA256 = {"x64": NODE_LINUX_X64_SHA256, "arm64": NODE_LINUX_ARM64_SHA256}
+
+
+def node_tarball_prelude(node_version: str = DEFAULT_NODE_VERSION, arch: Arch = Arch.X86_64) -> list[str]:
     """Fetch a pinned Node into /tmp, verify it against a committed hash, put it on PATH."""
+    known = _NODE_SHA256[arch.node]
     try:
-        sha256 = NODE_LINUX_X64_SHA256[node_version]
+        sha256 = known[node_version]
     except KeyError:
         raise ValueError(
-            f"no committed SHA-256 for Node {node_version!r}; add it to "
-            f"NODE_LINUX_X64_SHA256 (known: {sorted(NODE_LINUX_X64_SHA256)})"
+            f"no committed SHA-256 for Node {node_version!r} (linux-{arch.node}); add it to "
+            f"NODE_LINUX_{arch.node.upper()}_SHA256 (known: {sorted(known)})"
         ) from None
-    tarball = f"node-{node_version}-linux-x64.tar.gz"
+    tarball = f"node-{node_version}-linux-{arch.node}.tar.gz"
     return [
         f"curl -fsSL -o /tmp/node.tgz https://nodejs.org/dist/{node_version}/{tarball}",
         # Non-zero exit (build fails) on any mismatch.
@@ -192,19 +228,23 @@ def prelude(
     terraform_version: str = DEFAULT_TERRAFORM_VERSION,
     *,
     ec2: bool = False,
+    arch: Arch = Arch.X86_64,
 ) -> list[str]:
     """Commands that make ``runtime`` ready, run before a step's own commands.
 
     On EC2 the standard image's own Node and Python are not used: Node is the same pinned,
     hash-checked tarball as on Lambda (also for ``Runtime.NODE``), and the venv is built from
-    ``python3.12``. So a step gets the same toolchain on both computes."""
+    ``python3.12``. So a step gets the same toolchain on both computes. ``arch`` picks the
+    binaries for a Lambda step; EC2 steps are always x86."""
+    if ec2:
+        arch = Arch.X86_64
     if runtime is Runtime.PYTHON:
         return python_prelude(ec2=ec2)
     if runtime is Runtime.NODE:
-        return node_tarball_prelude(node_version) if ec2 else []
+        return node_tarball_prelude(node_version, arch) if ec2 else []
     if runtime is Runtime.TERRAFORM:
-        return [*python_prelude(ec2=ec2), *terraform_prelude(terraform_version)]
-    return [*node_tarball_prelude(node_version), *python_prelude(ec2=ec2)]
+        return [*python_prelude(ec2=ec2), *terraform_prelude(terraform_version, arch.terraform)]
+    return [*node_tarball_prelude(node_version, arch), *python_prelude(ec2=ec2)]
 
 
 def join(*groups: Sequence[str]) -> list[str]:

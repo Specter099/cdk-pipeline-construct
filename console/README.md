@@ -1,0 +1,63 @@
+# Pipeline console
+
+A phone-friendly web page over CodePipeline. It shows what is waiting for approval, **which commit**
+each approval is for, whether a newer commit is waiting behind it, what is live, and each
+pipeline's stages and history, with a link to every commit's PR.
+
+You can **approve or reject** from the page for the pipelines listed in `approvable_pipelines`;
+every other pipeline is shown read-only, with a link to the AWS console. It is not part of the
+`specter-pipeline` package: installing the construct does not pull it in.
+
+## Approving
+
+Approving goes through a separate function and role, never the read API:
+
+- The page sends the execution, commit and newer commits it showed. The server reads the pipeline
+  again and refuses (HTTP 409, nothing decided) if the approval was answered, a different run is
+  waiting, the commit differs, or a newer commit arrived that the page did not show.
+- Approving an older commit while a newer one waits needs its short SHA typed. Rejecting needs a reason.
+- The approval token is read on the server, used once and never sent to the browser.
+- The decision is made under an approver role that can only call `PutApprovalResult` on the listed
+  pipelines, with your user name as the session's source identity, so CloudTrail names you. The
+  approval's summary reads `via pipeline-console by <you> for <sha>`.
+- Every attempt, refused or not, is written to a DynamoDB audit table (point-in-time recovery,
+  kept when the stack is deleted). The function can only add records.
+- Approving needs a sign-in at most `fresh_sign_in_minutes` old; otherwise the page sends you
+  through the passkey prompt again.
+
+## Approval emails
+
+With `notification_emails` set, each address gets an email whenever a pipeline in the region waits
+for approval, linking to that pipeline's page here. It goes EventBridge to SNS directly, so it holds
+no approval token and needs no code. Confirm the subscription from the first email AWS sends.
+
+```
+web/      static page (plain HTML, CSS, JavaScript; no build step)
+lambda/   read API (handler.py, model.py) and the approve function (approve.py)
+stack.py  S3 + CloudFront + HTTP API + Lambdas, signing in through an existing Cognito user pool
+```
+
+## Deploy
+
+Every parameter lives in `console/settings.toml`. It is git-ignored, because this repository is
+public; [`settings.example.toml`](settings.example.toml) is the template and describes each one.
+From the repository root, with credentials for the account whose pipelines you want to see:
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements-dev.txt -c constraints-dev.txt
+cp console/settings.example.toml console/settings.toml   # then fill it in
+cdk -a "python3 console/app.py" deploy
+```
+
+Use `-c settings=<path>` to read another file. Leave the three domain settings empty to use the
+CloudFront address. The pool must use managed login with MFA. The stack adds an app client, its
+login style and the approvers group to the pool and changes nothing else.
+
+Then add yourself to the group, which the stack deliberately does not do:
+
+```bash
+aws cognito-idp admin-add-user-to-group --user-pool-id <pool id> --username <you> --group-name approvers
+```
+
+A valid sign-in alone is not enough: the API also requires the group, because the pool is shared.

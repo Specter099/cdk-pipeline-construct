@@ -1,0 +1,40 @@
+# Tag and publish a release when a merge to main changes the version in pyproject.toml.
+# Consumer repos follow releases (see README "Releases, and how consumer repos pick them up").
+# No third-party actions: the runner's gh CLI with this workflow's own token.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [pyproject.toml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Tag and release the version if it is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          version="$(gh api "repos/$REPO/contents/pyproject.toml?ref=$SHA" --jq .content | base64 -d \
+            | sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' | head -n 1)"
+          if [ -z "$version" ]; then echo "no version = \"X.Y.Z\" line in pyproject.toml"; exit 1; fi
+          tag="v$version"
+          if gh api "repos/$REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "$tag already exists; nothing to release" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh api -X POST "repos/$REPO/releases" -f tag_name="$tag" -f target_commitish="$SHA" \
+            -f name="$tag" -F generate_release_notes=true --jq .html_url | tee -a "$GITHUB_STEP_SUMMARY"

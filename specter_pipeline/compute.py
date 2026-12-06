@@ -17,7 +17,7 @@ import dataclasses
 from aws_cdk import Duration
 from aws_cdk import aws_codebuild as codebuild
 
-from .runtimes import Runtime
+from .runtimes import Arch, Runtime
 
 _LAMBDA = {
     1: codebuild.ComputeType.LAMBDA_1GB,
@@ -107,11 +107,14 @@ class Ec2:
         return Duration.minutes(self.timeout_minutes)
 
 
-def build_environment(runtime: Runtime, memory_gb: int, ec2: Ec2 | None) -> codebuild.BuildEnvironment:
-    """The CodeBuild environment of a step: Lambda unless it opted into EC2."""
+def build_environment(
+    runtime: Runtime, memory_gb: int, ec2: Ec2 | None, arch: Arch = Arch.X86_64
+) -> codebuild.BuildEnvironment:
+    """The CodeBuild environment of a step: Lambda (on ``arch``) unless it opted into EC2, which
+    is always x86."""
     if ec2 is None:
         return codebuild.BuildEnvironment(
-            build_image=runtime.image, compute_type=compute_type(memory_gb)
+            build_image=runtime.lambda_image(arch), compute_type=compute_type(memory_gb)
         )
     return codebuild.BuildEnvironment(
         build_image=EC2_IMAGE, compute_type=ec2.compute_type, privileged=False

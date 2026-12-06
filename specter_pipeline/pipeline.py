@@ -17,6 +17,10 @@ Design rules baked in:
   the pipeline's definition and its live state cannot disagree. (CloudFormation
   only acts on a property *diff*, so a manual console change is not reliably
   reverted by a later no-change update.)
+* Results go back to GitHub (``commit_statuses``, on by default): ``specter/deploy`` for the
+  whole run, ``specter/deploy/<Stage>`` per stage and ``specter/<gate>`` per PR check, each
+  ending in success, failure or error (see ``status.CommitStatusReporter``; needs the GitHub App's
+  key in KMS under ``status_app_key``). ``console_url`` is where they link.
 * The artifact bucket has an explicit ``{purpose}-{account}-{region}-an`` name.
 * Build once: the cloud assembly that is deployed is the one the gates inspect. With
   ``application_stage`` that is the Synth output; with ``deploy_step`` an ``Assembly`` step
@@ -40,7 +44,18 @@ from aws_cdk import aws_sns_subscriptions as subscriptions
 from aws_cdk import pipelines
 from constructs import Construct
 
+from .brief import (
+    BRIEF_LINE_VAR,
+    BRIEF_MODEL_ENV,
+    BRIEF_PLAN_ENV,
+    BRIEF_VAR,
+    DEFAULT_BRIEF_MODEL,
+    bedrock_policy,
+    brief_commands,
+    validate_model,
+)
 from .compute import Ec2, build_environment, build_timeout
+from .costs import COST_TAG_KEY, PipelineBudget
 from .drift import TerraformDriftChecks
 from .gate import (
     BASE_ENV,
@@ -54,26 +69,36 @@ from .gate import (
     names_path,
     snapshot_commands,
 )
+from .notifications import DEFAULT_TIME_ZONE, PipelineEmails
 from .pull_request import PullRequestChecks
 from .runtimes import (
     DEFAULT_CDK_CLI_VERSION,
     DEFAULT_NODE_VERSION,
     DEFAULT_TERRAFORM_VERSION,
+    Arch,
     Runtime,
     cdk_cli_install,
     join,
     prelude,
 )
-from .terraform import CHECKOV as TF_CHECKOV
+from .status import DEFAULT_APP_KEY, CommitStatusReporter
 from .terraform import (
+    APPROVED_PLAN_ENV,
+    CHECK_PLAN_ENV,
+    PLAN_BUCKET_ENV,
+    PLAN_SHA256_VAR,
+    PLAN_SUMMARY_VAR,
     TerraformRoot,
     apply_commands,
+    plan_bucket_policy,
     plan_check_commands,
     plan_commands,
     secrets_buildspec,
     secrets_policy,
     state_policy,
 )
+from .terraform import CHECKOV as TF_CHECKOV
+from .tools_role import START_TAG_KEY, START_TAG_VALUE
 
 #: Pipeline stage name used when deploying through a ``DeployStep`` (with an
 #: ``application_stage`` the stage's own name is used instead).
@@ -82,6 +107,11 @@ DEPLOY_WAVE = "Deploy"
 # S3 bucket names are max 63 chars: purpose + "-" + 12 (account) + "-" + <=14
 # (longest region, ap-southeast-N) + "-an".
 _MAX_PURPOSE_LEN = 63 - len("-an") - 1 - 14 - 1 - 12
+
+
+def plan_retention_days(approval_minutes: int) -> int:
+    """Days a saved plan is kept: past the longest an approval can wait for it, plus a day."""
+    return -(-approval_minutes // 1440) + 1
 
 
 def artifact_bucket_purpose(name: str) -> str:
@@ -98,9 +128,9 @@ def artifact_bucket_purpose(name: str) -> str:
 
 
 def _environment(
-    runtime: Runtime, memory_gb: int, ec2: Ec2 | None = None
+    runtime: Runtime, memory_gb: int, ec2: Ec2 | None = None, arch: Arch = Arch.X86_64
 ) -> codebuild.BuildEnvironment:
-    return build_environment(runtime, memory_gb, ec2)
+    return build_environment(runtime, memory_gb, ec2, arch)
 
 
 def _secrets_spec(root: TerraformRoot) -> codebuild.BuildSpec | None:
@@ -117,6 +147,7 @@ def _codebuild_step(
     node_version: str,
     terraform_version: str = DEFAULT_TERRAFORM_VERSION,
     cdk_cli_version: str | None = None,
+    arch: Arch = Arch.X86_64,
     extra_policies: Sequence[iam.PolicyStatement] = (),
     additional_inputs: dict[str, pipelines.IFileSetProducer] | None = None,
     primary_output_directory: str | None = None,
@@ -129,14 +160,14 @@ def _codebuild_step(
         additional_inputs=additional_inputs or None,
         primary_output_directory=primary_output_directory,
         commands=join(
-            prelude(spec.runtime, node_version, terraform_version, ec2=spec.ec2 is not None),
+            prelude(spec.runtime, node_version, terraform_version, ec2=spec.ec2 is not None, arch=arch),
             cdk_cli_install(cdk_cli_version) if cdk_cli_version else (),
             spec.install,
             spec.commands,
         ),
         env=spec.environment,
         role_policy_statements=[*extra_policies, *spec.policy_statements],
-        build_environment=_environment(spec.runtime, spec.memory_gb, spec.ec2),
+        build_environment=_environment(spec.runtime, spec.memory_gb, spec.ec2, arch),
         timeout=build_timeout(spec.ec2),
     )
 
@@ -175,8 +206,21 @@ class StandardPipeline(Construct):
         node_version: str = DEFAULT_NODE_VERSION,
         terraform_version: str = DEFAULT_TERRAFORM_VERSION,
         drift_schedule: str | None = None,
+        commit_statuses: bool = True,
+        status_app_key: str = DEFAULT_APP_KEY,
+        console_url: str | None = None,
+        readable_emails: bool = True,
+        email_time_zone: str = DEFAULT_TIME_ZONE,
+        approval_brief: bool = False,
+        brief_model: str = DEFAULT_BRIEF_MODEL,
+        claude_can_start: bool = False,
+        ignore_paths: Sequence[str] = (),
+        monthly_budget_usd: float | None = None,
+        arch: Arch = Arch.X86_64,
     ) -> None:
         super().__init__(scope, construct_id)
+        if not isinstance(arch, Arch):
+            raise TypeError(f"arch must be an Arch (Arch.X86_64 or Arch.ARM64), got {arch!r}")
         approval_minutes = int(
             (approval_timeout or DEFAULT_APPROVAL_TIMEOUT).to_minutes()
         )
@@ -189,6 +233,13 @@ class StandardPipeline(Construct):
                 "notification_emails subscribes to the pipeline's own topic; with notification_topic "
                 "subscribe to that topic instead"
             )
+        if approval_brief and terraform is None:
+            raise ValueError(
+                "approval_brief reads a Terraform plan; CDK deploys are not briefed yet"
+            )
+        if approval_brief and not require_approval:
+            raise ValueError("approval_brief is for the approver; this pipeline has no approval")
+        validate_model(brief_model)
         if drift_schedule is not None and terraform is None:
             raise ValueError("drift_schedule checks Terraform roots; this pipeline has none")
         if drift_schedule is not None and not (
@@ -199,6 +250,11 @@ class StandardPipeline(Construct):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
             raise ValueError(f"repo must be 'owner/name', got {repo!r}")
         _, _, name = repo.partition("/")
+        for pattern in ignore_paths:
+            if not pattern or pattern.startswith("/"):
+                raise ValueError(
+                    f"ignore_paths entries are repo-relative globs like 'docs/**', got {pattern!r}"
+                )
         if not gates:
             raise ValueError("at least one gate is required")
         if len({g.name for g in gates}) != len(gates):
@@ -314,6 +370,30 @@ class StandardPipeline(Construct):
                 removal_policy=cdk.RemovalPolicy.RETAIN,
             )
 
+        # --- saved Terraform plans (only for terraform pipelines) --------------
+        # A saved plan and its JSON hold the prior state and every sensitive value in clear
+        # text. They never go into the artifact bucket, which every step can read: Plan writes
+        # them here under <root>/<sha256>/, and only that root's plan check and Deploy may read
+        # them. They expire once no approval can still be waiting for them.
+        self.plan_bucket: s3.Bucket | None = None
+        if roots:
+            self.plan_bucket = s3.Bucket(
+                self,
+                "TerraformPlans",
+                bucket_name_prefix=artifact_bucket_purpose(name).removesuffix("-pipeline") + "-tfplan",
+                bucket_namespace=s3.BucketNamespace.ACCOUNT_REGIONAL,
+                encryption=s3.BucketEncryption.S3_MANAGED,
+                enforce_ssl=True,
+                block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+                lifecycle_rules=[
+                    s3.LifecycleRule(
+                        expiration=cdk.Duration.days(plan_retention_days(approval_minutes)),
+                        abort_incomplete_multipart_upload_after=cdk.Duration.days(1),
+                    )
+                ],
+                removal_policy=cdk.RemovalPolicy.RETAIN,
+            )
+
         # --- source ----------------------------------------------------------
         source = pipelines.CodePipelineSource.connection(
             repo, branch, connection_arn=connection_arn, trigger_on_push=True
@@ -324,19 +404,19 @@ class StandardPipeline(Construct):
             "Synth",
             input=source,
             commands=join(
-                prelude(Runtime.PYTHON_NODE, node_version),
+                prelude(Runtime.PYTHON_NODE, node_version, arch=arch),
                 cdk_cli_install(cdk_cli_version),
                 synth_install,
                 synth_commands,
             ),
             env={**BASE_ENV, **(synth_env or {})},
             primary_output_directory=synth_output_dir,
-            build_environment=_environment(Runtime.PYTHON, synth_memory_gb),
+            build_environment=_environment(Runtime.PYTHON, synth_memory_gb, arch=arch),
         )
 
         # CDK Pipelines' own projects default to EC2 compute; pin them all.
         node_small = pipelines.CodeBuildOptions(
-            build_environment=_environment(Runtime.NODE, 2)
+            build_environment=_environment(Runtime.NODE, 2, arch=arch)
         )
 
         cp_pipeline = codepipeline.Pipeline(
@@ -350,6 +430,13 @@ class StandardPipeline(Construct):
             # pipeline would end "failed" at UpdatePipeline and never be deployed.
             restart_execution_on_update=True,
         )
+        if claude_can_start:
+            # The pipeline-tools role (tools_role.py) may start runs of tagged pipelines only.
+            cdk.Tags.of(cp_pipeline).add(
+                START_TAG_KEY,
+                START_TAG_VALUE,
+                include_resource_types=["AWS::CodePipeline::Pipeline"],
+            )
 
         self.pipeline = pipelines.CodePipeline(
             self,
@@ -377,6 +464,7 @@ class StandardPipeline(Construct):
                 source=source,
                 node_version=node_version,
                 terraform_version=terraform_version,
+                arch=arch,
                 cdk_cli_version=cdk_cli_version,
                 primary_output_directory=assembly.output_dir,
             )
@@ -393,13 +481,14 @@ class StandardPipeline(Construct):
                 source=source,
                 node_version=node_version,
                 terraform_version=terraform_version,
+                arch=arch,
                 additional_inputs=assembly_inputs if gate.uses_assembly else None,
             )
             for gate in gates
         ]
         plans: dict[str, pipelines.CodeBuildStep] = {}
         for root in roots:
-            assert self.state_bucket is not None
+            assert self.state_bucket is not None and self.plan_bucket is not None
             # Plan once. Reads state and holds the lock; cannot write state.
             plans[root.name] = pipelines.CodeBuildStep(
                 f"Plan-{root.name}",
@@ -409,39 +498,82 @@ class StandardPipeline(Construct):
                     prelude(Runtime.TERRAFORM, node_version, terraform_version, ec2=True),
                     plan_commands(root),
                 ),
-                env={**root.environment, "TF_STATE_BUCKET": self.state_bucket.bucket_name},
+                env={
+                    **root.environment,
+                    "TF_STATE_BUCKET": self.state_bucket.bucket_name,
+                    PLAN_BUCKET_ENV: self.plan_bucket.bucket_name,
+                },
                 role_policy_statements=[
                     *root.plan_policy_statements,
                     *state_policy(self.state_bucket.bucket_arn, root, write_state=False),
+                    *plan_bucket_policy(self.plan_bucket.bucket_arn, root, write=True),
                     *secrets_policy(root),
                 ],
                 build_environment=_environment(Runtime.TERRAFORM, 2, root.plan_ec2),
                 partial_build_spec=_secrets_spec(root),
                 timeout=build_timeout(root.plan_ec2),
             )
-            # Check the plan with no AWS access: destroys, then Checkov's plan policies.
+            # Check the plan with no other AWS access: destroys, then Checkov's plan policies.
             gate_steps.append(
                 pipelines.CodeBuildStep(
                     f"Gate-tf-plan-check-{root.name}",
                     input=plans[root.name],
                     commands=join(
-                        prelude(Runtime.PYTHON, node_version),
+                        prelude(Runtime.PYTHON, node_version, arch=arch),
                         [f"pip install {TF_CHECKOV}"],
                         plan_check_commands(root, root.path),
                     ),
-                    env=dict(BASE_ENV),
-                    build_environment=_environment(Runtime.PYTHON, 2),
+                    env={
+                        **BASE_ENV,
+                        PLAN_BUCKET_ENV: self.plan_bucket.bucket_name,
+                        # The hash Plan recorded in this execution: the JSON it fetches and checks.
+                        CHECK_PLAN_ENV: plans[root.name].exported_variable(PLAN_SHA256_VAR),
+                    },
+                    role_policy_statements=plan_bucket_policy(
+                        self.plan_bucket.bucket_arn, root, write=False
+                    ),
+                    build_environment=_environment(Runtime.PYTHON, 2, arch=arch),
                 )
             )
+        # Advice for the approver, never a gate: Claude on Bedrock reads Plan's digest (no
+        # values, no state) and exports a brief. The role can invoke that one model, no more.
+        briefs: dict[str, pipelines.CodeBuildStep] = {}
+        for root in roots if approval_brief else []:
+            briefs[root.name] = pipelines.CodeBuildStep(
+                f"Brief-{root.name}",
+                input=plans[root.name],
+                commands=join(
+                    prelude(Runtime.PYTHON, node_version, arch=arch),
+                    brief_commands(root.path, root.name),
+                ),
+                env={
+                    **BASE_ENV,
+                    BRIEF_MODEL_ENV: brief_model,
+                    # The hash Plan recorded in this execution: the brief names that plan.
+                    BRIEF_PLAN_ENV: plans[root.name].exported_variable(PLAN_SHA256_VAR),
+                },
+                role_policy_statements=bedrock_policy(brief_model),
+                build_environment=_environment(Runtime.PYTHON, 2, arch=arch),
+            )
+            # The console reads the JSON from the action's output variables.
+            briefs[root.name].exported_variable(BRIEF_VAR)
         self.pipeline.add_wave(
             "Gates",
             pre=[*([assemble] if assemble else []), *plans.values()],
-            post=gate_steps,
+            post=[*gate_steps, *briefs.values()],
         )
 
         # --- deploy stage: approval -> deploy -> post-deploy -----------------
         pre: list[pipelines.Step] = []
         if require_approval:
+            # For Terraform, what the plan does comes first: "infra: 3 to add, ... (plan 1a2b..)".
+            plan_lines = "".join(
+                f"{plans[root.name].exported_variable(PLAN_SUMMARY_VAR)}\n" for root in roots
+            )
+            # Then, with approval_brief, Claude's one-line reading of each plan.
+            plan_lines += "".join(
+                f"{step.exported_variable(BRIEF_LINE_VAR)}\n" for step in briefs.values()
+            )
             # The approver sees which commit this is. CodePipeline resolves the variables, so
             # an approval for an older execution shows the older commit.
             commit = source.source_attribute("CommitId")
@@ -449,7 +581,7 @@ class StandardPipeline(Construct):
                 pipelines.ManualApprovalStep(
                     f"Approve-{deploy_stage_name}",
                     comment=(
-                        f"{repo} commit {commit}\n{source.source_attribute('CommitMessage')}\n"
+                        f"{plan_lines}{repo} commit {commit}\n{source.source_attribute('CommitMessage')}\n"
                         "Check that this is the commit you expect: a newer one may be waiting behind it."
                     ),
                     review_url=f"https://github.com/{repo}/commit/{commit}",
@@ -463,11 +595,12 @@ class StandardPipeline(Construct):
                 source=source,
                 node_version=node_version,
                 terraform_version=terraform_version,
+                arch=arch,
             )
             for step in post_deploy
         ]
         if roots:
-            assert self.state_bucket is not None
+            assert self.state_bucket is not None and self.plan_bucket is not None
             # Apply exactly each saved plan, one root after another in the order given.
             # Construct-only: each apply's only input is its own plan artifact.
             applies = [
@@ -478,10 +611,17 @@ class StandardPipeline(Construct):
                         prelude(Runtime.TERRAFORM, node_version, terraform_version, ec2=True),
                         apply_commands(root),
                     ),
-                    env={**root.environment, "TF_STATE_BUCKET": self.state_bucket.bucket_name},
+                    env={
+                        **root.environment,
+                        "TF_STATE_BUCKET": self.state_bucket.bucket_name,
+                        PLAN_BUCKET_ENV: self.plan_bucket.bucket_name,
+                        # The hash Plan recorded in this execution: apply refuses any other file.
+                        APPROVED_PLAN_ENV: plans[root.name].exported_variable(PLAN_SHA256_VAR),
+                    },
                     role_policy_statements=[
                         *root.apply_policy_statements,
                         *state_policy(self.state_bucket.bucket_arn, root, write_state=True),
+                        *plan_bucket_policy(self.plan_bucket.bucket_arn, root, write=False),
                         *secrets_policy(root),
                     ],
                     build_environment=_environment(Runtime.TERRAFORM, 2, root.apply_ec2),
@@ -528,6 +668,7 @@ class StandardPipeline(Construct):
                             source=source,
                             node_version=node_version,
                             terraform_version=terraform_version,
+                            arch=arch,
                         )
                     )
                 steps.append(
@@ -536,7 +677,7 @@ class StandardPipeline(Construct):
                         input=assemble,
                         commands=join(
                             # On EC2, the pinned Node (not the image's) runs the CLI.
-                            prelude(Runtime.NODE, node_version, ec2=deploy_step.ec2 is not None),
+                            prelude(Runtime.NODE, node_version, ec2=deploy_step.ec2 is not None, arch=arch),
                             snapshot_commands("."),
                             cdk_cli_install(cdk_cli_version),
                             [deploy_command(deploy_step.stacks, deploy_step.deploy_args)],
@@ -545,7 +686,7 @@ class StandardPipeline(Construct):
                         env=dict(BASE_ENV),
                         role_policy_statements=[assume_bootstrap],
                         build_environment=_environment(
-                            Runtime.NODE, deploy_step.memory_gb, deploy_step.ec2
+                            Runtime.NODE, deploy_step.memory_gb, deploy_step.ec2, arch
                         ),
                         timeout=build_timeout(deploy_step.ec2),
                     )
@@ -558,6 +699,7 @@ class StandardPipeline(Construct):
                         source=source,
                         node_version=node_version,
                         terraform_version=terraform_version,
+                        arch=arch,
                         cdk_cli_version=cdk_cli_version,
                         extra_policies=[assume_bootstrap],
                     )
@@ -576,6 +718,31 @@ class StandardPipeline(Construct):
             self.pipeline.add_wave(DEPLOY_WAVE, pre=pre, post=[*steps, *post])
 
         self.pipeline.build_pipeline()
+
+        # --- pushes that change only ignored paths do not start a run --------
+        # GitHub Actions' `on.push.paths-ignore`, for the pipeline. A V2 push trigger with file
+        # path excludes replaces plain change detection (DetectChanges must be off, or every
+        # push would still start a run). CodePipeline checks each changed file on its own: a
+        # push starts a run when at least one changed file matches no exclude, the same rule as
+        # paths-ignore. Pull-request checks are unaffected (they run on every PR).
+        if ignore_paths:
+            source_stage = cp_pipeline.stages[0]
+            (source_action,) = source_stage.actions
+            cp_pipeline.add_trigger(
+                provider_type=codepipeline.ProviderType.CODE_STAR_SOURCE_CONNECTION,
+                git_configuration=codepipeline.GitConfiguration(
+                    source_action=source_action,
+                    push_filter=[
+                        codepipeline.GitPushFilter(
+                            branches_includes=[branch],
+                            file_paths_excludes=list(ignore_paths),
+                        )
+                    ],
+                ),
+            )
+            cp_pipeline.node.default_child.add_property_override(
+                "Stages.0.Actions.0.Configuration.DetectChanges", False
+            )
 
         # --- an unanswered approval expires ---------------------------------
         # CDK exposes no timeout for the approval step. CodePipeline's default is 7 days, long
@@ -602,8 +769,8 @@ class StandardPipeline(Construct):
             )
 
         # --- failure and approval notifications -----------------------------
-        # Not KMS-encrypted on purpose: CodeStar Notifications cannot publish to a
-        # topic encrypted with the AWS-managed SNS key.
+        # Not KMS-encrypted on purpose: CodeStar Notifications (readable_emails=False) and
+        # EventBridge (drift) cannot publish to a topic encrypted with the AWS-managed SNS key.
         if notification_topic is None:
             self.notification_topic = sns.Topic(self, "Notifications", enforce_ssl=True)
             for email in notification_emails:
@@ -612,18 +779,55 @@ class StandardPipeline(Construct):
                 )
         else:
             self.notification_topic = notification_topic
-            if not isinstance(notification_topic, sns.Topic):
+            if not isinstance(notification_topic, sns.Topic) and (
+                drift_schedule is not None or not readable_emails
+            ):
+                publishers = " and ".join(
+                    ([] if readable_emails else ["codestar-notifications.amazonaws.com"])
+                    + (["events.amazonaws.com"] if drift_schedule is not None else [])
+                )
                 cdk.Annotations.of(self).add_warning(
                     "notification_topic is imported, so CDK cannot edit its policy: it must already "
-                    "allow codestar-notifications.amazonaws.com (and events.amazonaws.com with "
-                    "drift_schedule) to sns:Publish, or notifications are silently dropped"
+                    f"allow {publishers} to sns:Publish, or notifications are silently dropped"
                 )
-        # A rule through the CodeStar service, not the approval action's own SNS option, whose
-        # message carries the approval token. The id stays "Failed": renaming replaces the rule.
-        events_to_publish = [codepipeline.PipelineNotificationEvents.PIPELINE_EXECUTION_FAILED]
-        if require_approval:
-            events_to_publish.append(codepipeline.PipelineNotificationEvents.MANUAL_APPROVAL_NEEDED)
-        cp_pipeline.notify_on("Failed", self.notification_topic, events=events_to_publish)
+        # --- cost: one tag on everything here, and an optional budget on it ---
+        # The application stage is not a child, so this counts the pipeline's own costs only.
+        cdk.Tags.of(self).add(COST_TAG_KEY, name)
+        self.budget: PipelineBudget | None = None
+        if monthly_budget_usd is not None:
+            self.budget = PipelineBudget(
+                self,
+                "Budget",
+                name=name,
+                limit_usd=monthly_budget_usd,
+                topic=self.notification_topic,
+            )
+
+        # Not the approval action's own SNS option either way: its message carries the approval
+        # token.
+        self.emails: PipelineEmails | None = None
+        if readable_emails:
+            # Plain-text emails written by a small function (see notifications.PipelineEmails).
+            self.emails = PipelineEmails(
+                self,
+                "Emails",
+                pipeline_name=f"{name}-pipeline",
+                topic=self.notification_topic,
+                repo=repo,
+                approvals=require_approval,
+                approval_minutes=approval_minutes,
+                console_url=console_url,
+                time_zone=email_time_zone,
+            )
+        else:
+            # The CodeStar rule (raw JSON emails; the format AWS Chatbot reads). The id stays
+            # "Failed": renaming replaces the rule.
+            events_to_publish = [codepipeline.PipelineNotificationEvents.PIPELINE_EXECUTION_FAILED]
+            if require_approval:
+                events_to_publish.append(
+                    codepipeline.PipelineNotificationEvents.MANUAL_APPROVAL_NEEDED
+                )
+            cp_pipeline.notify_on("Failed", self.notification_topic, events=events_to_publish)
 
         # --- Terraform drift (scheduled, read-only) ----------------------------
         self.drift_checks: TerraformDriftChecks | None = None
@@ -657,6 +861,7 @@ class StandardPipeline(Construct):
                 name_prefix=name,
                 node_version=node_version,
                 terraform_version=terraform_version,
+                arch=arch,
                 assembly_commands=join(
                     cdk_cli_install(cdk_cli_version),
                     assembly.install if assembly else synth_install,
@@ -665,4 +870,21 @@ class StandardPipeline(Construct):
                 assembly_env=(assembly.env if assembly else dict(synth_env or {})),
                 assembly_memory_gb=assembly.memory_gb if assembly else synth_memory_gb,
                 assembly_ec2=assembly.ec2 if assembly else None,
+            )
+
+        # --- results on GitHub: every stage, the whole deploy, each PR check --
+        self.commit_statuses: CommitStatusReporter | None = None
+        if commit_statuses:
+            self.commit_statuses = CommitStatusReporter(
+                self,
+                "CommitStatuses",
+                repo=repo,
+                pipeline_name=f"{name}-pipeline",
+                app_key=status_app_key,
+                console_url=console_url,
+                pr_checks=(
+                    self.pull_request_checks.gate_by_project
+                    if self.pull_request_checks is not None
+                    else None
+                ),
             )

@@ -219,9 +219,33 @@ def test_ci_env_catches_a_project_without_ci_true():
         c.assert_ci_env_on_repo_command_projects(mutated(change))
 
 
-def test_no_triggers_catches_a_pipeline_trigger():
-    with pytest.raises(AssertionError, match="has triggers"):
-        c.assert_no_pipeline_triggers(mutated(lambda res: pipe_props(res).update(Triggers=[{"ProviderType": "CodeStarSourceConnection"}])))
+def _trigger(git: dict) -> dict:
+    return {"ProviderType": "CodeStarSourceConnection", "GitConfiguration": {"SourceActionName": "src", **git}}
+
+
+def test_no_triggers_catches_a_pull_request_trigger():
+    with pytest.raises(AssertionError, match="pull-request trigger"):
+        c.assert_no_pipeline_triggers(
+            mutated(lambda res: pipe_props(res).update(Triggers=[_trigger({"PullRequest": [{"Events": ["OPEN"]}]})]))
+        )
+
+
+def test_no_triggers_catches_a_push_trigger_on_another_branch():
+    with pytest.raises(AssertionError, match="only the pipeline's branch"):
+        c.assert_no_pipeline_triggers(
+            mutated(lambda res: pipe_props(res).update(Triggers=[_trigger({"Push": [{"Branches": {"Includes": ["**"]}}]})]))
+        )
+
+
+def test_no_triggers_catches_a_tag_trigger():
+    with pytest.raises(AssertionError, match="tag trigger"):
+        c.assert_no_pipeline_triggers(
+            mutated(
+                lambda res: pipe_props(res).update(
+                    Triggers=[_trigger({"Push": [{"Branches": {"Includes": ["main"]}, "Tags": {"Includes": ["v*"]}}]})]
+                )
+            )
+        )
 
 
 def test_restart_on_update_catches_it_being_off():

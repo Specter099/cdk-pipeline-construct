@@ -1705,7 +1705,9 @@ _BACKUP_FORBIDDEN = (
 )
 
 
-def assert_source_backup(template: Template, repo: str, backup: SourceBackup | None) -> None:
+def assert_source_backup(
+    template: Template, repo: str, backup: SourceBackup | None, name: str | None = None
+) -> None:
     """Without ``source_backup`` the Build stage is Synth alone. With it, a ``Backup`` action runs
     beside Synth on the source artifact with the commit from the source action's variables, its
     project runs exactly the construct's commands, and its role may only put objects under the
@@ -1720,7 +1722,7 @@ def assert_source_backup(template: Template, repo: str, backup: SourceBackup | N
         if str(r["Properties"].get("Description", "")).startswith("Pipeline step ")
         and _project_step_name(r["Properties"]) == BACKUP_ACTION
     ]
-    _assert_history_backup(template, repo, backup)
+    _assert_history_backup(template, repo, backup, name)
     if backup is None:
         assert not backup_projects, "a Backup project exists but source_backup is not set"
         return
@@ -1792,11 +1794,14 @@ def _assert_put_only(template: Template, props: dict, prefix: str, what: str) ->
             )
 
 
-def _assert_history_backup(template: Template, repo: str, backup: SourceBackup | None) -> None:
+def _assert_history_backup(
+    template: Template, repo: str, backup: SourceBackup | None, name: str | None = None
+) -> None:
     """With ``history_schedule``: one scheduled project that clones the pipeline's repo and branch
     through the pipeline's connection, runs exactly the construct's commands, has a put-only role
-    plus the connection token, and reports failures. Without it: no such project."""
-    name = repo.partition("/")[2]
+    plus the connection token, and reports failures. Without it: no such project. ``name`` is the
+    pipeline's ``name=`` when it set one (default: the repo's name)."""
+    name = name or repo.partition("/")[2]
     found = {
         lid: r for lid, r in projects(template).items()
         if r["Properties"].get("Name") == f"{name}-history-backup"
@@ -2069,6 +2074,7 @@ def assert_standard_contract(
     approval_brief: bool = False,
     brief_model: str = DEFAULT_BRIEF_MODEL,
     source_backup: SourceBackup | None = None,
+    name: str | None = None,
 ) -> None:
     """Every invariant a StandardPipeline must satisfy. Repo-specific checks go alongside.
 
@@ -2078,6 +2084,9 @@ def assert_standard_contract(
     ``approval_brief`` (and ``brief_model``, when it is not the default) as given to the
     pipeline: each Terraform root then has a ``Brief-<name>`` step, and otherwise none.
 
+    ``name`` as given to the pipeline, when it set one: resource names start with it instead of
+    the repo's name.
+
     ``repo`` is ``owner/name``; ``node_gates`` names the gates that run the CDK CLI or import
     aws_cdk and therefore need Node. ``builds_once`` (default: on when the pipeline has an
     assembly step or any gate reads the assembly) adds ``assert_builds_once``.
@@ -2086,8 +2095,8 @@ def assert_standard_contract(
     passed, an ``assembly`` with ``ec2=`` (``Assemble`` and the PR checks of ``uses_assembly``
     gates, which synthesize first) and a ``deploy_step`` with ``ec2=`` (``Deploy-<name>`` and
     ``PreDeploy-<name>``). ``ec2_steps`` names any other EC2 project."""
-    name = repo.partition("/")[2]
-    assert name, f"repo must be 'owner/name', got {repo!r}"
+    assert repo.partition("/")[2], f"repo must be 'owner/name', got {repo!r}"
+    name = name or repo.partition("/")[2]
     expected_ec2 = set(ec2_steps)
     runtimes: dict[str, Runtime] = {}
     assembly_on_ec2 = assembly is not None and assembly.ec2 is not None
@@ -2170,7 +2179,7 @@ def assert_standard_contract(
     assert_restart_on_update(template)
     assert_artifact_bucket(template, name)
     assert_source(template, repo, base_branch)
-    assert_source_backup(template, repo, source_backup)
+    assert_source_backup(template, repo, source_backup, name)
     if pull_request_checks:
         assert_pr_checks(template, gates, name, base_branch)
         assert_pr_roles_least_privilege(template, name)

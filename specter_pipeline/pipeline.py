@@ -21,7 +21,10 @@ Design rules baked in:
   whole run, ``specter/pipeline/<Stage>`` per stage and ``specter/<gate>`` per PR check, each
   ending in success, failure or error (see ``status.CommitStatusReporter``; needs the GitHub App's
   key in KMS under ``status_app_key``). ``console_url`` is where they link.
-* The artifact bucket has an explicit ``{purpose}-{account}-{region}-an`` name.
+* The artifact bucket has an explicit ``{purpose}-{account}-{region}-an`` name. AWS names
+  (pipeline, buckets, projects, cost tag, budget) start with the repo's name, or with ``name``
+  when that is too long (the bucket purpose is at most 32 characters, so repo names up to 23);
+  GitHub-facing values (source, statuses, backup keys) always use the real repo.
 * Build once: the cloud assembly that is deployed is the one the gates inspect. With
   ``application_stage`` that is the Synth output; with ``deploy_step`` an ``Assembly`` step
   builds it at the start of the Gates stage, and the deploy step snapshots it and deploys the
@@ -228,6 +231,7 @@ class StandardPipeline(Construct):
         monthly_budget_usd: float | None = None,
         arch: Arch = Arch.X86_64,
         source_backup: SourceBackup | None = None,
+        name: str | None = None,
     ) -> None:
         super().__init__(scope, construct_id)
         if not isinstance(arch, Arch):
@@ -264,7 +268,12 @@ class StandardPipeline(Construct):
 
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
             raise ValueError(f"repo must be 'owner/name', got {repo!r}")
-        _, _, name = repo.partition("/")
+        if name is None:
+            _, _, name = repo.partition("/")
+        elif not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+            raise ValueError(
+                f"name must be lowercase letters, digits and hyphens (it names AWS resources), got {name!r}"
+            )
         for pattern in ignore_paths:
             if not pattern or pattern.startswith("/"):
                 raise ValueError(

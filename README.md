@@ -121,6 +121,7 @@ Lambda compute has no instance, so there is no EC2 user data. The per-repo hooks
 | Inspect the deployed templates | `Gate(uses_assembly=True)` reads `cdk.out` |
 | Skip runs for docs-only pushes | `StandardPipeline(ignore_paths=["docs/**", "**/*.md"])` (below) |
 | Track what the pipeline costs | always tagged `specter:pipeline=<repo name>`; `monthly_budget_usd=5` adds a budget (below) |
+| Repo name longer than 23 characters | `StandardPipeline(name="short-name")`: AWS resource names (and the cost tag) use it; GitHub still sees the real repo |
 | Half-price Lambda steps (ARM) | `StandardPipeline(arch=Arch.ARM64)` (below) |
 | Back up each run's code to S3 | `StandardPipeline(source_backup=SourceBackup(bucket="..."))` (below) |
 | Back up the Git history too | `SourceBackup(..., history_schedule="cron(17 3 * * ? *)")` (below) |

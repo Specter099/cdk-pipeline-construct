@@ -1,3 +1,4 @@
+from .backup import SourceBackup
 from .compute import Ec2
 from .connection import GitHubConnectionStack
 from .gate import Assembly, DeployStep, Gate, PostDeployStep
@@ -24,6 +25,7 @@ __all__ = [
     "PostDeployStep",
     "PullRequestChecks",
     "Runtime",
+    "SourceBackup",
     "StandardPipeline",
     "TerraformRoot",
     "artifact_bucket_purpose",

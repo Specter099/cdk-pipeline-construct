@@ -1872,14 +1872,18 @@ def assert_pr_checks(
 ) -> None:
     """One webhook project per gate, matching PRs into ``base_branch`` only."""
     found = pr_projects(template, name_prefix)
+    reported = _reported_by_commit_status_function(template)
     assert {r["Properties"]["Name"] for r in found.values()} == {
         f"{name_prefix}-pr-{g.name}" for g in gates if g.runs_on_pull_requests
     }, "PR check projects differ from the gates"
     for res in found.values():
         props = res["Properties"]
         assert props["Source"]["Type"] == "GITHUB"
-        assert props["Source"]["ReportBuildStatus"] in (True, "true"), (
-            "PR checks must report a commit status"
+        native = props["Source"].get("ReportBuildStatus") in (True, "true")
+        by_reporter = props["Name"] in reported
+        assert native or by_reporter, f"PR check {props['Name']} reports no commit status"
+        assert not (native and by_reporter), (
+            f"PR check {props['Name']} reports twice: CodeBuild's own status and specter/<gate>"
         )
         auth = props["Source"]["Auth"]
         assert auth["Type"] == "CODECONNECTIONS", (
@@ -1974,22 +1978,18 @@ def assert_no_wildcard_resources(
             assert permitted, f"{owner}: wildcard resource for {action}"
 
 
-def assert_commit_statuses(
-    template: Template, name: str, pull_request_checks: bool = True
-) -> None:
-    """Results reach GitHub: an enabled rule sends the pipeline's execution and stage changes
-    (and, with PR checks, their CodeBuild results) to the commit-status function, which knows the
-    repo and its GitHub App key."""
-    functions = {
+def _commit_status_functions(template: Template) -> dict:
+    return {
         k: r["Properties"]
         for k, r in _find_resources(template, "AWS::Lambda::Function").items()
         if r["Properties"].get("Handler") == "handler.handler"
         and {"REPO", "APP_KEY", "PR_CHECKS"}
         <= set(r["Properties"].get("Environment", {}).get("Variables", {}))
     }
-    assert len(functions) == 1, "no commit-status function: deploy results would not reach GitHub"
-    (lid,) = functions
-    rules = [
+
+
+def _commit_status_rules(template: Template, lid: str) -> list[dict]:
+    return [
         r["Properties"]
         for r in _find_resources(template, "AWS::Events::Rule").values()
         if r["Properties"].get("State", "ENABLED") == "ENABLED"
@@ -1998,6 +1998,29 @@ def assert_commit_statuses(
             for t in r["Properties"].get("Targets", [])
         )
     ]
+
+
+def _reported_by_commit_status_function(template: Template) -> set[str]:
+    """Names of the CodeBuild projects whose results the commit-status function posts."""
+    return {
+        n
+        for lid in _commit_status_functions(template)
+        for p in _commit_status_rules(template, lid)
+        if p["EventPattern"].get("source") == ["aws.codebuild"]
+        for n in p["EventPattern"].get("detail", {}).get("project-name", [])
+    }
+
+
+def assert_commit_statuses(
+    template: Template, name: str, pull_request_checks: bool = True
+) -> None:
+    """Results reach GitHub: an enabled rule sends the pipeline's execution and stage changes
+    (and, with PR checks, their CodeBuild results) to the commit-status function, which knows the
+    repo and its GitHub App key."""
+    functions = _commit_status_functions(template)
+    assert len(functions) == 1, "no commit-status function: deploy results would not reach GitHub"
+    (lid,) = functions
+    rules = _commit_status_rules(template, lid)
     pipeline_events = {
         t
         for p in rules

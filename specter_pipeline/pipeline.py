@@ -935,6 +935,8 @@ class StandardPipeline(Construct):
                 node_version=node_version,
                 terraform_version=terraform_version,
                 arch=arch,
+                # One status per check: specter/<gate> from the reporter below, else CodeBuild's.
+                report_build_status=not commit_statuses,
                 assembly_commands=join(
                     cdk_cli_install(cdk_cli_version),
                     assembly.install if assembly else synth_install,

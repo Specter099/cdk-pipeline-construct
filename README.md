@@ -688,7 +688,7 @@ with GitHub Actions:
 | --- | --- |
 | `specter/pipeline` | the whole execution: pending, then success (every stage, so the deploy and post-deploy steps, succeeded), failure or error |
 | `specter/pipeline/<Stage>` | each stage: Source, Build, UpdatePipeline, Assets, Gates, Deploy. The deploy stage says "Waiting for approval" while it waits |
-| `specter/<gate>` | each PR check (CodeBuild also posts its own `AWS CodeBuild <region> (<project>)` status) |
+| `specter/<gate>` | each PR check. CodeBuild's own `AWS CodeBuild <region> (<project>)` status is off, so each check shows once; with `commit_statuses=False` that is the one you get instead |
 
 Every status ends in success, failure or error. A run that is superseded by a newer one, stopped,
 cancelled, or rejected or expired at approval resolves whatever it left pending; a late event cannot
@@ -834,6 +834,14 @@ deploys it through the bootstrap roles):
 ```bash
 cdk -a "python3 ci_app.py" deploy -c connection_arn=<the SpecterGitHubConnection ARN>
 ```
+
+## Moving a repo onto the pipeline (and retiring its GitHub Actions)
+
+[`docs/migrating-a-repo.md`](docs/migrating-a-repo.md) is the checklist, in order: add the
+pipeline with the deploy closed, prove its PR checks, move the required checks to `specter/*`,
+delete the Actions CI, then hand deploys over in two PRs (open the deploy stage, then delete the
+Actions deploy once the pipeline has deployed once). A migration is not finished while Actions
+still runs next to the pipeline.
 
 ## Releases, and how consumer repos pick them up
 

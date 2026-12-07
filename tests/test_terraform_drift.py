@@ -155,6 +155,7 @@ def _drop_schedule_target(res):
 
 def _drop_failure_rules(res):
     for k in [k for k, r in res.items() if r["Type"] == "AWS::Events::Rule"
+              and not _reports_pr_checks(r["Properties"])
               and "FAILED" in json.dumps(r["Properties"].get("EventPattern", {}))]:
         res.pop(k)
 
@@ -195,8 +196,18 @@ def _spec_edit(edit, name="network"):
     return change
 
 
+def _reports_pr_checks(props) -> bool:
+    """The commit-status rule for PR checks: not a drift rule, and the PR checks' only reporter."""
+    names = props.get("EventPattern", {}).get("detail", {}).get("project-name", [])
+    return bool(names) and all("-pr-" in n for n in names)
+
+
 def _rules(res, pred):
-    return [r["Properties"] for r in res.values() if r["Type"] == "AWS::Events::Rule" and pred(r["Properties"])]
+    return [
+        r["Properties"]
+        for r in res.values()
+        if r["Type"] == "AWS::Events::Rule" and not _reports_pr_checks(r["Properties"]) and pred(r["Properties"])
+    ]
 
 
 def _var(name, value):

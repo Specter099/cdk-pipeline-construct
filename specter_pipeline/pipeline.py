@@ -35,6 +35,7 @@ Design rules baked in:
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import re
 from collections.abc import Sequence
@@ -332,6 +333,29 @@ class StandardPipeline(Construct):
                         "assembly the construct runs the only `cdk deploy`; any other CDK command "
                         "here could deploy or synthesize something the gates never checked"
                     )
+
+        # Docker (privileged) and ARM EC2 are for the construct-only deploy action alone: its only
+        # input is the checked assembly, it never runs a PR's code, and it runs after the approval.
+        special = [
+            (f"{kind} {step.name!r}", step.ec2)
+            for kind, steps in (
+                ("gate", gates),
+                ("assembly", [assembly] if assembly is not None else []),
+                ("post-deploy step", post_deploy),
+            )
+            for step in steps
+        ] + [
+            (f"terraform root {r.name!r}", e) for r in roots for e in (r.plan_ec2, r.apply_ec2)
+        ]
+        if deploy_step is not None and not (assembly is not None and deploy_step.stacks):
+            special.append((f"deploy step {deploy_step.name!r} without an assembly", deploy_step.ec2))
+        for what, ec2 in special:
+            if ec2 is not None and not ec2.plain:
+                raise ValueError(
+                    f"{what}: Ec2(docker=True) and Ec2(arch=Arch.ARM64) are only for the "
+                    "construct-only deploy of a build-once pipeline (an Assembly plus "
+                    "DeployStep(stacks=[...], ec2=...))"
+                )
 
         mount = assembly.output_dir if assembly is not None else synth_output_dir
         for gate in gates:
@@ -685,10 +709,17 @@ class StandardPipeline(Construct):
                 # source, so no repo code or cdk.json), it snapshots it and deploys the
                 # snapshot with the pinned CLI.
                 if deploy_step.install or deploy_step.commands:
+                    # The repo's own commands never get Docker or the ARM image: x86, unprivileged.
+                    pre_spec = deploy_step
+                    if deploy_step.ec2 is not None and not deploy_step.ec2.plain:
+                        pre_spec = dataclasses.replace(
+                            deploy_step,
+                            ec2=Ec2(deploy_step.ec2.size, deploy_step.ec2.timeout_minutes),
+                        )
                     steps.append(
                         _codebuild_step(
                             f"PreDeploy-{deploy_step.name}",
-                            deploy_step,
+                            pre_spec,
                             source=source,
                             node_version=node_version,
                             terraform_version=terraform_version,
@@ -701,7 +732,13 @@ class StandardPipeline(Construct):
                         input=assemble,
                         commands=join(
                             # On EC2, the pinned Node (not the image's) runs the CLI.
-                            prelude(Runtime.NODE, node_version, ec2=deploy_step.ec2 is not None, arch=arch),
+                            prelude(
+                                Runtime.NODE,
+                                node_version,
+                                ec2=deploy_step.ec2 is not None,
+                                arch=arch,
+                                ec2_arch=deploy_step.ec2.arch if deploy_step.ec2 else Arch.X86_64,
+                            ),
                             snapshot_commands("."),
                             cdk_cli_install(cdk_cli_version),
                             [deploy_command(deploy_step.stacks, deploy_step.deploy_args)],

@@ -229,15 +229,16 @@ def prelude(
     *,
     ec2: bool = False,
     arch: Arch = Arch.X86_64,
+    ec2_arch: Arch = Arch.X86_64,
 ) -> list[str]:
     """Commands that make ``runtime`` ready, run before a step's own commands.
 
     On EC2 the standard image's own Node and Python are not used: Node is the same pinned,
     hash-checked tarball as on Lambda (also for ``Runtime.NODE``), and the venv is built from
     ``python3.12``. So a step gets the same toolchain on both computes. ``arch`` picks the
-    binaries for a Lambda step; EC2 steps are always x86."""
+    binaries for a Lambda step and ``ec2_arch`` for an EC2 step (x86 unless its ``Ec2`` is ARM)."""
     if ec2:
-        arch = Arch.X86_64
+        arch = ec2_arch
     if runtime is Runtime.PYTHON:
         return python_prelude(ec2=ec2)
     if runtime is Runtime.NODE:

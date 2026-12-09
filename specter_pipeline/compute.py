@@ -4,7 +4,8 @@ Lambda compute starts fast and is cheap, but has a hard 15-minute limit, no Dock
 no custom timeout. A step that can outlive that limit -- a Terraform plan or apply, a large deploy
 -- must not run there: if it is killed mid-apply, the state is left locked and half-applied. Such a
 step opts in with ``ec2=Ec2(...)``. It then runs on the Amazon Linux 2023 standard 6.0 image with
-an explicit timeout, never privileged. The toolchain is the same as on Lambda: the pinned,
+an explicit timeout, never privileged except a deploy that builds Docker images (``docker=True``,
+the construct-only deploy action of a build-once pipeline, only). The toolchain is the same as on Lambda: the pinned,
 hash-checked Node tarball and a venv built from python3.12, not the image's defaults. What does
 differ: EC2 builds run as root with HOME=/root (Lambda: a non-root user, HOME=/tmp), and the image
 tag is AWS-maintained, so its OS packages are patched under the same tag.
@@ -47,6 +48,13 @@ LAMBDA_LIMIT_MINUTES = 15
 #: the toolchain steps rely on is installed by the step itself (see runtimes.prelude).
 EC2_IMAGE = codebuild.LinuxBuildImage.AMAZON_LINUX_2023_6
 
+#: The ARM (Graviton) counterpart, for ``Ec2(arch=Arch.ARM64)``: the construct-only deploy action
+#: only, so a deploy that builds ``linux/arm64`` Docker images builds them natively (no QEMU).
+EC2_ARM_IMAGE = codebuild.LinuxArmBuildImage.AMAZON_LINUX_2023_STANDARD_4_0
+
+#: Every EC2 image a step may run on, by CPU.
+EC2_IMAGES = {Arch.X86_64: EC2_IMAGE, Arch.ARM64: EC2_ARM_IMAGE}
+
 
 def compute_type(memory_gb: int) -> codebuild.ComputeType:
     """The Lambda compute type for ``memory_gb``."""
@@ -66,12 +74,25 @@ class Ec2:
     for a CodeBuild action), default 60. Pick it from the step's worst case, not its usual run:
     a timeout during an apply has the same effect as Lambda's limit. ``memory_gb`` is ignored
     for an EC2 step; the size sets memory.
+
+    ``docker=True`` runs the step privileged, with a Docker daemon, so ``cdk deploy`` can build and
+    publish Docker image assets. ``arch=Arch.ARM64`` runs it on Graviton (the AL2023 aarch64
+    standard image), so ``linux/arm64`` images build natively. Both are for the construct-only
+    deploy action of a build-once pipeline (``DeployStep(stacks=..., ec2=...)`` with an
+    ``Assembly``) and nothing else: that action's only input is the assembly, it is never a PR
+    check, and it runs only after the approval. ``StandardPipeline`` refuses them anywhere else.
     """
 
     size: str = "small"
     timeout_minutes: int = 60
+    arch: Arch = Arch.X86_64
+    docker: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.arch, Arch):
+            raise TypeError(f"EC2 arch must be an Arch, got {self.arch!r}")
+        if not isinstance(self.docker, bool):
+            raise TypeError(f"EC2 docker must be True or False, got {self.docker!r}")
         if not isinstance(self.size, str) or self.size not in _EC2:
             raise ValueError(f"EC2 size must be one of {sorted(_EC2)}, got {self.size!r}")
         if (
@@ -88,6 +109,7 @@ class Ec2:
         that does another step's work first, as an assembly gate's PR check does."""
         if other is None:
             return self
+        assert self.plain and other.plain, "only plain x86 EC2 settings combine"
         order = list(_EC2)
         size = max(self.size, other.size, key=order.index)
         return Ec2(size, min(480, self.timeout_minutes + other.timeout_minutes))
@@ -97,6 +119,15 @@ class Ec2:
         """The smallest EC2 size with at least ``memory_gb``: the EC2 equal of a Lambda step."""
         size = next(n for n, gb in _EC2_MEMORY_GB.items() if gb >= memory_gb)
         return cls(size, max(5, timeout_minutes))
+
+    @property
+    def plain(self) -> bool:
+        """x86 and unprivileged: what every EC2 step but a Docker deploy must be."""
+        return self.arch is Arch.X86_64 and not self.docker
+
+    @property
+    def image(self) -> codebuild.IBuildImage:
+        return EC2_IMAGES[self.arch]
 
     @property
     def compute_type(self) -> codebuild.ComputeType:
@@ -111,13 +142,13 @@ def build_environment(
     runtime: Runtime, memory_gb: int, ec2: Ec2 | None, arch: Arch = Arch.X86_64
 ) -> codebuild.BuildEnvironment:
     """The CodeBuild environment of a step: Lambda (on ``arch``) unless it opted into EC2, which
-    is always x86."""
+    is x86 and unprivileged unless the ``Ec2`` says otherwise (a Docker deploy only)."""
     if ec2 is None:
         return codebuild.BuildEnvironment(
             build_image=runtime.lambda_image(arch), compute_type=compute_type(memory_gb)
         )
     return codebuild.BuildEnvironment(
-        build_image=EC2_IMAGE, compute_type=ec2.compute_type, privileged=False
+        build_image=ec2.image, compute_type=ec2.compute_type, privileged=ec2.docker
     )
 
 

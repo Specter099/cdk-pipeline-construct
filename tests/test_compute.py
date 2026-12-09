@@ -11,9 +11,17 @@ from aws_cdk.assertions import Template
 from test_assembly import ASM_GATES, asm_build
 from test_pipeline import GATES, POST, build
 
-from specter_pipeline import Assembly, DeployStep, Ec2, Gate, PostDeployStep, Runtime
+from specter_pipeline import (
+    Arch,
+    Assembly,
+    DeployStep,
+    Ec2,
+    Gate,
+    PostDeployStep,
+    Runtime,
+)
 from specter_pipeline import testing as c
-from specter_pipeline.compute import EC2_IMAGE
+from specter_pipeline.compute import EC2_ARM_IMAGE, EC2_IMAGE
 from specter_pipeline.runtimes import (
     DEFAULT_NODE_VERSION,
     NODE_LINUX_X64_SHA256,
@@ -453,3 +461,106 @@ def test_a_token_in_the_construct_deploy_buildspec_is_read():
                                    {"Source": None}, {}])
 def test_more_malformed_buildspecs_read_as_none(props):
     assert c._read_buildspec(props) is None
+
+
+# --- Docker deploys: privileged (and optionally ARM) for the construct-only deploy alone -----------
+
+
+
+DOCKER_ARM = Ec2("small", 45, arch=Arch.ARM64, docker=True)
+
+
+@pytest.mark.parametrize("kw", [{"arch": "arm64"}, {"docker": "yes"}, {"docker": 1}])
+def test_docker_and_arch_settings_are_validated(kw):
+    with pytest.raises(TypeError):
+        Ec2(**kw)
+
+
+def test_a_docker_deploy_is_privileged_on_the_arm_image_with_the_arm_node():
+    deploy = DeployStep("app", stacks=["AppStack"], ec2=DOCKER_ARM)
+    t = asm_build(deploy_step=deploy)
+    env = project(t, "Deploy-app")["Environment"]
+    assert env["PrivilegedMode"] is True
+    assert env["Type"] == "ARM_CONTAINER" and env["Image"] == EC2_ARM_IMAGE.image_id
+    assert env["ComputeType"] == "BUILD_GENERAL1_SMALL"
+    cmds = c.step_commands(t, "Deploy-app")
+    assert any("node-v22.22.0-linux-arm64.tar.gz" in x for x in cmds)
+    assert not any("linux-x64" in x for x in cmds)
+    # nothing else is privileged or on the ARM EC2 image
+    for name, res in c.projects(t).items():
+        e = res["Properties"]["Environment"]
+        if c._project_step_name(res["Properties"]) != "Deploy-app":
+            assert not e.get("PrivilegedMode"), name
+            assert e["Image"] != EC2_ARM_IMAGE.image_id, name
+    c.assert_standard_contract(t, post_deploy=[POST], repo=REPO, gates=ASM_GATES, node_gates=NODE_GATES,
+                               assembly=Assembly(install=["pip install -r requirements.txt"]),
+                               deploy_step=deploy)
+
+
+def test_a_docker_deploy_on_x86_is_privileged_on_the_x86_image():
+    deploy = DeployStep("app", stacks=["AppStack"], ec2=Ec2("medium", 60, docker=True))
+    t = asm_build(deploy_step=deploy)
+    env = project(t, "Deploy-app")["Environment"]
+    assert env["PrivilegedMode"] is True and env["Image"] == EC2_IMAGE.image_id
+    c.assert_standard_contract(t, post_deploy=[POST], repo=REPO, gates=ASM_GATES, node_gates=NODE_GATES,
+                               assembly=Assembly(install=["pip install -r requirements.txt"]),
+                               deploy_step=deploy)
+
+
+def test_the_pre_deploy_of_a_docker_deploy_stays_x86_and_unprivileged():
+    deploy = DeployStep("app", ["echo prepare"], stacks=["AppStack"], ec2=DOCKER_ARM)
+    t = asm_build(deploy_step=deploy)
+    pre = project(t, "PreDeploy-app")["Environment"]
+    assert not pre.get("PrivilegedMode")
+    assert pre["Type"] == "LINUX_CONTAINER" and pre["Image"] == EC2_IMAGE.image_id
+    assert project(t, "PreDeploy-app")["TimeoutInMinutes"] == 45
+    c.assert_standard_contract(t, post_deploy=[POST], repo=REPO, gates=ASM_GATES, node_gates=NODE_GATES,
+                               assembly=Assembly(install=["pip install -r requirements.txt"]),
+                               deploy_step=deploy)
+
+
+@pytest.mark.parametrize("ec2", [Ec2(docker=True), Ec2(arch=Arch.ARM64)])
+@pytest.mark.parametrize(
+    "where",
+    ["gate", "assembly", "post_deploy", "legacy_deploy"],
+)
+def test_docker_and_arm_ec2_are_refused_anywhere_but_the_construct_deploy(ec2, where):
+    with pytest.raises(ValueError, match="only for the construct-only deploy"):
+        if where == "gate":
+            asm_build(gates=[*ASM_GATES, Gate("x", ["true"], ec2=ec2)])
+        elif where == "assembly":
+            asm_build(assembly=Assembly(ec2=ec2))
+        elif where == "post_deploy":
+            asm_build(post_deploy=[PostDeployStep("p", ["true"], ec2=ec2)])
+        else:
+            build(application_stage=None, deploy_step=DeployStep("app", ["cdk deploy X"], ec2=ec2))
+
+
+def _env_edit(t, step, edit):
+    doc = copy.deepcopy(t.to_json())
+    for r in doc["Resources"].values():
+        if r["Type"] == "AWS::CodeBuild::Project" and c._project_step_name(r["Properties"]) == step:
+            edit(r["Properties"]["Environment"])
+    return Template.from_json(doc)
+
+
+def test_the_contract_requires_privilege_exactly_where_docker_is_declared():
+    deploy = DeployStep("app", stacks=["AppStack"], ec2=DOCKER_ARM)
+    t = asm_build(deploy_step=deploy)
+    kw = {"post_deploy": [POST], "repo": REPO, "gates": ASM_GATES, "node_gates": NODE_GATES,
+          "assembly": Assembly(install=["pip install -r requirements.txt"]), "deploy_step": deploy}
+    # the deploy lost its privilege
+    with pytest.raises(AssertionError, match="not privileged"):
+        c.assert_standard_contract(_env_edit(t, "Deploy-app", lambda e: e.pop("PrivilegedMode")), **kw)
+    # another step gained it
+    with pytest.raises(AssertionError, match="is privileged"):
+        c.assert_standard_contract(_env_edit(t, "Assemble", lambda e: e.__setitem__("PrivilegedMode", True)), **kw)
+    # the deploy moved to the x86 image while declared ARM
+    with pytest.raises(AssertionError, match="ARM_CONTAINER|pinned EC2 image"):
+        c.assert_standard_contract(
+            _env_edit(t, "Deploy-app", lambda e: (e.__setitem__("Type", "LINUX_CONTAINER"),
+                                                  e.__setitem__("Image", EC2_IMAGE.image_id))), **kw)
+    # a pipeline without docker declared rejects a privileged deploy
+    plain = DeployStep("app", stacks=["AppStack"], ec2=Ec2("small", 45))
+    with pytest.raises(AssertionError, match="privileged"):
+        c.assert_standard_contract(t, **{**kw, "deploy_step": plain})

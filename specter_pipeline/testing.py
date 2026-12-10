@@ -44,7 +44,7 @@ from .brief import (
     DEFAULT_BRIEF_MODEL,
     brief_commands,
 )
-from .compute import EC2_IMAGE
+from .compute import EC2_ARM_IMAGE, EC2_IMAGE
 from .drift import drift_commands
 from .gate import (
     Assembly,
@@ -277,15 +277,16 @@ def _buildspec_commands(props: dict) -> list[str] | None:
 
 
 def _ec2_preludes(
-    runtimes: Iterable[Runtime] = tuple(Runtime), *, ec2: bool = True
+    runtimes: Iterable[Runtime] = tuple(Runtime), *, ec2: bool = True, ec2_arch: Arch = Arch.X86_64
 ) -> list[list[str]]:
     return [
-        prelude(rt, v, tf, ec2=ec2, arch=arch)
+        prelude(rt, v, tf, ec2=ec2, arch=arch, ec2_arch=ec2_arch)
         for rt in runtimes
         for v in NODE_LINUX_X64_SHA256
         for tf in TERRAFORM_LINUX_SHA256
-        # EC2 is always x86; a Lambda step may run on either CPU (StandardPipeline(arch=...)).
-        for arch in ((Arch.X86_64,) if ec2 else tuple(Arch))
+        # An EC2 step runs on its declared CPU (x86 unless it is an ARM Docker deploy); a Lambda
+        # step may run on either CPU (StandardPipeline(arch=...)).
+        for arch in ((ec2_arch,) if ec2 else tuple(Arch))
     ]
 
 
@@ -298,16 +299,18 @@ _LAMBDA_TYPES = ("LINUX_LAMBDA_CONTAINER", "ARM_LAMBDA_CONTAINER")
 _TOOLCHAIN_MARKERS = ("PYENV_VERSION", "/tmp/node.tgz", "/tmp/terraform.zip")
 
 
-def _assert_ec2_toolchain(step: str, cmds: list[str], runtime: Runtime | None) -> None:
+def _assert_ec2_toolchain(
+    step: str, cmds: list[str], runtime: Runtime | None, arch: Arch = Arch.X86_64
+) -> None:
     """Known runtime: exactly that runtime's EC2 prelude first. Unknown: the longest matching
     prelude first, and no toolchain set-up after it (so half of a two-runtime prelude cannot
     pass as a one-runtime one with the rest done by hand)."""
     if runtime is not None:
-        assert any(cmds[: len(p)] == p for p in _ec2_preludes([runtime])), (
+        assert any(cmds[: len(p)] == p for p in _ec2_preludes([runtime], ec2_arch=arch)), (
             f"{step} on EC2 does not start with the pinned {runtime.name} toolchain set-up: {cmds[:3]}"
         )
         return
-    matches = [p for p in _ec2_preludes() if cmds[: len(p)] == p]
+    matches = [p for p in _ec2_preludes(ec2_arch=arch) if cmds[: len(p)] == p]
     assert matches, f"{step} on EC2 does not start with the pinned toolchain set-up: {cmds[:3]}"
     rest = cmds[max(len(p) for p in matches):]
     stray = [c for c in rest if any(m in c for m in _TOOLCHAIN_MARKERS)]
@@ -319,21 +322,32 @@ def assert_lambda_compute(
     ec2_steps: Iterable[str] = (),
     runtimes: Mapping[str, Runtime] | None = None,
     pr_prefix: str | None = None,
+    docker_steps: Iterable[str] = (),
+    arm_ec2_steps: Iterable[str] = (),
 ) -> None:
     """Every CodeBuild project, including CDK Pipelines' own, runs on Lambda compute, except the
     steps named in ``ec2_steps`` (pipeline step names such as ``Gate-tf-plan`` or PR-check
     project names such as ``my-repo-pr-tf-plan``), which must run on EC2: the pinned standard
     image, never privileged, with an explicit timeout. A step on EC2 that is not declared fails,
-    and so does a declared one that is missing or on Lambda."""
+    and so does a declared one that is missing or on Lambda.
+
+    ``docker_steps`` (EC2 steps that must be privileged, with a Docker daemon) and
+    ``arm_ec2_steps`` (EC2 steps that must be on the pinned ARM image) are the exceptions to x86 and
+    unprivileged; only the construct-only deploy action of a Docker deploy is either."""
     found = projects(template)
     assert found, "no CodeBuild projects in the template"
-    declared = set(ec2_steps)
+    docker = set(docker_steps)
+    arm = set(arm_ec2_steps)
+    declared = set(ec2_steps) | docker | arm
     seen: list[str] = []
     for logical_id, res in found.items():
         props = res["Properties"]
         env = props["Environment"]
         step = _project_step_name(props)
-        assert not env.get("PrivilegedMode"), f"{logical_id} is privileged"
+        if step in docker:
+            assert env.get("PrivilegedMode") is True, f"{step} is declared Docker but is not privileged"
+        else:
+            assert not env.get("PrivilegedMode"), f"{logical_id} is privileged"
         for key in ("VpcConfig", "FileSystemLocations"):
             assert key not in props, f"{logical_id} sets {key}"
         # NO_CACHE is CloudFormation's explicit default; anything else is real caching.
@@ -342,9 +356,13 @@ def assert_lambda_compute(
         )
         if step in declared:
             seen.append(step)
-            assert env["Type"] == "LINUX_CONTAINER", f"{step} is declared EC2 but is not on EC2"
-            assert env["Image"] == EC2_IMAGE.image_id, (
-                f"{step} runs on {env['Image']}, not the pinned EC2 image {EC2_IMAGE.image_id}"
+            on_arm = step in arm
+            want_type, want_image = (
+                ("ARM_CONTAINER", EC2_ARM_IMAGE) if on_arm else ("LINUX_CONTAINER", EC2_IMAGE)
+            )
+            assert env["Type"] == want_type, f"{step} is declared EC2 but is not on EC2 ({want_type})"
+            assert env["Image"] == want_image.image_id, (
+                f"{step} runs on {env['Image']}, not the pinned EC2 image {want_image.image_id}"
             )
             assert 5 <= int(props.get("TimeoutInMinutes", 0)) <= 480, (
                 f"{step} on EC2 has no explicit timeout"
@@ -355,7 +373,9 @@ def assert_lambda_compute(
             if _construct_generated(props, pr_prefix):
                 cmds = _buildspec_commands(props)
                 assert cmds is not None, f"{step}: cannot read its buildspec commands"
-                _assert_ec2_toolchain(step, cmds, (runtimes or {}).get(step))
+                _assert_ec2_toolchain(
+                    step, cmds, (runtimes or {}).get(step), Arch.ARM64 if on_arm else Arch.X86_64
+                )
             continue
         assert env["Type"] in _LAMBDA_TYPES, (
             f"{logical_id} ({step}) is not on Lambda compute and is not declared in ec2_steps"
@@ -521,9 +541,11 @@ def _assert_construct_deploy(template: Template, action: dict) -> None:
     )
     props = _project_of(template, step)
     env = props["Environment"]
-    on_ec2 = env["Type"] == "LINUX_CONTAINER"
+    on_ec2 = env["Type"] in ("LINUX_CONTAINER", "ARM_CONTAINER")
+    ec2_arch = Arch.ARM64 if env["Type"] == "ARM_CONTAINER" else Arch.X86_64
     if on_ec2:
-        assert env["Image"] == EC2_IMAGE.image_id and env["ComputeType"].startswith("BUILD_GENERAL1_"), (
+        image = EC2_ARM_IMAGE if ec2_arch is Arch.ARM64 else EC2_IMAGE
+        assert env["Image"] == image.image_id and env["ComputeType"].startswith("BUILD_GENERAL1_"), (
             f"{step} is on EC2 but not on the pinned EC2 image and an EC2 size: {env}"
         )
     else:
@@ -558,7 +580,7 @@ def _assert_construct_deploy(template: Template, action: dict) -> None:
     assert len(versions) == 1, f"{step} does not install a pinned CDK CLI version exactly once"
     node: list[str] = []
     if on_ec2:  # the pinned Node tarball runs the CLI, not the image's Node
-        heads = [node_tarball_prelude(v) for v in NODE_LINUX_X64_SHA256]
+        heads = [node_tarball_prelude(v, ec2_arch) for v in NODE_LINUX_X64_SHA256]
         node = next((h for h in heads if cmds[: len(h)] == h), [])
         assert node, f"{step} on EC2 does not install the pinned, hash-checked Node first"
     expected_head = [*node, *snapshot_commands("."), *cdk_cli_install(versions[0])]
@@ -2153,12 +2175,26 @@ def assert_standard_contract(
         runtimes[f"Deploy-{root.name}"] = Runtime.TERRAFORM
         if approval_brief:
             runtimes[f"Brief-{root.name}"] = Runtime.PYTHON
+    docker_steps: set[str] = set()
+    arm_ec2_steps: set[str] = set()
     if deploy_step is not None and deploy_step.ec2 is not None:
         expected_ec2.add(f"Deploy-{deploy_step.name}")
+        # Docker and ARM apply to the deploy action only; its PreDeploy stays x86, unprivileged.
+        if deploy_step.ec2.docker:
+            docker_steps.add(f"Deploy-{deploy_step.name}")
+        if deploy_step.ec2.arch is Arch.ARM64:
+            arm_ec2_steps.add(f"Deploy-{deploy_step.name}")
         pre = f"PreDeploy-{deploy_step.name}"
         if any(_project_step_name(r["Properties"]) == pre for r in projects(template).values()):
             expected_ec2.add(pre)
-    assert_lambda_compute(template, expected_ec2, runtimes, pr_prefix=name)
+    assert_lambda_compute(
+        template,
+        expected_ec2,
+        runtimes,
+        pr_prefix=name,
+        docker_steps=docker_steps,
+        arm_ec2_steps=arm_ec2_steps,
+    )
     assert_ci_env_on_repo_command_projects(template)
     assert_stage_order(template, deploy_stage)
     roots = _roots(terraform)

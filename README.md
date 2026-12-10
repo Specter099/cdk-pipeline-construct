@@ -636,7 +636,7 @@ workflow's, flag for flag and `-c` for `-c`).
 ## Lambda compute limits to design around
 
 No Docker, no root, writes only under `/tmp`, **15-minute hard limit**, no caching, no
-custom timeouts, no VPC.
+custom timeouts, no VPC. (EC2 compute lifts the time limit; a Docker deploy is below.)
 
 ## EC2 compute for long steps
 
@@ -668,7 +668,7 @@ Gate("tf-plan", ["terraform plan -out=tfplan"], ec2=Ec2(size="medium", timeout_m
   instead of queueing them, which would leave a PR without its status. They do run the PR's code
   as root for up to their timeout, so keep PR-facing EC2 gates' timeouts tight.
 * `DeployStep(ec2=...)` applies to its `PreDeploy` action as well as the deploy action.
-* Not yet: caching, VPC, Docker. The contract still refuses all three.
+* Not yet: caching, VPC. The contract still refuses both. Docker: see below.
 * The contract expects EC2 exactly where it is declared, and infers it from the steps. Gates with
   `ec2=` are inferred automatically. Pass `assembly=` and `deploy_step=` to
   `assert_standard_contract` and their EC2 steps are inferred too, including the PR checks of
@@ -678,6 +678,36 @@ Gate("tf-plan", ["terraform plan -out=tfplan"], ec2=Ec2(size="medium", timeout_m
   steps select 3.12 with `PYENV_VERSION="$PYTHON_312_VERSION"`, run it to prove it is 3.12, and stop
   with a clear message otherwise. This is from the image's published Dockerfile, not yet from a live
   build.
+
+## Docker image assets (deploy only)
+
+An app with Docker image assets (`DockerImageAsset`, `DockerImageFunction`, `ContainerImage.from_asset`)
+needs Docker where `cdk deploy` builds and publishes them. Only the construct-only deploy action of a
+build-once pipeline gets it:
+
+```python
+from specter_pipeline import Arch, Assembly, DeployStep, Ec2
+
+assembly = Assembly(install=["pip install -r requirements.txt"])
+deploy = DeployStep("app", stacks=["AppStack"],
+                    ec2=Ec2("small", 45, arch=Arch.ARM64, docker=True))
+```
+
+* `docker=True` runs that action privileged (CodeBuild starts the Docker daemon). It holds the
+  same things as any construct-only deploy: the checked assembly as its only input, `CI=true`, the
+  CDK bootstrap roles, the pinned Node and CLI. It never runs on a pull request and runs only after
+  the approval. Synthesis needs no Docker (an image asset is copied into the assembly, not built),
+  so gates, the assembly step and PR checks stay on Lambda.
+* `arch=Arch.ARM64` runs it on the Amazon Linux 2023 aarch64 standard 4.0 image
+  (`aws/codebuild/amazonlinux-aarch64-standard:4.0`) with the pinned arm64 Node, so
+  `Platform.LINUX_ARM64` images build natively instead of under QEMU.
+* Anywhere else (a gate, the assembly, a post-deploy step, a Terraform root, a deploy step without
+  an assembly) `StandardPipeline` refuses both. A `PreDeploy-<name>` action of a Docker deploy
+  stays x86 and unprivileged.
+* The contract infers it from `deploy_step=`: the deploy action must be privileged, on the
+  declared image, and nothing else may be (`assert_lambda_compute(docker_steps=, arm_ec2_steps=)`).
+* Base images are pulled by the Dockerfile as written. Docker Hub limits anonymous pulls per IP,
+  and CodeBuild shares IPs, so prefer `public.ecr.aws/docker/library/...` base images.
 
 ## Results on GitHub: commit statuses
 

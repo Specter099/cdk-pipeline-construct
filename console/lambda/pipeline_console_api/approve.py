@@ -193,40 +193,49 @@ def decide(request: dict, token: str, commit: dict, who: str, role_arn: str, sts
 
 
 def queued_latest(client, request: dict) -> str:
-    """The run of the newest commit, held at this stage's entrance. Refuses anything else.
+    """The run of the newest commit, first in line at this stage's entrance. Refuses anything else.
 
-    "Approve latest" must deploy exactly the newest commit the page showed, and only one that is
-    already next in line: never one still building, which could still fail its checks.
+    "Approve latest" must deploy exactly the newest commit the page showed: the last one merged
+    after the waiting one, which contains it. Never a later run of an older commit (a rollback, a
+    run started by hand), never one still building, which could still fail its checks, and never one
+    queued behind another run (QUEUED mode), which would reach the approval first.
     """
-    name, repo = request["pipeline"], None
+    name = request["pipeline"]
+    definition = client.get_pipeline(name=name)["pipeline"]
+    repo = model.repo_of(definition)
     state = client.get_pipeline_state(name=name)
     (stage,) = [s for s in state["stageStates"] if s["stageName"] == request["stage"]] or [{}]
     listed = client.list_pipeline_executions(pipelineName=name, maxResults=30)[
         "pipelineExecutionSummaries"
     ]
-    repo = model.repo_of(client.get_pipeline(name=name)["pipeline"])
-    newest = max(
-        (e for e in listed if (c := model.commit_of(e, repo)) and c["sha"] != request["sha"]),
-        key=lambda e: e["startTime"],
-        default=None,
-    )
-    if newest is None or model.commit_of(newest, repo)["sha"] != request["latest"]:
+    newest = model.latest_after(definition, listed, request["sha"], request["execution"])
+    if newest is None or newest["sha"] != request["latest"]:
         raise Refused(409, "changed", "The newest commit is not the one shown. Look again.")
+    first = model.next_in_line(stage, {e["pipelineExecutionId"]: e for e in listed})
+    held = []
     for queued_id in model.inbound_ids(stage):
         execution = client.get_pipeline_execution(pipelineName=name, pipelineExecutionId=queued_id)
         queued = model.commit_of(execution["pipelineExecution"], repo)
         if queued and queued["sha"] == request["latest"]:
-            return queued_id
+            if queued_id == first:
+                return queued_id
+            held.append(queued_id)
+    short = request["latest"][:7]
     raise Refused(
         409, "not-ready",
-        f"{request['latest'][:7]} is still building, so it is not next in line yet. Wait for it, or skip the older one.",
+        f"{short} is queued behind another run, so it is not next in line."
+        if held
+        else f"{short} is still in its checks, so it is not next in line yet. Wait for them to pass.",
     )
 
 
 def approve_latest(client, request: dict, who: str, role_arn: str, sts, make_client, sleep, record) -> dict:
-    """Skip the waiting older run, then approve the newest once it reaches the approval."""
+    """Close the waiting older run, then approve the newest once it reaches the approval.
+
+    The newest commit contains the older one, so closing the older run drops none of its code.
+    """
     target = queued_latest(client, request)
-    skip = {**request, "decision": "Rejected", "comment": f"skipped for newer {request['latest'][:7]}"}
+    skip = {**request, "decision": "Rejected", "comment": f"folded into {request['latest'][:7]}"}
     token, commit = fresh_token(client, skip)
     skipped = decide(skip, token, commit, who, role_arn, sts, make_client)
     record(skip, "rejected", skipped)
@@ -250,8 +259,8 @@ def approve_latest(client, request: dict, who: str, role_arn: str, sts, make_cli
                     "decision": "Skipped",
                     "summary": skipped,
                     "pending": request["latest"][:7],
-                    "message": f"Skipped the older run. {request['latest'][:7]} is now next: "
-                    f"approve it when it shows as waiting.",
+                    "message": f"Closed the older run; its code ships in {request['latest'][:7]}, "
+                    f"which is now next: approve it when it shows as waiting.",
                 }
             sleep(2)
     summary = decide(approve, token, commit, who, role_arn, sts, make_client)

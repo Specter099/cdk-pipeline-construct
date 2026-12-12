@@ -4,6 +4,52 @@ A phone-friendly web page over CodePipeline. It shows what is waiting for approv
 each approval is for, whether a newer commit is waiting behind it, what is live, and each
 pipeline's stages and history, with a link to every commit's PR.
 
+## What an approval shows
+
+Each waiting approval is shown as a **release**: every commit that approving would make live, from
+the live commit (not included) to the newest one, newest first, each with its PR. Main is
+cumulative, so the newest commit contains every PR below it. When four PRs merge while one waits,
+the card reads "Deploy 4 PRs?" and lists all four, including the ones whose own runs were
+superseded on the way.
+
+- **Deploy all** approves the newest commit: it closes the older run (its code ships in the newest
+  one, so nothing is dropped) and approves the newest once it reaches the approval. It is offered
+  only when the newest commit's run has passed its checks and is next in line at the approval.
+- While the newest is still in its checks, or queued behind another run, the choice is **Close
+  #N's run, wait for #M** instead. That closes the waiting run and nothing else: you approve the
+  newest when it comes up. The console never approves a commit whose checks have not passed. If
+  the newest commit's run failed or was stopped, the card says so and offers no waiting.
+- **Deploy only up to #N** ships the waiting commit and everything before it; the newer PRs then
+  need a second approval. Use it to ship a risky change on its own. In `QUEUED` mode, each queued
+  run comes up for its own approval, oldest first, and the card says so.
+- **Reject** stops that run only. Its code stays on main and ships with the next approval: to keep a
+  PR out, revert it on main.
+
+"Newest" means the last commit merged, never the run that started last. A run started by hand, a
+re-run or a rollback of an older commit is not new code: the card lists it under "runs again" and
+says that it, not the newest, reaches the approval next if the waiting run is closed. When the
+commit live now is newer than the waiting one (after a rollback, or in `PARALLEL` mode), the card
+says that approving is a **rollback** and lists the PRs it would take out. When the waiting commit
+is already live, the card says so and does not count it as new.
+
+The list comes from the pipeline's own runs, so the console needs no GitHub access. Merges that
+change only paths the pipeline ignores (`ignore_paths`) start no run, so they are not listed, and
+the card says so. The list is not complete, and the card says there may be more, when:
+
+- the live commit is older than the 30 runs the console reads, or nothing has deployed yet: the
+  list starts at the waiting commit;
+- the waiting run started before those 30 runs;
+- the pipeline builds more than one branch, tags or pull requests: commits on different branches
+  do not contain each other, so the console shows only the waiting commit.
+
+The "All changes on GitHub" link compares the live commit with the newest. Those two ends are
+known even when the list in between is not, so the link is complete. With nothing live, it opens
+the history up to the newest instead. With several approval stages, each compares against what its own stage last deployed,
+including stages deployed by the stage after a stage that holds only the approval. History marks
+each commit **live**, **live, in <commit>** (shipped inside a later one) or **in the waiting
+deploy**, measured at the last approval stage, so a commit waiting for production reads as waiting
+even when staging already runs it.
+
 You can **approve or reject** from the page for the pipelines listed in `approvable_pipelines` (`["*"]` means every pipeline, including ones made later);
 every other pipeline is shown read-only, with a link to the AWS console. It is not part of the
 `specter-pipeline` package: installing the construct does not pull it in.

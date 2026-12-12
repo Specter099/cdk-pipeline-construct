@@ -333,3 +333,22 @@ textarea { min-height: 72px; resize: vertical; }
 .choices { display: grid; gap: 10px; margin-top: 16px; grid-template-columns: 1fr 1fr; }
 .choices .big { grid-column: 1 / -1; min-height: 56px; font-size: 1.05rem; }
 .choices button:only-child { grid-column: 1 / -1; }
+
+/* --- the release: every PR an approval would make live, newest first ------------------------- */
+.intro { margin: 0 0 4px; }
+.prs { list-style: none; margin: 12px 0; padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--card-2); }
+.prs li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px 10px; align-items: center; padding: 10px 12px; border-top: 1px solid var(--line); }
+.prs li:first-child { border-top: 0; }
+/* an inset line, not a border: the row's columns stay aligned and the list's corners round */
+.prs li.building { box-shadow: inset 3px 0 var(--run); }
+.prs code { font-size: .82rem; padding: 1px 6px; border-radius: 6px; background: var(--card); border: 1px solid var(--line); }
+.prs .t { font-weight: 600; min-width: 0; }
+.prs .sub { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.prs .sub .message { flex-basis: 100%; margin-top: 2px; }
+.tag.in { color: var(--fg); background: var(--card); border: 1px solid var(--line); }
+.tag.bad { color: var(--bad); background: var(--bad-bg); }
+.plan-block { margin: 12px 0 4px; }
+.plan-block > .small { margin-bottom: -6px; }
+.hint { margin: 10px 2px 0; }
+.run.live { color: var(--ok); background: var(--ok-bg); font-weight: 700; }
+.run.waiting { color: var(--wait); background: var(--wait-bg); font-weight: 700; }

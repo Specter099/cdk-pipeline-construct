@@ -78,9 +78,11 @@ const canApprove = (pipeline, w) => Boolean(w.commit) && approvable(pipeline.nam
 
 // --- the approval card -------------------------------------------------------------------------
 //
-// One card per waiting approval, showing every commit in line for it as a stack, newest first.
-// The plain-language rule: only one run of a pipeline waits at the approval at a time; a newer
-// merge queues behind it. Approving the waiting one deploys that older code first.
+// One card per waiting approval, shown as a release: every commit that approving would make live,
+// from the live one (exclusive) to the newest, newest first, each with its PR. The branch is
+// cumulative, so the newest commit contains every PR below it: closing an older run never drops
+// its code, and rejecting a run does not keep its PR out (only a revert does). Only one run waits
+// at the approval at a time; a newer merge queues behind it.
 
 const compareUrl = (c, base) =>
   c && base && c.repo && base.sha !== c.sha ? `https://github.com/${c.repo}/compare/${base.sha}...${c.sha}` : null;
@@ -117,20 +119,102 @@ const briefCard = (b) =>
 
 const briefList = (briefs) => briefs && briefs.length > 0 && el("div", { class: "briefs" }, ...briefs.map(briefCard));
 
-function commitDetails(c, live, role, plans, briefs) {
-  return el("div", { class: `stack-item ${role}` },
-    el("div", { class: "row" },
-      el("span", { class: "sha-chip" }, c.short),
-      el("span", { class: `tag ${role}` },
-        role === "newest" ? "Newest" : role === "building" ? "Newest · still building" : "Waiting now")),
-    el("div", { class: "commit-title" }, c.title),
-    el("div", { class: "links" },
-      link(c.url, c.pr ? `PR #${c.pr} on GitHub` : "Commit on GitHub", "chip"),
-      compareUrl(c, live) && link(compareUrl(c, live), "Changes since live", "chip")),
-    c.body && el("details", { class: "message" }, el("summary", {}, "Full commit message"), el("pre", {}, c.body)),
-    planList(plans),
-    briefList(briefs),
-  );
+// A commit as people name it: its PR when it has one.
+const ref = (c) => (c.pr ? `#${c.pr}` : c.short);
+const prName = (c) => (c.pr ? `PR #${c.pr}` : c.short);
+// in merge order, oldest first, though the card lists newest first
+function names(list) {
+  const refs = list.map(ref).reverse();
+  return refs.length < 2 ? refs.join("") : `${refs.slice(0, -1).join(", ")} and ${refs[refs.length - 1]}`;
+}
+function count(list) {
+  const n = list.length;
+  return list.every((c) => c.pr) ? `${n} PR${n === 1 ? "" : "s"}` : `${n} commit${n === 1 ? "" : "s"}`;
+}
+const plural = (list, one, many) => (list.length > 1 ? many : one);
+const shipsText = (list) => (list.length ? `It ships ${names(list)}.` : "It deploys the live commit again.");
+
+const planBlock = (label, plans, briefs) =>
+  ((plans && plans.length) || (briefs && briefs.length)) &&
+  el("div", { class: "plan-block" }, el("div", { class: "mut small" }, label), planList(plans), briefList(briefs));
+
+// Everything the card and its decision panel say, worked out once. ``latest`` is the newest commit
+// merged after the waiting one, which contains it; ``state`` says where its run is: next (first in
+// line at this stage, so "deploy all" can approve it), queued (behind another run), running (still
+// in its checks) or stopped (failed or stopped: it never reaches the approval).
+function release(pipeline, w) {
+  // an API from before the release view: the waiting commit alone
+  const list = w.included && w.included.length ? w.included : [{ ...w.commit, role: "waiting" }];
+  const latest = w.latest || null;
+  const state = latest ? w.latestState : null;
+  const at = Math.max(0, list.findIndex((c) => c.role === "waiting"));
+  const rest = list.slice(0, at); // merged after the waiting commit
+  const each = pipeline.mode === "QUEUED"; // queued runs each come up for approval on their own
+  return {
+    list, latest, state, at, rest,
+    alive: state === "next" || state === "queued" || state === "running",
+    again: Boolean(list[at].alreadyLive),
+    next: w.next || null,
+    rollback: w.rollback || [],
+    reruns: w.reruns || [],
+    upTo: list.slice(at).filter((c) => !c.alreadyLive), // what approving the waiting commit ships
+    ships: list.filter((c) => !c.alreadyLive), // what deploying the newest ships
+    queuedLatest: latest && w.queued.find((q) => q.sha === latest.sha),
+    second: each ? (rest.length > 1 ? "their own approvals" : "its own approval") : "a second approval",
+  };
+}
+
+function prRow(c, i, r) {
+  const tag = c.role === "newest"
+    ? { next: ["newest", "Newest · checks passed"],
+        queued: ["newest", "Newest · checks passed, in line"],
+        running: ["building", "Newest · checks running"] }[r.state] || ["bad", `Newest · its run ${human(c.status)}`]
+    : c.role === "waiting" ? ["waiting", c.alreadyLive ? "At the approval · already live" : "At the approval"]
+      : i > r.at || r.alive ? ["in", "In this deploy"] : ["in", "Waits for a passing run"];
+  return el("li", { class: c.role === "newest" && r.state === "running" ? "building" : "" },
+    el("code", {}, c.short),
+    // a squash merge's title ends in "(#54)": the chip beside it already says so
+    el("span", { class: "t" }, c.pr ? c.title.replace(` (#${c.pr})`, "") : c.title),
+    link(c.url, prName(c), "chip"),
+    el("div", { class: "sub" },
+      el("span", { class: `tag ${tag[0]}` }, tag[1]),
+      c.role === "included" && c.status === "Failed" && el("span", { class: "mut small" }, "its own run failed"),
+      c.body && el("details", { class: "message" }, el("summary", {}, "Full commit message"), el("pre", {}, c.body))));
+}
+
+const REVERT = "Rejecting doesn't take a PR off main: to leave one out, revert it, and the revert gets its own run.";
+
+// What else the approver must know, as [kind, lead, text] notes above the list.
+function notes(w, r, live) {
+  const found = [];
+  const comesNext = (c) => (r.next && r.next.sha === c.sha ? " It comes up next if you close this run." : "");
+  if (r.rollback.length) {
+    found.push(["warn", "This rolls back. ", `${live.short} is live and newer than ${w.commit.short}: approving takes ${names(r.rollback)} off live.`]);
+  }
+  if (r.state === "running") {
+    found.push(["", `${prName(r.latest)} is still in its checks. `, r.next && r.next.sha !== r.latest.sha
+      ? `If you close this run, ${r.next.short} (${prName(r.next)}) comes up first: it is already through its checks.`
+      : "It needs your approval once it passes."]);
+  } else if (r.state === "queued") {
+    found.push(["", `${prName(r.latest)} is in line behind ${r.next ? `${r.next.short} (${prName(r.next)})` : "another run"}. `,
+      "Each queued run comes up for approval on its own."]);
+  } else if (r.state === "stopped") {
+    found.push(["warn", `${prName(r.latest)}'s run ${human(r.latest.status)}. `,
+      `It can't reach the approval, so ${names(r.rest)} ${plural(r.rest, "ships", "ship")} with the next merge that passes its checks.` +
+      (r.next ? ` If you close this run, ${r.next.short} (${prName(r.next)}) comes up next.` : "")]);
+  }
+  if (r.reruns.length) {
+    found.push(["warn", "Not in this list: ", `${r.reruns.map((c) => `${c.short} (${prName(c)})`).join(", ")}, ` +
+      `${plural(r.reruns, "a run of an older commit", "runs of older commits")} started by hand or by a rollback.` +
+      r.reruns.map(comesNext).join("")]);
+  }
+  if (w.newerUnknown) {
+    found.push(["warn", "This run is old. ", "It is too old to tell whether newer commits exist. Check GitHub before approving."]);
+  } else if (w.includedUnknown) {
+    found.push(["warn", "There may be more. ",
+      "This list starts at the waiting commit: the page cannot place it, or what is live, among the runs it reads. Check GitHub before approving."]);
+  }
+  return found;
 }
 
 function approval(pipeline, w) {
@@ -140,35 +224,50 @@ function approval(pipeline, w) {
       link(consoleUrl(pipeline.name), "Answer in the AWS console", "button"));
     return card;
   }
-  const newest = w.newer.length ? w.newer[0] : null; // the API lists newer commits newest first
-  const queuedNewest = newest && w.queued.find((q) => q.sha === newest.sha);
-  const others = w.newer.length - 1;
+  const r = release(pipeline, w);
+  const { list, latest, rest, upTo } = r;
+  const live = "live" in w ? w.live : pipeline.live; // what this approval's stage last deployed
 
-  const explain = newest
-    ? el("div", { class: "explain" },
-        el("strong", {}, `A newer commit (${newest.short}) is ${queuedNewest ? "queued" : "being built"} behind this one.`),
-        ` The waiting commit ${w.commit.short} is still fine to deploy, but approving it deploys this older code first; `,
-        `${newest.short} would then need its own approval. Most of the time you want the newest.`,
-        others > 0 ? ` (${others} more commit${others > 1 ? "s were" : " was"} replaced along the way.)` : "")
-    : w.newerUnknown
-      ? el("div", { class: "explain warn" }, el("strong", {}, "This run is old. "),
-          "It is too old to tell whether newer commits exist. Check GitHub before approving.")
-      : null;
-
-  const stack = el("div", { class: "stack" },
-    newest && commitDetails(newest, pipeline.live, queuedNewest ? "newest" : "building",
-      queuedNewest && queuedNewest.plans, queuedNewest && queuedNewest.briefs),
-    commitDetails(w.commit, pipeline.live, "waiting", w.plans, w.briefs));
+  const ask = r.rollback.length ? `Roll back to ${w.commit.short}?`
+    : r.state === "next" ? `Deploy ${count(r.ships)}?`
+      : r.alive ? `${count(r.ships)} in line`
+        : upTo.length > 1 ? `Deploy ${count(upTo)}?`
+          : r.again ? `Deploy ${w.commit.short} again?` : `Deploy ${w.commit.short}?`;
+  const intro = live && !w.includedUnknown
+    ? `Everything merged since live ${live.short}${live.pr ? ` (PR #${live.pr})` : ""}, newest first.`
+    : "Newest first.";
+  // the furthest this approval can lead to, for the links to GitHub
+  const top = r.alive ? list[0] : w.commit;
+  const links = [];
+  if (r.rollback.length) {
+    links.push(link(compareUrl(live, w.commit), `What the rollback removes (${w.commit.short}…${live.short})`, "chip"));
+  } else if (live) {
+    const all = compareUrl(top, live);
+    if (all) links.push(link(all, `All changes on GitHub (${live.short}…${top.short})`, "chip"));
+    const mine = r.alive && rest.length && compareUrl(w.commit, live);
+    if (mine) links.push(link(mine, `Only up to ${ref(w.commit)} (${live.short}…${w.commit.short})`, "chip"));
+  } else if (top.repo) {
+    links.push(link(`https://github.com/${top.repo}/commits/${top.sha}`, `History on GitHub up to ${top.short}`, "chip"));
+  }
 
   card.append(...[
     el("div", { class: "row" },
       el("span", { class: "eyebrow" }, `${pipeline.name} · ${w.stage}`),
       el("span", { class: "mut small" }, `waiting ${ago(w.since)}`)),
-    el("h3", { class: "ask" }, newest ? `${1 + w.newer.length} commits in line` : `Deploy ${w.commit.short}?`),
-    explain,
-    stack,
+    el("h3", { class: "ask" }, ask),
+    list.length > 1 && el("p", { class: "mut small intro" }, `${intro} Each commit contains the ones below it.`),
+    ...notes(w, r, live).map(([kind, lead, text]) => el("div", { class: `explain ${kind}` }, el("strong", {}, lead), text)),
+    el("ul", { class: "prs" }, ...list.map((c, i) => prRow(c, i, r))),
+    links.length > 0 && el("div", { class: "links" }, ...links),
+    pipeline.pathFilters && el("p", { class: "mut small" },
+      "Merges that changed only ignored paths start no run, so they aren't listed. They still deploy."),
+    r.state === "next" && r.queuedLatest
+      ? planBlock(`If you deploy all: the plan of ${latest.short}`, r.queuedLatest.plans, r.queuedLatest.briefs)
+      : null,
+    planBlock(r.state === "next" ? `If you deploy only up to ${ref(w.commit)}: the plan of ${w.commit.short}` : `The plan of ${w.commit.short}`,
+      w.plans, w.briefs),
     el("dl", { class: "meta" },
-      el("dt", {}, "Live now"), el("dd", {}, pipeline.live ? commitLine(pipeline.live) : "nothing deployed yet"),
+      el("dt", {}, "Live now"), el("dd", {}, live ? commitLine(live) : el("span", { class: "mut" }, "not found in the recent runs read")),
       w.expires && el("dt", {}, "Expires"), w.expires && el("dd", {}, `${until(w.expires)} (${when(w.expires)})`)),
   ].filter(Boolean));
 
@@ -178,74 +277,109 @@ function approval(pipeline, w) {
     return card;
   }
 
-  const slot = el("div");
+  const only = (moment) => `${upTo.length > 1 ? "Deploy only up to" : "Deploy only"} ${prName(w.commit)} ${moment}`;
   const choices = [];
-  if (queuedNewest) {
-    choices.push(["ApproveLatest", "approve big", `Approve latest (${newest.short})`]);
-    choices.push(["Approved", "ghost", `Deploy older ${w.commit.short} first`]);
-    choices.push(["Rejected", "reject", `Skip ${w.commit.short}`]);
-  } else if (newest) {
-    choices.push(["Rejected", "approve big", `Skip ${w.commit.short}, wait for ${newest.short}`]);
-    choices.push(["Approved", "ghost", `Deploy older ${w.commit.short} anyway`]);
+  if (r.rollback.length) {
+    choices.push(["Approved", "ghost", `Roll back to ${w.commit.short}`]);
+  } else if (r.state === "next") {
+    choices.push(["ApproveLatest", "approve big",
+      r.ships.length > 1 ? `Deploy all ${count(r.ships)} (${latest.short})` : `Deploy ${prName(latest)} (${latest.short})`]);
+    choices.push(["Approved", "ghost", only("first")]);
+  } else if (r.alive) {
+    choices.push(["Wait", "approve big", `Close ${ref(w.commit)}'s run, wait for ${ref(latest)}`]);
+    choices.push(["Approved", "ghost", only("now")]);
   } else {
-    choices.push(["Approved", "approve big", `Approve ${w.commit.short}`]);
-    choices.push(["Rejected", "reject", "Reject"]);
+    choices.push(["Approved", "approve big", upTo.length > 1 ? `Deploy ${count(upTo)} (${w.commit.short})` : `Approve ${w.commit.short}`]);
   }
+  choices.push(["Rejected", "reject", "Reject…"]);
+
+  const slot = el("div");
   const buttons = el("div", { class: "choices" },
     ...choices.map(([decision, cls, label]) => el("button", { class: cls, onclick: () => open(decision) }, label)));
-  card.append(buttons, slot);
+  const hint = el("p", { class: "mut small hint" },
+    r.alive && rest.length
+      ? `${upTo.length > 1 ? `Deploying only up to ${ref(w.commit)}` : `Deploying ${ref(w.commit)} alone`} means ` +
+        `${names(rest)} ${plural(rest, "needs", "need")} ${r.second}. `
+      : "",
+    r.state === "running" || r.state === "queued" ? `Closing the run doesn't approve ${ref(latest)}: you do that when it comes up. ` : "",
+    REVERT);
+  card.append(buttons, hint, slot);
 
   function open(decision) {
     deciding = true;
     buttons.hidden = true;
-    slot.replaceChildren(panel(pipeline, w, decision, newest, () => {
+    hint.hidden = true;
+    slot.replaceChildren(panel(pipeline, w, decision, r, live, () => {
       deciding = false;
       buttons.hidden = false;
+      hint.hidden = false;
       slot.replaceChildren();
     }));
   }
   return card;
 }
 
-function panel(pipeline, w, decision, newest, close) {
-  const older = decision === "Approved" && (newest || w.newerUnknown);
-  const comment = el("textarea", {
-    id: "comment", maxlength: "300",
-    placeholder: decision === "Rejected" ? "Optional reason" : "Optional note",
-  });
-  const confirm = older
+function panel(pipeline, w, decision, r, live, close) {
+  const { latest, rest, upTo } = r;
+  // the server asks for the typed commit whenever newer runs exist; a rollback asks for it too
+  const typed = decision === "Approved" && (w.newer.length > 0 || w.newerUnknown || r.rollback.length > 0);
+  const comment = el("textarea", { id: "comment", maxlength: "300", placeholder: decision === "Rejected" ? "Optional reason" : "Optional note" });
+  const confirm = typed
     ? el("input", { id: "confirm", autocomplete: "off", autocapitalize: "off", spellcheck: "false", placeholder: w.commit.short })
     : null;
   const error = el("div", { class: "error", role: "alert" });
+  const email = "You may get a \"failed\" email for that run; that's expected.";
+  // what becomes of the waiting commit's code if its run is closed, and what comes up next
+  const fate = r.again ? " (it is already live)"
+    : r.alive ? ` and ships in ${latest.short}`
+      : r.state === "stopped" ? " and ships with the next merge that passes its checks"
+        : " and ships with the next deploy you approve";
+  const after = r.next ? ` Next at the approval: ${r.next.short} (${prName(r.next)}).`
+    : r.state === "running" ? ` ${latest.short} comes up once its checks pass; approve it then.` : "";
   const label = {
-    ApproveLatest: `Yes, deploy ${newest && newest.short}`,
-    Approved: `Yes, deploy ${w.commit.short}`,
-    Rejected: `Yes, skip ${w.commit.short}`,
+    ApproveLatest: `Yes, deploy ${latest && latest.short}`,
+    Approved: r.rollback.length ? `Yes, roll back to ${w.commit.short}` : `Yes, deploy ${w.commit.short}`,
+    Wait: `Yes, close ${w.commit.short}'s run`,
+    Rejected: `Yes, reject ${w.commit.short}`,
   }[decision];
   const question = {
-    ApproveLatest: `Deploy ${newest && newest.short} "${newest && newest.title}"? The older ${w.commit.short} is skipped, so it never deploys.`,
-    Approved: older
-      ? `Deploy the older ${w.commit.short} first? ${newest ? `${newest.short} will then wait for its own approval.` : ""}`
-      : `Deploy ${w.commit.short} "${w.commit.title}" to ${pipeline.name}?`,
-    Rejected: newest
-      ? `Skip ${w.commit.short}? It won't deploy, and ${newest.short} moves up to the approval. You may get a "failed" email for the skipped run; that's expected.`
-      : `Reject ${w.commit.short}? It won't deploy. You may get a "failed" email; that's expected.`,
+    ApproveLatest: latest &&
+      `Deploy ${latest.short} to ${pipeline.name}? ${shipsText(r.ships)} The separate run for ${w.commit.short} ` +
+      `is closed as folded into this deploy. ${email}`,
+    Approved: r.rollback.length
+      ? `Roll ${pipeline.name} back to ${w.commit.short}? It takes ${names(r.rollback)} off live.`
+      : rest.length && r.alive
+        ? `Deploy ${w.commit.short} first? ${shipsText(upTo)} ${names(rest)} then ${plural(rest, "waits", "wait")} for ${r.second}.`
+        : rest.length
+          ? `Deploy ${w.commit.short}? ${shipsText(upTo)} ${names(rest)} ${plural(rest, "ships", "ship")} with the next merge that passes its checks.`
+          : `Deploy ${w.commit.short} "${w.commit.title}" to ${pipeline.name}?${upTo.length > 1 ? ` ${shipsText(upTo)}` : ""}` +
+            (w.newerUnknown ? " This run is too old to tell whether newer commits exist." : ""),
+    Wait: `Close the run for ${w.commit.short}? ${ref(w.commit)}'s code stays on main${fate}.${after} ${email}`,
+    Rejected: r.rollback.length
+      ? `Reject the rollback to ${w.commit.short}? ${live.short} stays live. ${email}`
+      : `Reject the run for ${w.commit.short}? Its code stays on main${fate}.${after} ` +
+        `${r.again ? "" : `To leave ${ref(w.commit)} out, revert it on main. `}${email}`,
   }[decision];
-  const submit = el("button", { class: decision === "Rejected" && !newest ? "primary-reject" : "approve" }, label);
+  const submit = el("button", { class: decision === "Rejected" ? "primary-reject" : "approve" }, label);
+  const noted = decision !== "ApproveLatest";
   submit.addEventListener("click", async () => {
     error.textContent = "";
     if (confirm && confirm.value.trim().toLowerCase() !== w.commit.short) {
-      error.textContent = `Type ${w.commit.short} to deploy the older commit.`;
+      error.textContent = `Type ${w.commit.short} to confirm.`;
       return;
     }
     submit.disabled = true;
-    submit.textContent = decision === "ApproveLatest" ? "Skipping the older one, then approving…" : "Working…";
-    const result = await decide(pipeline, w, decision, comment.value, confirm ? confirm.value : "", newest);
+    submit.textContent = decision === "ApproveLatest" ? "Closing the older run, then approving…" : "Working…";
+    const result = await decide(pipeline, w, decision, comment.value, confirm ? confirm.value : "", latest);
     if (result.ok) {
       close();
-      toast(result.decision === "Skipped" ? result.message
-        : decision === "Rejected" ? `Skipped ${w.commit.short}.`
-          : `Approved ${decision === "ApproveLatest" ? newest.short : w.commit.short}. Deploying now.`);
+      toast(result.decision === "Skipped" ? result.message : {
+        ApproveLatest: `Approved ${latest && latest.short}. Deploying ${count(r.ships)} now.`,
+        Approved: r.rollback.length ? `Approved the rollback to ${w.commit.short}.` : `Approved ${w.commit.short}. Deploying now.`,
+        Wait: `Closed the run for ${w.commit.short}.` +
+          (r.next ? ` ${r.next.short} is next at the approval.` : latest ? ` Approve ${latest.short} once its checks pass.` : ""),
+        Rejected: `Rejected ${w.commit.short}.`,
+      }[decision]);
       refresh();
       return;
     }
@@ -260,20 +394,24 @@ function panel(pipeline, w, decision, newest, close) {
   });
   return el("div", { class: "panel" },
     el("p", {}, question),
-    confirm && el("label", { for: "confirm" }, `Type ${w.commit.short} to confirm you want the older commit.`),
+    confirm && el("label", { for: "confirm" }, `Type ${w.commit.short} to confirm.`),
     confirm,
-    decision !== "ApproveLatest" && el("label", { for: "comment" }, decision === "Rejected" ? "Reason (optional)" : "Note (optional)"),
-    decision !== "ApproveLatest" && comment,
+    noted && el("label", { for: "comment" }, decision === "Rejected" ? "Reason (optional)" : "Note (optional)"),
+    noted && comment,
     error,
     el("div", { class: "actions" }, el("button", { class: "ghost", onclick: close }, "Cancel"), submit),
   );
 }
 
-async function decide(pipeline, w, decision, comment, confirm, newest) {
+// "Wait" is a rejection of the waiting run: the server knows only Approved, Rejected and ApproveLatest.
+async function decide(pipeline, w, decision, comment, confirm, latest) {
   try {
     const token = await accessToken(config);
     if (!token) return { ok: false, error: "Signing in…" };
-    const reason = comment.trim() || (decision === "Rejected" ? (newest ? `skipped for newer ${newest.short}` : "rejected in the console") : "");
+    const reason = comment.trim() || {
+      Wait: latest && `folded into ${latest.short}`,
+      Rejected: latest ? `rejected in the console; newest is ${latest.short}` : "rejected in the console",
+    }[decision] || "";
     const response = await fetch("/api/approve", {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -284,11 +422,11 @@ async function decide(pipeline, w, decision, comment, confirm, newest) {
         action: w.action,
         execution: w.execution,
         sha: w.commit.sha,
-        decision,
+        decision: decision === "Wait" ? "Rejected" : decision,
         comment: reason,
         confirm,
         newerShown: w.newer.map((c) => c.sha),
-        ...(decision === "ApproveLatest" ? { latest: newest.sha } : {}),
+        ...(decision === "ApproveLatest" ? { latest: latest.sha } : {}),
       }),
     });
     const data = await response.json().catch(() => ({}));
@@ -359,10 +497,18 @@ function detail(p) {
       ...s.failedActions.map((a) => el("div", { class: "note" }, "Failed: ", link(a.url, `${a.name} (logs)`))),
     );
   });
+  // where each commit's code is, whatever its own runs did: a superseded commit ships with a later one
+  const deployed = (row) => ({
+    live: ["live", "live now"],
+    "in-live": ["live", row.liveIn ? `live, in ${row.liveIn}` : "live"],
+    waiting: ["waiting", "in the waiting deploy"],
+  })[row.deployed];
   const history = p.history.map((row) =>
     el("li", {},
       commitLine(row.commit),
-      el("div", { class: "runs" }, ...row.runs.map((run) =>
+      el("div", { class: "runs" },
+        deployed(row) && el("span", { class: `run ${deployed(row)[0]}` }, deployed(row)[1]),
+        ...row.runs.map((run) =>
         el("span", { class: `run ${run.status}`, title: when(run.started) },
           `${human(run.status)} · ${ago(run.started)}${run.restarted ? " · restarted" : ""}`))),
     ),

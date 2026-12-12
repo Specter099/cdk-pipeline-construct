@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 #: CodePipeline's own timeout for an approval that sets none.
 DEFAULT_APPROVAL_MINUTES = 7 * 24 * 60
@@ -127,6 +127,9 @@ def build_view(
         return list(found.values()), False
 
     states = {s["stageName"]: s for s in state["stageStates"]}
+    merges = _merges(executions, repo)
+    one_branch = _one_branch(definition)
+    live = _live(definition, action_executions, commit)
 
     waiting = []
     for stage_name, action in approval_actions(definition):
@@ -138,6 +141,15 @@ def build_view(
             execution_id = (stage.get("latestExecution") or {}).get("pipelineExecutionId")
             c = commit(execution_id)
             newer, unknown = newer_than(execution_id, c and c["sha"])
+            # what is live behind this approval: with several approval stages, each has its own
+            stage_live = _live(definition, action_executions, commit, stage_name)
+            release = (
+                _release(merges, listed, stage_live, c, execution_id, newer, one_branch)
+                if c
+                else {"included": [], "includedUnknown": True, "latest": None, "rollback": [], "reruns": []}
+            )
+            first_id = next_in_line(stage, listed)
+            first = commit(first_id)
             since = latest.get("lastStatusChange")
             minutes = action.get("timeoutInMinutes") or DEFAULT_APPROVAL_MINUTES
             queued = []
@@ -157,6 +169,8 @@ def build_view(
                     # runs of other commits held at this stage's entrance: next in line once
                     # this approval is answered (SUPERSEDED mode keeps only the newest)
                     "queued": queued,
+                    # the run that reaches the approval once this one is answered
+                    "next": first and {**first, "execution": first_id},
                     "plans": _plans(action_executions, execution_id),
                     # advice only: Claude's reading of each plan, when the pipeline asks for one
                     "briefs": _briefs(action_executions, execution_id),
@@ -166,6 +180,10 @@ def build_view(
                     "commit": c,
                     "newer": newer,
                     "newerUnknown": unknown,
+                    # the release: every commit approving would make live, newest first
+                    **release,
+                    "latestState": _latest_state(release["latest"], first, queued),
+                    "live": stage_live,
                     "since": _iso(since),
                     "expires": _iso(since + timedelta(minutes=minutes)) if since else None,
                 }
@@ -197,16 +215,177 @@ def build_view(
             }
         )
 
+    # the history marks what is live where it ends up: behind the last approval
+    approvals = approval_actions(definition)
+    final_live = _live(definition, action_executions, commit, approvals[-1][0]) if approvals else None
     return {
         "name": definition["name"],
         "repo": repo,
         "mode": definition.get("executionMode", "SUPERSEDED"),
         "status": _headline(waiting, stages),
         "waiting": waiting,
-        "live": _live(definition, action_executions, commit),
+        "live": live,
         "stages": stages,
-        "history": _history(executions, repo),
+        "history": _history(executions, repo, merges, listed, final_live, _pending(waiting)),
+        # pushes that change only filtered paths start no run, so they are missing from lists
+        "pathFilters": _path_filtered(definition),
     }
+
+
+#: runs that may be of any older commit: started by hand (with or without a source override), by a
+#: rollback, or by the pipeline restarting itself
+_RERUNS = {"StartPipelineExecution", "ManualRollback", "AutomatedRollback"}
+
+
+def _pushed(execution: Mapping) -> bool:
+    """Whether a run started when its commit arrived on the branch, so its start time places it."""
+    trigger = (execution.get("trigger") or {}).get("triggerType")
+    return execution.get("executionType") != "ROLLBACK" and trigger not in _RERUNS
+
+
+def _merges(executions: Sequence[Mapping], repo: str | None) -> list[dict]:
+    """Every listed commit once, in the order it reached the branch, oldest first.
+
+    A commit's first listed run is normally its push, so ordering by it follows the branch's history
+    even when the commit runs again later (a restart, a retry). When that first run was started by
+    hand or by a rollback, it may be of any older commit: the commit's place is unknown
+    (``known`` is False) and it is never counted as a later merge. Equal start times keep the order
+    the runs were listed in.
+    """
+    runs: dict[str, tuple[dict, list]] = {}
+    for seq, execution in enumerate(reversed(executions)):  # listed newest first
+        c = commit_of(execution, repo)
+        started = execution.get("startTime")
+        if c is not None and started is not None:
+            runs.setdefault(c["sha"], (c, []))[1].append(((started, seq), execution))
+    merges = []
+    for c, items in runs.values():
+        first_at, first = min(items, key=lambda item: item[0])
+        merges.append({"commit": c, "run": max(items, key=lambda item: item[0])[1], "first": first_at,
+                       "known": _pushed(first)})
+    return sorted(merges, key=lambda m: m["first"])
+
+
+def _one_branch(definition: Mapping) -> bool:
+    """Whether every run is of one branch's pushes, so that a later commit contains the earlier ones.
+
+    Pull-request triggers, tag triggers and several or patterned branches break that.
+    """
+    for trigger in definition.get("triggers") or []:
+        git = trigger.get("gitConfiguration") or {}
+        if git.get("pullRequest"):
+            return False
+        for push in git.get("push") or []:
+            branches = (push.get("branches") or {}).get("includes") or []
+            if push.get("tags") or len(branches) > 1 or any(ch in b for b in branches for ch in "*?[{"):
+                return False
+    return True
+
+
+def _release(
+    merges: Sequence[dict],
+    listed: Mapping[str, Mapping],
+    live: dict | None,
+    waiting: dict,
+    execution_id: str | None,
+    newer: Sequence[dict],
+    one_branch: bool,
+) -> dict:
+    """What approving makes live: every commit after the live one, up to the newest, newest first.
+
+    The branch is cumulative, so the newest commit contains every commit merged before it: closing
+    an older run never drops its code, and rejecting a run does not keep its code out.
+
+    * ``latest``: the newest commit merged after the waiting one, the only one "deploy all" deploys.
+      Runs of older commits started since (a rollback, a run started by hand) are ``reruns``.
+    * ``rollback``: when what is live is newer than the waiting commit, the commits that approving
+      it takes off live.
+    * ``includedUnknown``: the list starts at the waiting commit and may miss commits before it,
+      because the live commit (or the waiting one) cannot be placed among the listed runs.
+    """
+    row = {**waiting, "status": "InProgress", "role": "waiting"}  # the waiting run's own status
+    result = {"included": [row], "includedUnknown": True, "latest": None, "rollback": [], "reruns": []}
+    position = {m["commit"]["sha"]: i for i, m in enumerate(merges)}
+
+    def placed(sha: str) -> int | None:
+        i = position.get(sha)
+        return i if i is not None and merges[i]["known"] else None
+
+    def entry(i: int, role: str) -> dict:
+        return {**merges[i]["commit"], "status": merges[i]["run"]["status"], "role": role}
+
+    at = placed(waiting["sha"])
+    if not one_branch or execution_id not in listed or at is None:
+        return result
+    result["reruns"] = [n for n in newer if (i := placed(n["sha"])) is None or i < at]
+    live_at = placed(live["sha"]) if live and live.get("execution") in listed else None
+    if live_at is not None and live_at > at:
+        result["includedUnknown"] = False
+        result["rollback"] = [entry(i, "live") for i in range(live_at, at, -1) if merges[i]["known"]]
+        return result
+    if live_at == at:  # a run of the live commit itself: nothing new up to it
+        row["alreadyLive"] = True
+    later = [i for i in range(at + 1, len(merges)) if merges[i]["known"]]
+    end = later[-1] if later else at
+    start = at if live_at is None or live_at == at else live_at + 1
+    rows = [
+        row if i == at else entry(i, "newest" if i == end else "included")
+        for i in range(end, start - 1, -1)
+        if i == at or merges[i]["known"]
+    ]
+    result.update(included=rows, includedUnknown=live_at is None, latest=rows[0] if end != at else None)
+    return result
+
+
+def _latest_state(latest: dict | None, first: dict | None, queued: Sequence[dict]) -> str | None:
+    """Where the newest commit's run is: ``next`` at the stage entrance (first in line), ``queued``
+    behind another run, ``running`` (still in its checks) or ``stopped`` (failed, stopped)."""
+    if latest is None:
+        return None
+    if first and first["sha"] == latest["sha"]:
+        return "next"
+    if any(q["sha"] == latest["sha"] for q in queued):
+        return "queued"
+    return "running" if latest["status"] == "InProgress" else "stopped"
+
+
+def _pending(waiting: Sequence[dict]) -> set[str]:
+    """Commits whose code a waiting approval would deploy: all of the release while its newest run
+    can still reach the approval, otherwise only the waiting commit and those before it."""
+    found = set()
+    for w in waiting:
+        alive = w["latestState"] in ("next", "queued", "running")
+        below = False
+        for row in w["included"]:
+            below = below or row["role"] == "waiting"
+            if (alive or below) and not row.get("alreadyLive"):
+                found.add(row["sha"])
+    return found
+
+
+def next_in_line(stage_state: Mapping, listed: Mapping[str, Mapping]) -> str | None:
+    """The run that enters a stage when it frees up: with several held (QUEUED mode), the first in."""
+    ids = _inbound(stage_state)
+    late = datetime.max.replace(tzinfo=UTC)
+    return min(ids, key=lambda i: ((listed.get(i) or {}).get("startTime") or late, ids.index(i)), default=None)
+
+
+def latest_after(definition: Mapping, executions: Sequence[Mapping], sha: str, execution_id: str) -> dict | None:
+    """The newest commit merged after the one waiting in ``execution_id``: what "deploy all" deploys.
+
+    None when there is none, or when the listed runs cannot place the waiting commit.
+    """
+    merges = _merges(executions, repo_of(definition))
+    listed = {e["pipelineExecutionId"]: e for e in executions}
+    return _release(merges, listed, None, {"sha": sha}, execution_id, [], _one_branch(definition))["latest"]
+
+
+def _path_filtered(definition: Mapping) -> bool:
+    for trigger in definition.get("triggers") or []:
+        for push in (trigger.get("gitConfiguration") or {}).get("push") or []:
+            if push.get("filePaths"):
+                return True
+    return False
 
 
 def _plans(action_executions: Sequence[Mapping], execution_id: str | None) -> list[str]:
@@ -286,19 +465,18 @@ def _headline(waiting: Sequence, stages: Sequence[Mapping]) -> str:
     return "ok" if "Succeeded" in statuses else "unknown"
 
 
-def _live(definition: Mapping, action_executions: Sequence[Mapping], commit) -> dict | None:
+def _live(
+    definition: Mapping, action_executions: Sequence[Mapping], commit, stage: str | None = None
+) -> dict | None:
     """The commit whose deploy most recently succeeded: not merely the latest execution.
 
-    A deploy is any action that runs after an approval in the approval's stage.
+    A deploy is any action that runs after an approval in the approval's stage. With ``stage``,
+    only deploys behind that stage's approval count.
     """
     after_approval: set[tuple[str, str]] = set()
     for stage_name, approval in approval_actions(definition):
-        (stage,) = [s for s in definition["stages"] if s["name"] == stage_name]
-        after_approval |= {
-            (stage_name, a["name"])
-            for a in stage["actions"]
-            if a.get("runOrder", 1) > approval.get("runOrder", 1)
-        }
+        if stage is None or stage_name == stage:
+            after_approval |= _behind(definition, stage_name, approval)
     done = [
         a
         for a in action_executions
@@ -308,17 +486,68 @@ def _live(definition: Mapping, action_executions: Sequence[Mapping], commit) -> 
         return None
     last = max(done, key=lambda a: a["lastUpdateTime"])
     c = commit(last["pipelineExecutionId"])
-    return c and {**c, "at": _iso(last["lastUpdateTime"])}
+    return c and {**c, "at": _iso(last["lastUpdateTime"]), "execution": last["pipelineExecutionId"]}
 
 
-def _history(executions: Sequence[Mapping], repo: str | None) -> list[dict]:
-    """Executions grouped by commit, newest first: self-updates restart the same commit."""
+def _behind(definition: Mapping, stage_name: str, approval: Mapping) -> set[tuple[str, str]]:
+    """The actions an approval releases: those after it in its stage or, when the approval ends its
+    stage, every action of the stages after it, up to the next approval."""
+    stages = definition["stages"]
+    i = next(k for k, s in enumerate(stages) if s["name"] == stage_name)
+    found = {
+        (stage_name, a["name"])
+        for a in stages[i]["actions"]
+        if a.get("runOrder", 1) > approval.get("runOrder", 1)
+    }
+    if found:
+        return found
+    for later in stages[i + 1 :]:
+        if any(a["actionTypeId"]["category"] == "Approval" for a in later["actions"]):
+            break
+        found |= {(later["name"], a["name"]) for a in later["actions"]}
+    return found
+
+
+def _history(
+    executions: Sequence[Mapping],
+    repo: str | None,
+    merges: Sequence[dict],
+    listed: Mapping[str, Mapping],
+    live: dict | None,
+    pending: set[str],
+) -> list[dict]:
+    """Executions grouped by commit, newest first: self-updates restart the same commit.
+
+    ``deployed`` says where the commit's code is, whatever its own runs did: a superseded commit
+    is live once a later commit deploys, because the later commit contains it. ``live`` is what
+    the last approval stage deployed; a commit a waiting approval would deploy says so first.
+    """
+    position = {m["commit"]["sha"]: i for i, m in enumerate(merges) if m["known"]}
+    live_at = position.get(live["sha"]) if live and live.get("execution") in listed else None
+
+    def deployed(sha: str) -> str | None:
+        if sha in pending:
+            return "waiting"
+        if live and sha == live["sha"]:
+            return "live"
+        if live_at is not None and position.get(sha, live_at) < live_at:
+            return "in-live"
+        return None
+
     rows: dict[str, dict] = {}
     for execution in executions:
         c = commit_of(execution, repo)
         if c is None:
             continue
-        row = rows.setdefault(c["sha"], {"commit": c, "runs": []})
+        row = rows.setdefault(
+            c["sha"],
+            {
+                "commit": c,
+                "deployed": deployed(c["sha"]),
+                "liveIn": live["short"] if live else None,
+                "runs": [],
+            },
+        )
         trigger = execution.get("trigger") or {}
         row["runs"].append(
             {

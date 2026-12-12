@@ -206,7 +206,7 @@ def test_a_pipeline_not_listed_as_approvable_refuses():
 
 def test_a_star_lets_the_console_approve_any_pipeline(monkeypatch):
     monkeypatch.setenv("APPROVABLE_PIPELINES", "*")
-    status, body, _ = call(body=request(pipeline="someone-elses"))
+    _status, body, _ = call(body=request(pipeline="someone-elses"))
     assert body.get("code") != "not-approvable"
 
 
@@ -286,7 +286,7 @@ def test_approve_latest_skips_the_old_run_then_approves_the_newest():
     assert body["decision"] == "Approved"
     first, second = world["approver"].decisions
     assert first["result"]["status"] == "Rejected"
-    assert first["result"]["summary"] == f"via pipeline-console by pat for {fx.OLD[:7]}: skipped for newer {fx.NEW[:7]}"
+    assert first["result"]["summary"] == f"via pipeline-console by pat for {fx.OLD[:7]}: folded into {fx.NEW[:7]}"
     assert second["result"]["status"] == "Approved"
     assert second["result"]["summary"] == f"via pipeline-console by pat for {fx.NEW[:7]}"
     assert [i["outcome"] for i in world["dynamodb"].items] == ["rejected", "approved"]
@@ -325,4 +325,47 @@ def test_approve_latest_refuses_when_the_named_commit_is_not_the_newest():
 def test_approve_latest_must_name_a_commit_the_page_showed():
     status, body, world = call_latest(body=latest(newerShown=[]))
     assert (status, body["code"]) == (400, "bad-request")
+    assert world["approver"].decisions == []
+
+
+class Runs(Pipelines):
+    """The fixture's pipeline with other runs listed and queued at the stage entrance."""
+
+    def __init__(self, runs, inbound):
+        super().__init__()
+        self.runs, self.inbound = runs, inbound
+
+    def get_pipeline_state(self, name):
+        state = super().get_pipeline_state(name)
+        state["stageStates"][1]["inboundExecutions"] = [
+            {"pipelineExecutionId": i, "status": "InProgress"} for i in self.inbound
+        ]
+        return state
+
+    def list_pipeline_executions(self, pipelineName, maxResults):
+        return {"pipelineExecutionSummaries": self.runs}
+
+    def get_pipeline_execution(self, pipelineName, pipelineExecutionId):
+        (match,) = [e for e in self.runs if e["pipelineExecutionId"] == pipelineExecutionId]
+        return {"pipelineExecution": match}
+
+
+def test_approve_latest_refuses_a_later_run_of_an_older_commit():
+    # an older commit is started by hand after NEW was merged: it is the last run, not the newest code
+    older = "9" * 40
+    runs = [fx.execution("by-hand", older, "feat: older (#11)", 30, restart=True), *fx.EXECUTIONS[1:]]
+    body = latest(latest=older, newerShown=[fx.NEW, older])
+    status, body, world = call_latest(body=body, pipelines=Runs(runs, inbound=["by-hand"]))
+    assert (status, body["code"]) == (409, "changed")
+    assert world["approver"].decisions == []
+
+
+def test_approve_latest_refuses_a_newest_queued_behind_another_run():
+    # QUEUED mode: a middle commit's run entered the queue first and reaches the approval first
+    middle = "c" * 40
+    runs = [*fx.EXECUTIONS[:2], fx.execution("middle", middle, "fix: middle (#14)", 10), fx.EXECUTIONS[2]]
+    body = latest(newerShown=[fx.NEW, middle])
+    status, body, world = call_latest(body=body, pipelines=Runs(runs, inbound=["restart", "middle"]))
+    assert (status, body["code"]) == (409, "not-ready")
+    assert "queued behind another run" in body["error"]
     assert world["approver"].decisions == []

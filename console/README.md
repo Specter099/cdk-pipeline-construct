@@ -4,6 +4,31 @@ A phone-friendly web page over CodePipeline. It shows what is waiting for approv
 each approval is for, whether a newer commit is waiting behind it, what is live, and each
 pipeline's stages and history, with a link to every commit's PR.
 
+## What an approval shows
+
+Each waiting approval is shown as a **release**: every commit that approving would make live, from
+the live commit (not included) to the newest one, newest first, each with its PR. Main is
+cumulative, so the newest commit contains every PR below it. When four PRs merge while one waits,
+the card reads "Deploy 4 PRs?" and lists all four, including the ones whose own runs were
+superseded on the way.
+
+- **Deploy all** approves the newest commit: it closes the older run (its code ships in the newest
+  one, so nothing is dropped) and approves the newest once it reaches the approval. While the newest
+  is still in its checks, the choice is **Wait for it** instead: the console never approves a commit
+  whose checks have not passed.
+- **Deploy only up to #N first** ships the waiting commit and everything before it; the newer PRs
+  then need a second approval. Use it to ship a risky change on its own.
+- **Reject** stops that run only. Its code stays on main and ships with the next approval: to keep a
+  PR out, revert it on main.
+
+The list comes from the pipeline's own runs, so the console needs no GitHub access. Merges that
+change only paths the pipeline ignores (`ignore_paths`) start no run, so they are not listed, and
+the card says so. When the live commit is older than the 30 runs it reads, or nothing has deployed
+yet, the list starts at the waiting commit and the card says there may be more; the "All changes on
+GitHub" link is complete either way. With several approval stages, each compares against what its
+own stage last deployed. History marks each commit **live**, **live, in <commit>** (shipped
+inside a later one) or **in the waiting deploy**.
+
 You can **approve or reject** from the page for the pipelines listed in `approvable_pipelines` (`["*"]` means every pipeline, including ones made later);
 every other pipeline is shown read-only, with a link to the AWS console. It is not part of the
 `specter-pipeline` package: installing the construct does not pull it in.

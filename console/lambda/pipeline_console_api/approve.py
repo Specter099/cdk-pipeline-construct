@@ -219,14 +219,17 @@ def queued_latest(client, request: dict) -> str:
             return queued_id
     raise Refused(
         409, "not-ready",
-        f"{request['latest'][:7]} is still building, so it is not next in line yet. Wait for it, or skip the older one.",
+        f"{request['latest'][:7]} is still in its checks, so it is not next in line yet. Wait for them to pass.",
     )
 
 
 def approve_latest(client, request: dict, who: str, role_arn: str, sts, make_client, sleep, record) -> dict:
-    """Skip the waiting older run, then approve the newest once it reaches the approval."""
+    """Close the waiting older run, then approve the newest once it reaches the approval.
+
+    The newest commit contains the older one, so closing the older run drops none of its code.
+    """
     target = queued_latest(client, request)
-    skip = {**request, "decision": "Rejected", "comment": f"skipped for newer {request['latest'][:7]}"}
+    skip = {**request, "decision": "Rejected", "comment": f"folded into {request['latest'][:7]}"}
     token, commit = fresh_token(client, skip)
     skipped = decide(skip, token, commit, who, role_arn, sts, make_client)
     record(skip, "rejected", skipped)
@@ -250,8 +253,8 @@ def approve_latest(client, request: dict, who: str, role_arn: str, sts, make_cli
                     "decision": "Skipped",
                     "summary": skipped,
                     "pending": request["latest"][:7],
-                    "message": f"Skipped the older run. {request['latest'][:7]} is now next: "
-                    f"approve it when it shows as waiting.",
+                    "message": f"Closed the older run; its code ships in {request['latest'][:7]}, "
+                    f"which is now next: approve it when it shows as waiting.",
                 }
             sleep(2)
     summary = decide(approve, token, commit, who, role_arn, sts, make_client)

@@ -206,7 +206,7 @@ def test_a_pipeline_not_listed_as_approvable_refuses():
 
 def test_a_star_lets_the_console_approve_any_pipeline(monkeypatch):
     monkeypatch.setenv("APPROVABLE_PIPELINES", "*")
-    status, body, _ = call(body=request(pipeline="someone-elses"))
+    _status, body, _ = call(body=request(pipeline="someone-elses"))
     assert body.get("code") != "not-approvable"
 
 
@@ -286,7 +286,7 @@ def test_approve_latest_skips_the_old_run_then_approves_the_newest():
     assert body["decision"] == "Approved"
     first, second = world["approver"].decisions
     assert first["result"]["status"] == "Rejected"
-    assert first["result"]["summary"] == f"via pipeline-console by pat for {fx.OLD[:7]}: skipped for newer {fx.NEW[:7]}"
+    assert first["result"]["summary"] == f"via pipeline-console by pat for {fx.OLD[:7]}: folded into {fx.NEW[:7]}"
     assert second["result"]["status"] == "Approved"
     assert second["result"]["summary"] == f"via pipeline-console by pat for {fx.NEW[:7]}"
     assert [i["outcome"] for i in world["dynamodb"].items] == ["rejected", "approved"]

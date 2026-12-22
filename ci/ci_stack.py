@@ -5,6 +5,10 @@ same webhook path that consuming repos use: ``specter/<check>`` from ``CommitSta
 needs the GitHub App set up). CodeBuild posts its own status as well. Nothing here deploys anything,
 and the PR-check roles hold only CloudWatch Logs and the GitHub connection token.
 
+The repo has no pipeline, so the daily backup of its Git history (every branch and tag, see
+``specter_pipeline/backup.py``) runs from this stack too. Its role may only put objects under this
+repo's own prefix in the shared backup bucket.
+
 The ``ec2-smoke`` check doubles as the live test of EC2 compute: on the Amazon Linux 2023 standard
 6.0 image it must find Python 3.12 (selected through pyenv) and the pinned Node 22.
 """
@@ -12,13 +16,28 @@ The ``ec2-smoke`` check doubles as the live test of EC2 compute: on the Amazon L
 from __future__ import annotations
 
 import aws_cdk as cdk
+from aws_cdk import aws_sns as sns
 from constructs import Construct
 
-from specter_pipeline import CommitStatusReporter, Ec2, Gate, PullRequestChecks, Runtime
+from specter_pipeline import (
+    CommitStatusReporter,
+    Ec2,
+    Gate,
+    PullRequestChecks,
+    Runtime,
+    SourceBackup,
+)
+from specter_pipeline.backup import GitHistoryBackup
 from specter_pipeline.presets import PIP_AUDIT
 
 REPO = "Specter099/cdk-pipeline-construct"
 NAME_PREFIX = "cdk-pipeline-construct"
+
+#: The shared backup bucket (same account, versioned). Bundles go to pipeline-history/<REPO>/.
+HISTORY_BACKUP = SourceBackup(
+    bucket="github-repo-backup-1b114b0d7fd4",
+    history_schedule="cron(7 3 * * ? *)",  # 03:07 UTC daily (spread from other repos)
+)
 DEV_INSTALL = ["pip install -r requirements-dev.txt -c constraints-dev.txt"]
 LINT_INSTALL = "pip install ruff -c constraints-dev.txt"
 
@@ -58,7 +77,17 @@ CI_GATES = [
 
 
 class LibraryCiStack(cdk.Stack):
-    def __init__(self, scope: Construct, construct_id: str, *, connection_arn: str, **kwargs) -> None:
+    def __init__(
+        self,
+        scope: Construct,
+        construct_id: str,
+        *,
+        connection_arn: str,
+        alarm_topic_arn: str | None = None,
+        **kwargs,
+    ) -> None:
+        """``alarm_topic_arn``: an SNS topic told when the history backup fails. Its policy must let
+        ``events.amazonaws.com`` publish, as a pipeline's own notification topic does."""
         super().__init__(scope, construct_id, **kwargs)
         self.checks = PullRequestChecks(
             self,
@@ -79,4 +108,22 @@ class LibraryCiStack(cdk.Stack):
             repo=REPO,
             pipeline_name=None,
             pr_checks=self.checks.gate_by_project,
+        )
+        if alarm_topic_arn:
+            topic = sns.Topic.from_topic_arn(self, "AlarmTopic", alarm_topic_arn)
+        else:
+            topic = sns.Topic(self, "Alarms", enforce_ssl=True)
+            cdk.Annotations.of(self).add_warning_v2(
+                "specter-pipeline-ci:no-alarm-topic",
+                "nobody hears a failed history backup: pass -c alarm_topic_arn=<SNS topic>",
+            )
+        self.history_backup = GitHistoryBackup(
+            self,
+            "HistoryBackup",
+            repo=REPO,
+            branch="main",
+            connection_arn=connection_arn,
+            backup=HISTORY_BACKUP,
+            topic=topic,
+            name_prefix=NAME_PREFIX,
         )

@@ -860,6 +860,10 @@ Nothing is deployed by the checks, and their roles hold only logs and the connec
 * The checks are deployed from `main`. A PR that changes `ci/ci_stack.py` is still checked by the
   deployed projects until someone redeploys after the merge.
 
+The same stack backs up this repo's Git history every day (it has no pipeline to do it): the
+bundle goes to `pipeline-history/Specter099/cdk-pipeline-construct/` in the shared backup bucket.
+Pass `-c alarm_topic_arn=<SNS topic>` to hear about a failed backup; synth warns without it.
+
 Deploy it once, into a CDK-bootstrapped account (the commit-status function is an asset, so the
 stack needs the bootstrap bucket as well as the bootstrap roles):
 

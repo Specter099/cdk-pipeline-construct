@@ -2021,7 +2021,7 @@ def _commit_status_rules(template: Template, lid: str) -> list[dict]:
         for r in _find_resources(template, "AWS::Events::Rule").values()
         if r["Properties"].get("State", "ENABLED") == "ENABLED"
         and any(
-            t.get("Arn", {}).get("Fn::GetAtt", [None])[0] == lid
+            t.get("Arn") == {"Fn::GetAtt": [lid, "Arn"]}  # an imported target is a plain string
             for t in r["Properties"].get("Targets", [])
         )
     ]

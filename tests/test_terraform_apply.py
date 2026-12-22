@@ -347,6 +347,7 @@ def _output_only(tmp_path):
         ("create.json", True),
         ("delete.json", True),
         ("forget.json", True),
+        ("move.json", True),  # real plan of a `moved` block: a no-op the state must still record
         ("output_only", True),  # an output change is still a change
         ("not json", True),  # anything unreadable applies, as before
     ],
@@ -1205,6 +1206,7 @@ def _hash_and_summary_commands(root=ROOT):
         ("create.json", "infra: 1 to add, 0 to change, 0 to destroy (plan "),
         ("replace.json", "infra: 1 to add, 0 to change, 1 to destroy (plan "),
         ("forget.json", "infra: 0 to add, 0 to change, 0 to destroy, 1 to forget (plan "),
+        ("move.json", "infra: 0 to add, 0 to change, 0 to destroy, 1 to move (plan "),
     ],
 )
 def test_plan_records_the_hash_and_summary_it_exports(tmp_path, fixture, says):

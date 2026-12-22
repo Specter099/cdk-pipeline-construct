@@ -258,7 +258,7 @@ def backend_check(root: TerraformRoot) -> str:
 _SUMMARY = r"""
 import json, sys
 plan = json.load(open(sys.argv[1]))
-n = {"add": 0, "change": 0, "destroy": 0, "import": 0, "forget": 0}
+n = {"add": 0, "change": 0, "destroy": 0, "import": 0, "forget": 0, "move": 0}
 for rc in plan.get("resource_changes", []):
     change = rc.get("change", {})
     actions = change.get("actions", [])
@@ -267,8 +267,9 @@ for rc in plan.get("resource_changes", []):
     n["destroy"] += "delete" in actions
     n["forget"] += "forget" in actions
     n["import"] += bool(change.get("importing"))
+    n["move"] += bool(rc.get("previous_address"))
 parts = [f"{n[k]} to {k}" for k in ("add", "change", "destroy")]
-parts += [f"{n[k]} to {k}" for k in ("import", "forget") if n[k]]
+parts += [f"{n[k]} to {k}" for k in ("import", "forget", "move") if n[k]]
 what = ", ".join(parts) if any(n.values()) else "no changes"
 print(f"{sys.argv[2]}: {what} (plan {sys.argv[3][:12]})")
 """.strip()
@@ -318,8 +319,9 @@ def plan_commands(root: TerraformRoot) -> list[str]:
 
 
 #: Exit 0 only when the saved plan (JSON on stdin) changes nothing: every resource and output
-#: change is a no-op (or a data source read). Anything else, including JSON that does not parse,
-#: exits 1, so Deploy applies as before.
+#: change is a no-op (or a data source read), and nothing is imported or moved. A move (a ``moved``
+#: block) is a no-op with a ``previous_address``: only an apply records the new address in the state.
+#: Anything else, including JSON that does not parse, exits 1, so Deploy applies as before.
 _NOTHING_TO_APPLY = r"""
 import json, sys
 try:
@@ -332,7 +334,8 @@ resources = [set(rc.get("change", {}).get("actions", [])) for rc in plan.get("re
 outputs = [set(oc.get("actions", [])) for oc in (plan.get("output_changes") or {}).values()]
 quiet = all(a <= {"no-op", "read"} for a in resources) and all(a <= {"no-op"} for a in outputs)
 imports = any(rc.get("change", {}).get("importing") for rc in plan.get("resource_changes", []))
-sys.exit(0 if quiet and not imports else 1)
+moves = any(rc.get("previous_address") for rc in plan.get("resource_changes", []))
+sys.exit(0 if quiet and not imports and not moves else 1)
 """.strip()
 
 

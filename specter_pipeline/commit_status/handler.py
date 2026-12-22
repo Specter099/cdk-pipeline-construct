@@ -165,14 +165,27 @@ def _github_token() -> str:
     return token
 
 
+def rate_limited(error: urllib.error.HTTPError, detail: bytes) -> bool:
+    """GitHub answers a rate limit with 429, or with 403 like a refusal: then the headers (or, for
+    some secondary limits, only the message) tell the two apart."""
+    if error.code == 429:
+        return True
+    headers = error.headers or {}
+    return error.code == 403 and (
+        headers.get("retry-after") is not None
+        or headers.get("x-ratelimit-remaining") == "0"
+        or b"rate limit" in detail.lower()
+    )
+
+
 def github(method: str, path: str, body: dict | None = None) -> Any:
     try:
         return _request(method, path, _github_token(), body)
     except urllib.error.HTTPError as e:
-        # 4xx will not get better on retry (no access, bad request): log and drop. 5xx: raise,
-        # so Lambda's async retry tries again.
+        # 4xx will not get better on retry (no access, bad request): log and drop. 5xx and rate
+        # limits: raise, so Lambda's async retry tries again (twice, after 1 and 2 more minutes).
         detail = e.read()[:300]
-        if 400 <= e.code < 500:
+        if 400 <= e.code < 500 and not rate_limited(e, detail):
             LOG.error("GitHub %s %s: %s %s", method, path, e.code, detail)
             return None
         raise

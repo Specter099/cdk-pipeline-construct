@@ -534,6 +534,39 @@ def test_an_app_not_installed_on_the_repo_is_not_set_up(app, monkeypatch):
         h._github_token()
 
 
+@pytest.mark.parametrize(
+    "code,headers,body,retried",
+    [
+        (429, {}, b"", True),
+        (403, {"Retry-After": "60"}, b"", True),
+        (403, {"X-RateLimit-Remaining": "0"}, b"", True),
+        (403, {}, b"You have exceeded a secondary rate limit.", True),
+        (500, {}, b"", True),
+        (403, {"X-RateLimit-Remaining": "4999"}, b"Resource not accessible by integration", False),
+        (422, {}, b"Validation Failed", False),
+    ],
+)
+def test_a_rate_limit_is_retried_and_a_refusal_is_dropped(app, monkeypatch, code, headers, body, retried):
+    import email.message
+    import io
+    import urllib.error
+
+    message = email.message.Message()  # what urllib gives: header names in any case
+    for name, value in headers.items():
+        message[name] = value
+
+    def request(method, path, auth, body_=None):
+        raise urllib.error.HTTPError(path, code, "x", message, io.BytesIO(body))
+
+    monkeypatch.setattr(h, "_github_token", lambda: "t")
+    monkeypatch.setattr(h, "_request", request)
+    if retried:
+        with pytest.raises(urllib.error.HTTPError):
+            h.github("POST", "/x", {})
+    else:
+        assert h.github("POST", "/x", {}) is None
+
+
 def test_the_setup_script_wraps_the_key_the_way_kms_unwraps_it():
     """RSA_AES_KEY_WRAP_SHA_256: RSA-OAEP(SHA-256) of an AES key, then AES-KWP of the PKCS#8 key."""
     pytest.importorskip("cryptography")

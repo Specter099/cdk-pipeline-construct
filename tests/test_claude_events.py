@@ -239,6 +239,41 @@ def test_failure_is_sent_with_cause_commit_and_masked_log(aws):
     assert "https://console.example.com/#pipeline/demo-pipeline" in text
 
 
+@pytest.mark.parametrize(
+    "line,masked",
+    [
+        ("password=hunter2 next", "password=**** next"),
+        ("AWS_SECRET_ACCESS_KEY: hunter2", "AWS_SECRET_ACCESS_KEY: ****"),
+        ('{"password": "hunter2", "user": "bob"}', '{"password": ****, "user": "bob"}'),
+        ('{"SecretAccessKey":"hunter2","Region":"x"}', '{"SecretAccessKey":****,"Region":"x"}'),
+        ('"{\\"token\\": \\"hunter2\\", \\"a\\": 1}"', '"{\\"token\\": ****, \\"a\\": 1}"'),
+        ('{"password": "say \\"hunter2\\" now", "a": 1}', '{"password": ****, "a": 1}'),
+        ('password="cut off hunter2', "password=****"),
+        ("{'token': 'hunter2'}", "{'token': ****}"),
+        ("x-api-key: hunter2", "x-api-key: ****"),
+        ("Authorization: Bearer hunter2.hunter2", "Authorization: Bearer ****"),
+        ('{"Authorization": "Basic hunter2="}', '{"Authorization": "Basic ****"}'),
+        ("postgres://bob:hunter2@db:5432/x", "postgres://bob:****@db:5432/x"),
+        ("private_key: -----BEGIN RSA PRIVATE KEY-----\nhunter2\n-----END RSA PRIVATE KEY-----", "private_key: ****"),
+    ],
+)
+def test_credentials_are_masked_and_the_rest_of_the_line_kept(line, masked):
+    assert h.redact(line) == masked
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "not authorized to perform: secretsmanager:GetSecretValue on resource: arn:aws:secretsmanager:us-east-1:1:x",
+        "GET http://localhost:8080/path 200",
+        "2 tokens expected, got 1 at tests/test_password.py:12",
+        "git@github.com:Specter099/demo.git",
+    ],
+)
+def test_ordinary_log_lines_are_not_masked(line):
+    assert h.redact(line) == line
+
+
 def test_same_event_twice_sends_once(aws):
     h.handler(execution_event("FAILED"))
     h.handler(execution_event("FAILED"))

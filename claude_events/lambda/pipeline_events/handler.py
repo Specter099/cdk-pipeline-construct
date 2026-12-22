@@ -59,12 +59,23 @@ DAY = 86_400
 
 #: Things that look like credentials, masked in log tails before they leave the account.
 SECRETS = [
+    # First: "private_key: -----BEGIN ..." must lose the whole key, not just the word after the colon.
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL),
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"sk-ant-[A-Za-z0-9_\-]{10,}"),
     re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
-    re.compile(r"(?i)(aws_secret_access_key|secret|password|token)(\s*[=:]\s*)\S+"),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL),
+    # name = value, also as JSON, escaped JSON or a header: "password": "x", x-api-key: x. The value
+    # is a whole quoted string, else (no closing quote) the rest of the line, else one word.
+    re.compile(
+        r"(?i)((?:secret(?:[_-]?access)?(?:[_-]?key|[_-]?string)?|password|passwd|token"
+        r"|(?:api|private)[_-]?key)\\*[\"']?)(\s*[=:]\s*)"
+        r"(?:(?P<q>\\*[\"']).*?(?<!\\)(?P=q)|\\*[\"'].*|\S+)"
+    ),
+    re.compile(r"(?i)(\bbearer)(\s+)[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"(?i)(\bauthorization\\*[\"']?\s*[=:]\s*\\*[\"']?(?:basic|token|digest))(\s+)[^\s\"'\\]+"),
+    # the password in a URL: scheme://user:password@host
+    re.compile(r"(://[^\s/:@]{0,256})(:)[^\s/]+(?=@)"),
 ]
 
 _clients: dict[str, Any] = {}

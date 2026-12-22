@@ -8,3 +8,16 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # aws-cdk-lib and jsii pin these, so a bump of one alone cannot be installed. They move with
+    # aws-cdk-lib: raise them together in constraints-dev.txt.
+    ignore:
+      - dependency-name: aws-cdk.asset-awscli-v1
+      - dependency-name: aws-cdk.asset-node-proxy-agent-v6
+      - dependency-name: aws-cdk.cloud-assembly-schema
+      - dependency-name: aws-cdk-asset-awscli-v1
+      - dependency-name: aws-cdk-asset-node-proxy-agent-v6
+      - dependency-name: aws-cdk-cloud-assembly-schema
+      - dependency-name: typeguard
+    groups:
+      dev-tools:
+        patterns: ["pytest*", "ruff", "execnet"]

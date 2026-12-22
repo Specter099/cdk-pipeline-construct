@@ -441,8 +441,8 @@ Deploy: Approve -> Deploy-main (EC2: terraform apply tfplan) -> post-deploy step
   read. Plan writes them to the plan bucket (private, SSE-S3, retained, TLS only) under
   `<name>/<sha256>/`; only that root's plan check and Deploy may read them, each by the hash Plan
   exported through CodePipeline, which must be exactly 64 hex characters before it becomes part of
-  a key. Saved plans expire one day after the longest an approval can wait (`approval_timeout`,
-  default 48 hours, so 3 days). The artifact keeps `tfplan.txt`, Terraform's redacted rendering.
+  a key. Saved plans expire a day after two approval waits (`approval_timeout`, default 48
+  hours, so 5 days): a run can wait behind another run's approval before its own. The artifact keeps `tfplan.txt`, Terraform's redacted rendering.
   The contract (`assert_plan_bucket`, `assert_applies_plan`) checks all of this, and that no other
   role in the template can read, write, delete or reconfigure saved plans. As before, keep secrets
   out of Terraform variables where you can.
@@ -818,7 +818,8 @@ alarm costs $0.10 a month.
 * The approval carries the commit ID and message, and its review link opens that commit on GitHub.
   Check them before approving: an older execution can be waiting ahead of a newer one.
 * An unanswered approval expires after 48 hours, which fails the execution. Change it with
-  `approval_timeout=cdk.Duration.hours(...)` (5 to 86400 minutes).
+  `approval_timeout=cdk.Duration.hours(...)` (5 to 86400 minutes). The pipeline's files are kept for
+  30 days, or for two such waits plus a day if that is longer.
 * `notification_emails` subscribes addresses to the pipeline's own topic. Without it, and with no
   other subscription in the stack, synth warns that alerts reach nobody. To share one topic across
   pipelines, pass `notification_topic=` instead. For an imported topic (`Topic.from_topic_arn`) CDK

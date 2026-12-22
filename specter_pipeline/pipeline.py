@@ -126,8 +126,15 @@ _MAX_PURPOSE_LEN = 63 - len("-an") - 1 - 14 - 1 - 12
 
 
 def plan_retention_days(approval_minutes: int) -> int:
-    """Days a saved plan is kept: past the longest an approval can wait for it, plus a day."""
-    return -(-approval_minutes // 1440) + 1
+    """Days a saved plan is kept: two approval waits, plus a day. A run can wait behind another
+    run's approval before its own approval starts."""
+    return -(-2 * approval_minutes // 1440) + 1
+
+
+def artifact_retention_days(approval_minutes: int) -> int:
+    """Days the pipeline's files are kept: 30, or longer when an approval can wait longer. The
+    deploy reads them after the approval."""
+    return max(30, plan_retention_days(approval_minutes))
 
 
 def artifact_bucket_purpose(name: str) -> str:
@@ -391,7 +398,7 @@ class StandardPipeline(Construct):
             versioned=True,
             lifecycle_rules=[
                 s3.LifecycleRule(
-                    expiration=cdk.Duration.days(30),
+                    expiration=cdk.Duration.days(artifact_retention_days(approval_minutes)),
                     noncurrent_version_expiration=cdk.Duration.days(7),
                 )
             ],

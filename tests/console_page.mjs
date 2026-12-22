@@ -1,0 +1,98 @@
+// Runs the console's real page script against a small stand-in for the browser, and prints what the
+// approval card shows. Used by test_console_page.py: `node console_page.mjs <web dir>`, with
+// {view, config, open, steps, type} as JSON on stdin.
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+class Element {
+  constructor(tag) {
+    Object.assign(this, { tag, attributes: {}, children: [], listeners: {}, hidden: false, className: "", value: "" });
+    this.classList = { toggle() {}, remove() {} };
+  }
+  setAttribute(key, value) {
+    this.attributes[key] = value;
+    if (key === "class") this.className = value;
+  }
+  append(...nodes) { this.children.push(...nodes.map((n) => (n instanceof Element ? n : String(n)))); }
+  replaceChildren(...nodes) { this.children = nodes; }
+  addEventListener(type, handler) { (this.listeners[type] ||= []).push(handler); }
+  async fire(type) { for (const handler of this.listeners[type] || []) await handler({ target: this }); }
+  get open() { return "open" in this.attributes; }
+  set open(on) { on ? (this.attributes.open = "") : delete this.attributes.open; }
+  set textContent(text) { this.children = [text]; }
+  get textContent() { return this.children.map((c) => (typeof c === "string" ? c : c.textContent)).join(""); }
+}
+
+const input = JSON.parse(readFileSync(0, "utf8"));
+const byId = {};
+const posts = [];
+const stored = { pkce: JSON.stringify({ verifier: "v", state: "s", hash: "" }) }; // back from the sign-in page
+let poll; // the page's next refresh
+Object.assign(globalThis, {
+  document: {
+    hidden: false, body: new Element("body"), createElement: (tag) => new Element(tag),
+    getElementById: (id) => (byId[id] ||= new Element("div")), addEventListener() {},
+  },
+  location: { origin: "https://console.test", search: "?code=c&state=s", hash: "" },
+  history: { replaceState() {} },
+  sessionStorage: { getItem: (k) => stored[k] ?? null, setItem: (k, v) => (stored[k] = v), removeItem: (k) => delete stored[k] },
+  addEventListener() {}, scrollTo() {}, setInterval() {}, clearTimeout() {},
+  setTimeout: (run) => { poll = run; },
+  fetch: async (url, options = {}) => {
+    const reply = (data) => ({ ok: true, status: 200, json: async () => data });
+    if (url === "config.json") return reply({ region: "us-east-1", authDomain: "auth.test", pollSeconds: 30, staleSeconds: 90, ...input.config });
+    if (url.endsWith("/oauth2/token")) return reply({ access_token: "t" });
+    if (url === "/api/approve") {
+      posts.push(JSON.parse(options.body));
+      return reply({ decision: posts.at(-1).decision });
+    }
+    return reply({ asOf: "2026-12-03T15:00:00+00:00", pipelines: [input.view] });
+  },
+});
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+async function idle() { for (let i = 0; i < 20; i += 1) await settle(); }
+
+function* walk(node, folded = false) {
+  if (typeof node === "string" || node.hidden) return;
+  yield [node, folded];
+  const closed = node.tag === "details" && !node.open;
+  for (const child of node.children) yield* walk(child, folded || (closed && child.tag !== "summary"));
+}
+// the text in view, or everything including what is folded away
+function text(node, all) {
+  if (typeof node === "string") return node;
+  if (node.hidden) return "";
+  const shown = node.tag === "details" && !node.open && !all ? node.children.filter((c) => c.tag === "summary") : node.children;
+  return shown.map((c) => text(c, all)).join(["span", "code", "strong", "a"].includes(node.tag) ? "" : " ");
+}
+const card = () => [...walk(byId.main)].map(([n]) => n).find((n) => n.className === "card approval");
+const all = (tag) => [...walk(card())].filter(([n]) => n.tag === tag);
+
+await import(pathToFileURL(`${process.argv[2]}/app.js`));
+await idle();
+for (const label of input.open || []) {
+  const [node] = all("details").find(([n]) => text(n.children[0], true).startsWith(label));
+  node.open = true;
+  await node.fire("toggle");
+}
+if (input.refresh) {
+  await poll();
+  await idle();
+}
+for (const label of input.steps || []) {
+  for (const [field] of all("input")) field.value = input.type || "";
+  const found = all("button").find(([n, folded]) => !folded && n.textContent === label);
+  if (!found) throw new Error(`no button in view: ${label}`);
+  await found[0].fire("click");
+  await idle();
+}
+const clean = (s) => s.replace(/\s+/g, " ").trim();
+console.log(JSON.stringify({
+  ask: card() && clean(text([...walk(card())].find(([n]) => n.className === "ask")[0], true)),
+  shown: clean(text(card())),
+  everything: clean(text(card(), true)),
+  folds: all("details").filter(([n]) => n.className === "fold").map(([n]) => ({ label: n.children[0].textContent, open: n.open, text: clean(text(n, true)) })),
+  buttons: all("button").map(([n, folded]) => ({ label: n.textContent, recommended: n.className.includes("big"), folded })),
+  posts,
+}));

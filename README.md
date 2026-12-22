@@ -859,8 +859,8 @@ Nothing is deployed by the checks, and their roles hold only logs and the connec
 * The checks are deployed from `main`. A PR that changes `ci/ci_stack.py` is still checked by the
   deployed projects until someone redeploys after the merge.
 
-Deploy it once, into a CDK-bootstrapped account (the stack has no assets, but CloudFormation
-deploys it through the bootstrap roles):
+Deploy it once, into a CDK-bootstrapped account (the commit-status function is an asset, so the
+stack needs the bootstrap bucket as well as the bootstrap roles):
 
 ```bash
 cdk -a "python3 ci_app.py" deploy -c connection_arn=<the SpecterGitHubConnection ARN>

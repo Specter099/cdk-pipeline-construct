@@ -1,9 +1,12 @@
 """Commit statuses: the reporter's resources, and the handler's state machine against a fake GitHub."""
 
+import email.message
+import io
 import json
 import re
 import sys
 import types
+import urllib.error
 
 import pytest
 from aws_cdk.assertions import Template
@@ -86,6 +89,10 @@ def test_reporter_reads_only_its_pipeline_its_builds_and_signs_with_the_app_key(
         "codepipeline:GetPipelineExecution",
         "codepipeline:ListActionExecutions",
         "codebuild:BatchGetBuilds",
+        # CDK's grant to send to the dead-letter queue
+        "sqs:SendMessage",
+        "sqs:GetQueueAttributes",
+        "sqs:GetQueueUrl",
     }
     text = json.dumps(statements)
     assert ":000000000000:demo-pipeline\"" in text
@@ -384,10 +391,137 @@ def test_an_older_run_ending_does_not_hide_a_newer_run_of_the_same_commit(gh):
     assert gh.description("specter/pipeline").endswith("[run 99999999]")
 
 
-def test_a_new_run_replaces_an_old_result(gh):
-    h.handler(pipeline_event("SUCCEEDED", RUN))
+def test_a_new_run_replaces_an_old_failure(gh):
+    h.handler(pipeline_event("FAILED", RUN))
     h.handler(pipeline_event("STARTED", RUN2))
     assert gh.state()["specter/pipeline"] == "pending"
+
+
+STAGES = ("Source", "Build", "UpdatePipeline", "Gates", "Deploy")
+DEPLOYED = {"specter/pipeline": "success"} | {f"specter/pipeline/{s}": "success" for s in STAGES}
+APPROVAL = ("Deploy", "Approve-Deploy")
+
+
+def _until_approval(gh, run):
+    """The run's events up to its approval, and its actions so far."""
+    h.handler(pipeline_event("STARTED", run))
+    for stage in STAGES[:-1]:
+        h.handler(stage_event(stage, "STARTED", run))
+        h.handler(stage_event(stage, "SUCCEEDED", run))
+        gh.pipeline.actions[run].append(action(stage, stage, "Succeeded"))
+    h.handler(stage_event("Deploy", "STARTED", run))
+    h.handler(approval_event("STARTED", run))
+    gh.pipeline.actions[run].append(action(*APPROVAL, "InProgress", "Approval"))
+
+
+def _deploy(gh, run):
+    _until_approval(gh, run)
+    gh.pipeline.actions[run][-1]["status"] = "Succeeded"
+    h.handler(approval_event("SUCCEEDED", run))
+    gh.pipeline.actions[run].append(action("Deploy", "Deploy-app", "Succeeded"))
+    h.handler(stage_event("Deploy", "SUCCEEDED", run))
+    h.handler(pipeline_event("SUCCEEDED", run))
+
+
+def test_a_deployed_commit_stays_deployed_when_its_second_run_is_rejected(gh):
+    """Seen live (tesla-site bc8a7eb): self-mutation started a second run, the first deployed, the
+    second was rejected at approval, and the live commit said "failure"."""
+    h.handler(pipeline_event("STARTED", RUN))
+    h.handler(stage_event("Gates", "STARTED", RUN))
+    h.handler(pipeline_event("STARTED", RUN2))
+    _deploy(gh, RUN)
+    assert gh.state() == DEPLOYED
+    posted = len(gh.posts)
+    h.handler(stage_event("Deploy", "STARTED", RUN2))
+    h.handler(approval_event("STARTED", RUN2))
+    assert gh.state() == DEPLOYED  # not "Waiting for approval"
+    gh.pipeline.actions[RUN2] = [action("Gates", "g", "Succeeded"), action(*APPROVAL, "Failed", "Approval")]
+    h.handler(approval_event("FAILED", RUN2))
+    h.handler(stage_event("Deploy", "FAILED", RUN2))
+    h.handler(pipeline_event("FAILED", RUN2))
+    assert gh.state() == DEPLOYED
+    assert len(gh.posts) == posted
+
+
+@pytest.mark.parametrize("end", ["SUPERSEDED", "STOPPED", "CANCELED", "FAILED"])
+def test_a_deploy_replaces_what_the_other_run_said_meanwhile(gh, end):
+    """The second run was in Gates when the first one deployed; how it ends does not matter."""
+    _until_approval(gh, RUN)
+    h.handler(pipeline_event("STARTED", RUN2))
+    h.handler(stage_event("Gates", "STARTED", RUN2))
+    assert gh.state()["specter/pipeline/Gates"] == "pending"
+    gh.pipeline.actions[RUN].append(action("Deploy", "Deploy-app", "Succeeded"))
+    h.handler(stage_event("Deploy", "SUCCEEDED", RUN))
+    h.handler(pipeline_event("SUCCEEDED", RUN))
+    assert gh.state() == DEPLOYED
+    gh.pipeline.actions[RUN2] = [action("Gates", "unit", "Failed")]
+    h.handler(stage_event("Gates", "FAILED", RUN2))
+    h.handler(pipeline_event(end, RUN2))
+    assert gh.state() == DEPLOYED
+
+
+def test_a_second_run_that_breaks_the_deploy_says_so(gh):
+    _deploy(gh, RUN)
+    gh.pipeline.actions[RUN2] = [action("Deploy", "Deploy-app", "Failed", errorDetails={"message": "boom"})]
+    h.handler(stage_event("Deploy", "FAILED", RUN2))
+    h.handler(pipeline_event("FAILED", RUN2))
+    assert gh.state()["specter/pipeline"] == gh.state()["specter/pipeline/Deploy"] == "failure"
+    h.handler(stage_event("Deploy", "RESUMED", RUN2))
+    assert gh.state()["specter/pipeline/Deploy"] == "pending"
+    h.handler(stage_event("Deploy", "SUCCEEDED", RUN2))
+    h.handler(pipeline_event("SUCCEEDED", RUN2))
+    assert gh.state() == DEPLOYED
+
+
+def test_a_deploy_stopped_halfway_is_not_hidden_by_a_later_run(gh):
+    _deploy(gh, RUN)
+    gh.pipeline.actions[RUN2] = [action("Deploy", "Deploy-app", "Abandoned")]
+    h.handler(pipeline_event("STOPPED", RUN2))
+    assert gh.state()["specter/pipeline"] == "error"
+    third = "33333333-2222-3333-4444-555555555555"
+    gh.pipeline.revisions[third], gh.pipeline.actions[third] = SHA, []
+    h.handler(pipeline_event("STARTED", third))
+    assert gh.state()["specter/pipeline"] == "pending"
+
+
+def test_a_pending_that_raced_the_deploy_is_undone(gh):
+    """The second run's event read the statuses just before the first run's success was posted."""
+    _deploy(gh, RUN)
+    for context in ("specter/pipeline", "specter/pipeline/Deploy"):
+        gh.statuses[SHA].insert(
+            0, {"context": context, "state": "pending", "description": h.describe("Running", RUN2)}
+        )
+    h.handler(pipeline_event("SUPERSEDED", RUN2))
+    assert gh.state() == DEPLOYED
+    assert gh.description("specter/pipeline").endswith("[run 11111111]")
+
+
+def test_a_stage_only_the_second_run_has_does_not_stay_pending(gh):
+    h.handler(stage_event("Assets", "STARTED", RUN2))
+    _deploy(gh, RUN)
+    h.handler(pipeline_event("SUPERSEDED", RUN2))
+    assert gh.state() == DEPLOYED | {"specter/pipeline/Assets": "error"}
+
+
+def test_a_failed_run_does_not_hide_one_that_goes_on(gh):
+    h.handler(pipeline_event("STARTED", RUN))
+    h.handler(pipeline_event("STARTED", RUN2))
+    h.handler(pipeline_event("FAILED", RUN))
+    assert gh.state()["specter/pipeline"] == "pending"
+    h.handler(stage_event("Gates", "STARTED", RUN))  # late
+    h.handler(pipeline_event("FAILED", RUN2))
+    assert gh.state()["specter/pipeline"] == "failure"
+
+
+def test_an_event_that_arrives_after_its_run_ended_posts_no_pending(gh, monkeypatch):
+    ended = {"artifactRevisions": [{"revisionId": SHA}], "status": "Stopped"}
+    monkeypatch.setattr(h, "execution", lambda *_: ended)
+    h.handler(pipeline_event("STARTED"))
+    h.handler(stage_event("Gates", "STARTED"))
+    h.handler(approval_event("STARTED"))
+    assert gh.posts == []
+    h.handler(stage_event("Gates", "SUCCEEDED"))
+    assert gh.state() == {"specter/pipeline/Gates": "success"}
 
 
 def test_an_execution_without_a_commit_is_skipped(gh):
@@ -565,6 +699,68 @@ def test_a_rate_limit_is_retried_and_a_refusal_is_dropped(app, monkeypatch, code
             h.github("POST", "/x", {})
     else:
         assert h.github("POST", "/x", {}) is None
+
+
+# --- when GitHub does not take the request ------------------------------------------------------
+
+
+class FlakyGitHub:
+    """The API behind ``_request``: answers with these errors, one per status or commit call, then
+    normally. Hands out a new token (ghs_1, ghs_2, ...) each time one is asked for."""
+
+    def __init__(self, *errors):
+        self.errors, self.tokens, self.used = list(errors), 0, []
+
+    def __call__(self, method, path, auth, body=None):
+        if path.endswith("/installation"):
+            return {"id": 7}
+        if path.endswith("/access_tokens"):
+            self.tokens += 1
+            return {"token": f"ghs_{self.tokens}"}
+        self.used.append(auth)
+        if self.errors:
+            code, headers, text = self.errors.pop(0)
+            message = email.message.Message()
+            for key, value in headers.items():
+                message[key] = value
+            raise urllib.error.HTTPError(path, code, "x", message, io.BytesIO(text))
+        return {"ok": True}
+
+
+def test_an_expired_token_is_replaced_and_the_request_sent_again(app, monkeypatch):
+    fake = FlakyGitHub((401, {}, b"Bad credentials"))
+    monkeypatch.setattr(h, "_request", fake)
+    assert h.github("POST", "/x", {}) == {"ok": True}
+    assert fake.used == ["ghs_1", "ghs_2"]
+
+
+def test_a_token_refused_twice_is_retried_later_and_not_kept(app, monkeypatch):
+    monkeypatch.setattr(h, "_request", FlakyGitHub((401, {}, b"no"), (401, {}, b"no")))
+    with pytest.raises(urllib.error.HTTPError, match="401"):
+        h.github("POST", "/x", {})
+    assert h._token is None
+
+
+def test_an_event_run_again_after_a_rate_limit_posts_what_was_missing_once(gh, monkeypatch):
+    """The run's result was posted, then GitHub limited the stage's. Lambda runs the event again."""
+    h.handler(pipeline_event("STARTED"))
+    h.handler(stage_event("Gates", "STARTED"))
+    gh.pipeline.actions[RUN] = [action("Gates", "unit", "Failed")]
+    posted = len(gh.posts)
+
+    def limited(method, path, body=None):
+        if method == "POST" and body["context"] == "specter/pipeline/Gates":
+            raise urllib.error.HTTPError(path, 429, "x", {}, None)
+        return gh(method, path, body)
+
+    monkeypatch.setattr(h, "github", limited)
+    with pytest.raises(urllib.error.HTTPError):
+        h.handler(pipeline_event("FAILED"))
+    assert gh.state()["specter/pipeline/Gates"] == "pending"
+    monkeypatch.setattr(h, "github", gh)
+    h.handler(pipeline_event("FAILED"))
+    assert gh.state() == {"specter/pipeline": "failure", "specter/pipeline/Gates": "failure"}
+    assert [b["context"] for _, b in gh.posts[posted:]] == ["specter/pipeline", "specter/pipeline/Gates"]
 
 
 def test_the_setup_script_wraps_the_key_the_way_kms_unwraps_it():

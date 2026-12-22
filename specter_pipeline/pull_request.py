@@ -34,8 +34,9 @@ from aws_cdk import aws_codebuild as codebuild
 from aws_cdk import aws_iam as iam
 from constructs import Construct
 
-from .compute import Ec2, build_environment, build_timeout
+from .compute import Ec2, build_environment, build_timeout, project_prefix
 from .gate import BASE_ENV, Gate
+from .retention import expire_build_logs
 from .runtimes import (
     DEFAULT_NODE_VERSION,
     DEFAULT_TERRAFORM_VERSION,
@@ -70,6 +71,7 @@ class PullRequestChecks(Construct):
         owner, _, repo_name = repo.partition("/")
         if not owner or not repo_name:
             raise ValueError(f"repo must be 'owner/name', got {repo!r}")
+        name_prefix = project_prefix(name_prefix)
 
         self.projects: Mapping[str, codebuild.Project] = {}
         projects: dict[str, codebuild.Project] = {}
@@ -200,3 +202,4 @@ class PullRequestChecks(Construct):
             projects[gate.name] = project
 
         self.projects = projects
+        expire_build_logs(self)

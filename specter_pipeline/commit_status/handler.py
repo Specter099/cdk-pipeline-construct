@@ -15,8 +15,15 @@ Every status this function leaves pending ends in success, failure or error:
   unless the run was retried (RESUMED).
 * When an execution ends (also when it is superseded, stopped or cancelled), every stage status
   of that run still pending is resolved from what its actions actually did.
-* An older run that ends without finishing does not overwrite the pending status of a newer run
-  of the same commit (self-mutation restarts the execution on the same commit).
+* One commit can have several runs (self-mutation restarts the execution on the same commit, and
+  both can go on). A run that ends without succeeding leaves another run's pending alone.
+* Once a run has deployed the commit, its success stays: another run of that commit that waits, is
+  superseded, is rejected at approval or fails before it deploys anything changes nothing that is
+  live. Only a run that had started deploying replaces the success with its own bad end.
+* A request GitHub did not take now but may take later (rate limit, 5xx) raises, so Lambda runs the
+  event again after one and two more minutes. If it still fails, the event goes to the dead-letter
+  queue, whose alarm says so (``dead_letters.py``). Running an event twice is safe: a status that
+  already says this is not posted again.
 
 Each description ends with ``[run <id>]`` (the first 8 characters of the execution or build id):
 that tag is how a later event knows which run a status belongs to.
@@ -66,6 +73,11 @@ UNFINISHED = {
     "STOPPED": "Stopped",
     "CANCELED": "Cancelled",
 }
+
+#: How CodePipeline's API names those (GetPipelineExecution).
+RUN_OVER = {"Succeeded", "Failed", "Cancelled", "Stopped", "Superseded"}
+#: The stages before anything deploys: a run that ends in one of them left what is live alone.
+BEFORE_DEPLOY = {"Source", "Build", "UpdatePipeline", "Assets", "Gates"}
 
 _clients: dict[str, Any] = {}
 #: The installation token and when to stop using it (epoch seconds).
@@ -179,20 +191,41 @@ def rate_limited(error: urllib.error.HTTPError, detail: bytes) -> bool:
 
 
 def github(method: str, path: str, body: dict | None = None) -> Any:
+    global _token
     try:
         return _request(method, path, _github_token(), body)
     except urllib.error.HTTPError as e:
-        # 4xx will not get better on retry (no access, bad request): log and drop. 5xx and rate
-        # limits: raise, so Lambda's async retry tries again (twice, after 1 and 2 more minutes).
-        detail = e.read()[:300]
-        if 400 <= e.code < 500 and not rate_limited(e, detail):
-            LOG.error("GitHub %s %s: %s %s", method, path, e.code, detail)
-            return None
-        raise
+        if e.code != 401:
+            return _refused(method, path, e)
+    # The token expired or was revoked (the app was reinstalled, its permissions changed). Never
+    # keep it: every later event would fail with it too.
+    LOG.warning("GitHub %s %s: 401, trying again with a new token", method, path)
+    _token = None
+    try:
+        return _request(method, path, _github_token(), body)
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            _token = None
+            raise
+        return _refused(method, path, e)
+
+
+def _refused(method: str, path: str, e: urllib.error.HTTPError) -> None:
+    """4xx will not get better on retry (no access, bad request): log and drop. 5xx and rate
+    limits: raise, so Lambda's async retry tries again (twice, after 1 and 2 more minutes)."""
+    detail = e.read()[:300]
+    if 400 <= e.code < 500 and not rate_limited(e, detail):
+        LOG.error("GitHub %s %s: %s %s", method, path, e.code, detail)
+        return
+    raise e
 
 
 def run_tag(run_id: str) -> str:
     return f"[run {run_id[:8]}]"
+
+
+def of_run(status: dict, run_id: str) -> bool:
+    return run_tag(run_id) in (status.get("description") or "")
 
 
 def describe(text: str, run_id: str) -> str:
@@ -209,17 +242,39 @@ class Commit:
 
     def __init__(self, repo: str, sha: str) -> None:
         self.repo, self.sha = repo, sha
-        self._latest: dict[str, dict] | None = None
+        self._history: list[dict] | None = None
+
+    def history(self) -> list[dict]:
+        """Every status of the commit, newest first (as GitHub lists them)."""
+        if self._history is None:
+            found: list[dict] = []
+            for page in range(1, 11):  # GitHub keeps at most 1000 per context
+                path = f"/repos/{self.repo}/commits/{self.sha}/statuses?per_page=100&page={page}"
+                statuses = github("GET", path) or []
+                found.extend(statuses)
+                if len(statuses) < 100:
+                    break
+            self._history = found
+        return self._history
 
     def latest(self) -> dict[str, dict]:
-        """The newest status of each context (GitHub lists newest first)."""
-        if self._latest is None:
-            found: dict[str, dict] = {}
-            statuses = github("GET", f"/repos/{self.repo}/commits/{self.sha}/statuses?per_page=100")
-            for status in statuses or []:
-                found.setdefault(status["context"], status)
-            self._latest = found
-        return self._latest
+        """The status each context shows: its newest."""
+        found: dict[str, dict] = {}
+        for status in self.history():
+            found.setdefault(status["context"], status)
+        return found
+
+    def last_success(self, context: str) -> dict | None:
+        return next(
+            (s for s in self.history() if s["context"] == context and s["state"] == SUCCESS), None
+        )
+
+    def deployed_by_another(self, run_id: str) -> bool:
+        """Whether another run deployed this commit, and no run has broken off a deploy of it since."""
+        for status in self.history():
+            if status["context"] == RUN and status["state"] in FINAL:
+                return status["state"] == SUCCESS and not of_run(status, run_id)
+        return False
 
     def post(
         self,
@@ -234,31 +289,47 @@ class Commit:
     ) -> bool:
         """``first``: only the run's first status for this context (a stage's STARTED, which can
         arrive after the approval action's more telling "Waiting for approval")."""
-        current = self.latest().get(context)
-        if current is not None:
-            same_run = run_tag(run_id) in (current.get("description") or "")
-            if first and same_run:
-                LOG.info("%s: this run already reported %s", context, current["state"])
+        shown = self.latest().get(context)
+        # This run's own newest status, also when another run's covers it.
+        own = next((s for s in self.history() if s["context"] == context and of_run(s, run_id)), None)
+        if own is not None:
+            if first:
+                LOG.info("%s: this run already reported %s", context, own["state"])
                 return False
-            if same_run and current["state"] == state and current.get("description") == describe(
-                description, run_id
-            ):
-                return False  # already says this
-            if same_run and current["state"] in FINAL and state == PENDING and not resumed:
-                LOG.info("%s: keep final %s over a late pending", context, current["state"])
+            if own["state"] in FINAL and state == PENDING and not resumed:
+                LOG.info("%s: keep final %s over a late pending", context, own["state"])
                 return False
-            if not same_run and current["state"] == PENDING and state == ERROR:
-                LOG.info("%s: an older run ended; keep the newer run's pending", context)
+        if shown is not None:
+            if shown is own:
+                if own["state"] == state and own.get("description") == describe(description, run_id):
+                    return False  # already says this
+            elif shown["state"] == PENDING and state in (FAILURE, ERROR):
+                LOG.info("%s: another run of this commit goes on; keep its pending", context)
                 return False
-        body = {
-            "state": state,
-            "context": context,
-            "description": describe(description, run_id),
-            "target_url": url,
-        }
+        return self._send(
+            {
+                "state": state,
+                "context": context,
+                "description": describe(description, run_id),
+                "target_url": url,
+            }
+        )
+
+    def keep_deployed(self, context: str) -> None:
+        """Another run deployed this commit: show its success, whatever covers it now."""
+        success, shown = self.last_success(context), self.latest().get(context)
+        if success is None or success is shown:
+            LOG.info("%s: already deployed by another run, nothing to post", context)
+            return
+        LOG.info("%s: show the success of the run that deployed this commit again", context)
+        self._send(
+            {key: success.get(key) or "" for key in ("state", "context", "description", "target_url")}
+        )
+
+    def _send(self, body: dict) -> bool:
         if github("POST", f"/repos/{self.repo}/statuses/{self.sha}", body) is None:
             return False
-        self.latest()[context] = body
+        self.history().insert(0, body)
         return True
 
 
@@ -325,6 +396,23 @@ def stage_outcome(actions: list[dict], stage: str, run_state: str) -> tuple[str,
     return ERROR, f"Did not finish: {UNFINISHED.get(run_state, run_state.lower()).lower()}"
 
 
+def deploying(actions: list[dict]) -> bool:
+    """Whether a run got as far as changing something live: past its approval, in the deploy stage."""
+    return any(
+        a.get("stageName") not in BEFORE_DEPLOY
+        and a.get("input", {}).get("actionTypeId", {}).get("category") != "Approval"
+        for a in actions
+    )
+
+
+def resolve_stages(commit: Commit, actions: list[dict], state: str, url: str, run_id: str) -> None:
+    """The run has ended: no stage status of it stays pending."""
+    for context, status in commit.latest().items():
+        if context.startswith(f"{RUN}/") and status["state"] == PENDING and of_run(status, run_id):
+            outcome, text = stage_outcome(actions, context[len(RUN) + 1 :], state)
+            commit.post(context, outcome, text, url, run_id)
+
+
 def on_pipeline(event: dict) -> None:
     detail, kind = event["detail"], event["detail-type"]
     pipeline, execution_id, state = detail["pipeline"], detail["execution-id"], detail["state"]
@@ -336,10 +424,26 @@ def on_pipeline(event: dict) -> None:
     commit = Commit(os.environ["REPO"], sha)
     url = pipeline_link(event["region"], pipeline, execution_id)
     resumed = state == "RESUMED"
+    over = run.get("status") in RUN_OVER and not resumed
+    deployed = commit.deployed_by_another(execution_id)
+    actions = action_executions(pipeline, execution_id) if deployed or state in ENDED else []
+    if deployed and state != "SUCCEEDED" and not deploying(actions):
+        # Whatever happens to this run, the commit is live: keep saying so.
+        if kind == "CodePipeline Stage Execution State Change":
+            commit.keep_deployed(f"{RUN}/{detail['stage']}")
+        elif kind == "CodePipeline Pipeline Execution State Change":
+            for context in commit.latest():
+                if context == RUN or context.startswith(f"{RUN}/"):
+                    commit.keep_deployed(context)
+            if state in ENDED:
+                resolve_stages(commit, actions, state, url, execution_id)
+        return
 
     if kind == "CodePipeline Action Execution State Change":
         # Only approvals are routed here: say what the Deploy stage is waiting for.
         stage, action = detail["stage"], detail["action"]
+        if over or deployed:
+            return  # late, or the commit is live already
         if state == "STARTED":
             commit.post(f"{RUN}/{stage}", PENDING, f"Waiting for approval ({action})", url, execution_id)
         elif state == "SUCCEEDED":
@@ -350,8 +454,11 @@ def on_pipeline(event: dict) -> None:
         context = f"{RUN}/{detail['stage']}"
         # The run's overall status, if its own STARTED event never made it (seen live once):
         # whoever watches specter/pipeline sees the run from its first stage on.
-        commit.post(RUN, PENDING, "Running", url, execution_id, first=True)
+        if not over and not deployed:
+            commit.post(RUN, PENDING, "Running", url, execution_id, first=True)
         if state in ("STARTED", "RESUMED", "STOPPING"):
+            if over:
+                return  # late: the run has ended, and its end has its own event
             text = {"STARTED": "Running", "RESUMED": "Retrying", "STOPPING": "Stopping"}[state]
             commit.post(
                 context, PENDING, text, url, execution_id, resumed=resumed, first=state == "STARTED"
@@ -359,7 +466,7 @@ def on_pipeline(event: dict) -> None:
         elif state == "SUCCEEDED":
             commit.post(context, SUCCESS, "Succeeded", url, execution_id)
         elif state == "FAILED":
-            summary = failure_summary(action_executions(pipeline, execution_id), detail["stage"])
+            summary = failure_summary(actions, detail["stage"])
             commit.post(context, FAILURE, summary, url, execution_id)
         else:  # CANCELED, STOPPED
             commit.post(context, ERROR, UNFINISHED.get(state, state.title()), url, execution_id)
@@ -367,28 +474,26 @@ def on_pipeline(event: dict) -> None:
 
     # Pipeline Execution State Change: the overall result.
     if state not in ENDED:
+        if over:
+            return
         text = {"STARTED": "Running", "RESUMED": "Retrying", "STOPPING": "Stopping"}.get(
             state, state.title()
         )
         commit.post(RUN, PENDING, text, url, execution_id, resumed=resumed)
         return
-    actions = action_executions(pipeline, execution_id)
     if state == "SUCCEEDED":
         commit.post(RUN, SUCCESS, "Succeeded: every stage", url, execution_id)
+        # So did each stage, whatever another run of this commit has said about it meanwhile.
+        shown = commit.latest()
+        for stage in sorted({a["stageName"] for a in actions if a.get("stageName")}):
+            context = f"{RUN}/{stage}"
+            if context in shown and shown[context]["state"] != SUCCESS:
+                commit.post(context, SUCCESS, "Succeeded", url, execution_id)
     elif state == "FAILED":
         commit.post(RUN, FAILURE, failure_summary(actions), url, execution_id)
     else:
         commit.post(RUN, ERROR, UNFINISHED[state], url, execution_id)
-    # Nothing of this run stays pending.
-    tag = run_tag(execution_id)
-    for context, status in list(commit.latest().items()):
-        if (
-            context.startswith(f"{RUN}/")
-            and status["state"] == PENDING
-            and tag in (status.get("description") or "")
-        ):
-            outcome, text = stage_outcome(actions, context[len(RUN) + 1 :], state)
-            commit.post(context, outcome, text, url, execution_id)
+    resolve_stages(commit, actions, state, url, execution_id)
 
 
 # --- CodeBuild PR checks ----------------------------------------------------------------------

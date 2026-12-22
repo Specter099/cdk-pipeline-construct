@@ -21,6 +21,7 @@ from constructs import Construct
 
 from specter_pipeline import (
     CommitStatusReporter,
+    DeadLetters,
     Ec2,
     Gate,
     PullRequestChecks,
@@ -29,6 +30,7 @@ from specter_pipeline import (
 )
 from specter_pipeline.backup import GitHistoryBackup
 from specter_pipeline.presets import PIP_AUDIT
+from specter_pipeline.retention import expire_build_logs
 
 REPO = "Specter099/cdk-pipeline-construct"
 NAME_PREFIX = "cdk-pipeline-construct"
@@ -86,9 +88,13 @@ class LibraryCiStack(cdk.Stack):
         alarm_topic_arn: str | None = None,
         **kwargs,
     ) -> None:
-        """``alarm_topic_arn``: an SNS topic told when the history backup fails. Its policy must let
-        ``events.amazonaws.com`` publish, as a pipeline's own notification topic does."""
+        """``alarm_topic_arn``: an SNS topic told when a check's result could not be posted or the
+        history backup failed. Its policy must let ``cloudwatch.amazonaws.com`` and
+        ``events.amazonaws.com`` publish."""
         super().__init__(scope, construct_id, **kwargs)
+        alarm_topic = (
+            sns.Topic.from_topic_arn(self, "AlarmTopic", alarm_topic_arn) if alarm_topic_arn else None
+        )
         self.checks = PullRequestChecks(
             self,
             "PullRequestChecks",
@@ -108,11 +114,14 @@ class LibraryCiStack(cdk.Stack):
             repo=REPO,
             pipeline_name=None,
             pr_checks=self.checks.gate_by_project,
+            dead_letters=DeadLetters(
+                self,
+                "DeadLetters",
+                subject=REPO,
+                topic=alarm_topic,
+            ),
         )
-        if alarm_topic_arn:
-            topic = sns.Topic.from_topic_arn(self, "AlarmTopic", alarm_topic_arn)
-        else:
-            topic = sns.Topic(self, "Alarms", enforce_ssl=True)
+        if alarm_topic is None:
             cdk.Annotations.of(self).add_warning_v2(
                 "specter-pipeline-ci:no-alarm-topic",
                 "nobody hears a failed history backup: pass -c alarm_topic_arn=<SNS topic>",
@@ -124,6 +133,8 @@ class LibraryCiStack(cdk.Stack):
             branch="main",
             connection_arn=connection_arn,
             backup=HISTORY_BACKUP,
-            topic=topic,
+            topic=alarm_topic or sns.Topic(self, "Alarms", enforce_ssl=True),
             name_prefix=NAME_PREFIX,
         )
+        # The checks do this for themselves; the backup is outside them.
+        expire_build_logs(self.history_backup)

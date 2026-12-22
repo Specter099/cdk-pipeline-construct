@@ -92,10 +92,16 @@ class Gate(_Step):
     gate's working directory, so the gate inspects the exact templates that ship instead of
     synthesizing its own. On a pull request there is no pipeline assembly: the PR project
     builds one first with the pipeline's assembly commands.
+
+    ``approval_summary_file`` is a file whose first line the approver
+    sees (cut to 300 characters): what the deploy will change, written by the gate's commands,
+    as a Terraform root's plan summary already is. The pipeline fails if it is missing or empty.
+    The path is read from the directory the gate's commands end in.
     """
 
     pull_request: bool | None = None
     uses_assembly: bool = False
+    approval_summary_file: str | None = None
 
     _kind: ClassVar[str] = "gate"
 
@@ -108,6 +114,15 @@ class Gate(_Step):
                 f"gate {self.name!r}: a Terraform gate cannot read the CDK assembly (its PR check "
                 "synthesizes on Python+Node and would have no Terraform)"
             )
+        if self.approval_summary_file is not None and (
+            not re.fullmatch(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*", self.approval_summary_file)
+            or ".." in self.approval_summary_file.split("/")
+            or self.approval_summary_file.startswith("-")
+        ):
+            raise ValueError(
+                f"gate {self.name!r}: approval_summary_file must be a relative path below the "
+                f"source, got {self.approval_summary_file!r}"
+            )
         if self.pull_request and self.policy_statements:
             raise ValueError(
                 f"gate {self.name!r} has its own IAM permissions and cannot run on pull requests: "
@@ -119,6 +134,22 @@ class Gate(_Step):
         if self.pull_request is None:
             return not self.policy_statements
         return self.pull_request
+
+
+#: What the console shows of one summary, and short enough that several fit in an approval.
+SUMMARY_LIMIT = 300
+
+
+def summary_commands(path: str, variable: str) -> list[str]:
+    """Export the first line of ``path`` as ``variable``, for the approval and the console."""
+    missing = shlex.quote(f"{path}: the gate wrote no summary for the approver")
+    return [
+        f"test -s {shlex.quote(path)} || {{ echo {missing}; exit 1; }}",
+        f"{variable}=$(head -n 1 {shlex.quote(path)} | cut -c 1-{SUMMARY_LIMIT})",
+        f'test -n "${variable}" || {{ echo {missing}; exit 1; }}',
+        f"export {variable}",
+        f'echo "${variable}"',
+    ]
 
 
 @dataclasses.dataclass(frozen=True)

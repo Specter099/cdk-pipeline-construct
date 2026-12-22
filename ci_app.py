@@ -3,7 +3,8 @@
 
     cdk -a "python3 ci_app.py" deploy -c connection_arn=arn:aws:codeconnections:...
 
-Add ``-c alarm_topic_arn=<SNS topic>`` to hear about a failed history backup.
+Add ``-c alarm_topic_arn=<SNS topic>`` to hear about a result that could not be posted or a failed
+history backup.
 
 The connection is the shared one from ``app.py`` (``SpecterGitHubConnection``). Account and region
 come from CDK context or the CLI's ``CDK_DEFAULT_*`` environment.

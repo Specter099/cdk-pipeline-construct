@@ -70,6 +70,7 @@ from .brief import (
 )
 from .compute import Ec2, build_environment, build_timeout
 from .costs import COST_TAG_KEY, PipelineBudget
+from .dead_letters import DeadLetters
 from .drift import TerraformDriftChecks
 from .gate import (
     BASE_ENV,
@@ -82,9 +83,11 @@ from .gate import (
     mentions_cdk_cli,
     names_path,
     snapshot_commands,
+    summary_commands,
 )
-from .notifications import DEFAULT_TIME_ZONE, PipelineEmails
+from .notifications import DEFAULT_TIME_ZONE, PipelineEmails, warn_if_unheard
 from .pull_request import PullRequestChecks
+from .retention import expire_build_logs
 from .runtimes import (
     DEFAULT_CDK_CLI_VERSION,
     DEFAULT_NODE_VERSION,
@@ -124,8 +127,15 @@ _MAX_PURPOSE_LEN = 63 - len("-an") - 1 - 14 - 1 - 12
 
 
 def plan_retention_days(approval_minutes: int) -> int:
-    """Days a saved plan is kept: past the longest an approval can wait for it, plus a day."""
-    return -(-approval_minutes // 1440) + 1
+    """Days a saved plan is kept: two approval waits, plus a day. A run can wait behind another
+    run's approval before its own approval starts."""
+    return -(-2 * approval_minutes // 1440) + 1
+
+
+def artifact_retention_days(approval_minutes: int) -> int:
+    """Days the pipeline's files are kept: 30, or longer when an approval can wait longer. The
+    deploy reads them after the approval."""
+    return max(30, plan_retention_days(approval_minutes))
 
 
 def artifact_bucket_purpose(name: str) -> str:
@@ -165,9 +175,11 @@ def _codebuild_step(
     extra_policies: Sequence[iam.PolicyStatement] = (),
     additional_inputs: dict[str, pipelines.IFileSetProducer] | None = None,
     primary_output_directory: str | None = None,
+    after: Sequence[str] = (),
 ) -> pipelines.CodeBuildStep:
     """The one way a step becomes a CodeBuild action: runtime prelude, optional CDK CLI, the
-    step's install and commands; CI env, its IAM, Lambda compute."""
+    step's install and commands, then the construct's own ``after``; CI env, its IAM, Lambda
+    compute."""
     return pipelines.CodeBuildStep(
         step_id,
         input=source,
@@ -178,6 +190,7 @@ def _codebuild_step(
             cdk_cli_install(cdk_cli_version) if cdk_cli_version else (),
             spec.install,
             spec.commands,
+            after,
         ),
         env=spec.environment,
         role_policy_statements=[*extra_policies, *spec.policy_statements],
@@ -259,6 +272,8 @@ class StandardPipeline(Construct):
             )
         if approval_brief and not require_approval:
             raise ValueError("approval_brief is for the approver; this pipeline has no approval")
+        if any(g.approval_summary_file for g in gates) and not require_approval:
+            raise ValueError("approval_summary_file is for the approver; this pipeline has no approval")
         validate_model(brief_model)
         if drift_schedule is not None and terraform is None:
             raise ValueError("drift_schedule checks Terraform roots; this pipeline has none")
@@ -389,7 +404,7 @@ class StandardPipeline(Construct):
             versioned=True,
             lifecycle_rules=[
                 s3.LifecycleRule(
-                    expiration=cdk.Duration.days(30),
+                    expiration=cdk.Duration.days(artifact_retention_days(approval_minutes)),
                     noncurrent_version_expiration=cdk.Duration.days(7),
                 )
             ],
@@ -531,8 +546,20 @@ class StandardPipeline(Construct):
                 terraform_version=terraform_version,
                 arch=arch,
                 additional_inputs=assembly_inputs if gate.uses_assembly else None,
+                after=(
+                    summary_commands(gate.approval_summary_file, PLAN_SUMMARY_VAR)
+                    if gate.approval_summary_file
+                    else ()
+                ),
             )
             for gate in gates
+        ]
+        # What each such gate says the deploy will change, for the approval. The console reads the
+        # same variable from the action.
+        gate_summaries = [
+            step.exported_variable(PLAN_SUMMARY_VAR)
+            for gate, step in zip(gates, gate_steps, strict=True)
+            if gate.approval_summary_file
         ]
         plans: dict[str, pipelines.CodeBuildStep] = {}
         for root in roots:
@@ -618,6 +645,7 @@ class StandardPipeline(Construct):
             plan_lines = "".join(
                 f"{plans[root.name].exported_variable(PLAN_SUMMARY_VAR)}\n" for root in roots
             )
+            plan_lines += "".join(f"{line}\n" for line in gate_summaries)
             # Then, with approval_brief, Claude's one-line reading of each plan.
             plan_lines += "".join(
                 f"{step.exported_variable(BRIEF_LINE_VAR)}\n" for step in briefs.values()
@@ -880,6 +908,7 @@ class StandardPipeline(Construct):
                 self.notification_topic.add_subscription(
                     subscriptions.EmailSubscription(email)
                 )
+            warn_if_unheard(self, self.notification_topic)
         else:
             self.notification_topic = notification_topic
             scheduled = drift_schedule is not None or (
@@ -907,6 +936,13 @@ class StandardPipeline(Construct):
                 topic=self.notification_topic,
             )
 
+        # --- events the functions below could not handle: kept, and an alarm to the topic ---
+        self.dead_letters: DeadLetters | None = None
+        if readable_emails or commit_statuses:
+            self.dead_letters = DeadLetters(
+                self, "DeadLetters", subject=f"{name}-pipeline", topic=self.notification_topic
+            )
+
         # Not the approval action's own SNS option either way: its message carries the approval
         # token.
         self.emails: PipelineEmails | None = None
@@ -922,6 +958,7 @@ class StandardPipeline(Construct):
                 approval_minutes=approval_minutes,
                 console_url=console_url,
                 time_zone=email_time_zone,
+                dead_letters=self.dead_letters,
             )
         else:
             # The CodeStar rule (raw JSON emails; the format AWS Chatbot reads). The id stays
@@ -1008,4 +1045,8 @@ class StandardPipeline(Construct):
                     if self.pull_request_checks is not None
                     else None
                 ),
+                dead_letters=self.dead_letters,
             )
+
+        # --- build logs that expire: every project above, CDK Pipelines' own included ---
+        expire_build_logs(self, f"{name}-pipeline")

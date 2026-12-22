@@ -119,6 +119,7 @@ Lambda compute has no instance, so there is no EC2 user data. The per-repo hooks
 | Extra IAM for a step | `policy_statements=[...]` |
 | Repo-specific logic | the repo's own script (e.g. `scripts/ci-local.sh`), called from `commands` |
 | Inspect the deployed templates | `Gate(uses_assembly=True)` reads `cdk.out` |
+| Show the approver what will change | `Gate(approval_summary_file="plan-summary.txt")` (see "Approvals and notifications") |
 | Skip runs for docs-only pushes | `StandardPipeline(ignore_paths=["docs/**", "**/*.md"])` (below) |
 | Track what the pipeline costs | always tagged `specter:pipeline=<repo name>`; `monthly_budget_usd=5` adds a budget (below) |
 | Repo name longer than 23 characters | `StandardPipeline(name="short-name")`: AWS resource names (and the cost tag) use it; GitHub still sees the real repo |
@@ -441,8 +442,8 @@ Deploy: Approve -> Deploy-main (EC2: terraform apply tfplan) -> post-deploy step
   read. Plan writes them to the plan bucket (private, SSE-S3, retained, TLS only) under
   `<name>/<sha256>/`; only that root's plan check and Deploy may read them, each by the hash Plan
   exported through CodePipeline, which must be exactly 64 hex characters before it becomes part of
-  a key. Saved plans expire one day after the longest an approval can wait (`approval_timeout`,
-  default 48 hours, so 3 days). The artifact keeps `tfplan.txt`, Terraform's redacted rendering.
+  a key. Saved plans expire a day after two approval waits (`approval_timeout`, default 48
+  hours, so 5 days): a run can wait behind another run's approval before its own. The artifact keeps `tfplan.txt`, Terraform's redacted rendering.
   The contract (`assert_plan_bucket`, `assert_applies_plan`) checks all of this, and that no other
   role in the template can read, write, delete or reconfigure saved plans. As before, keep secrets
   out of Terraform variables where you can.
@@ -579,7 +580,8 @@ Not yet: CDK deploys (there is no saved plan to read), and a cost estimate.
 Claude scheduled task about pipeline events, so Claude can debug and fix failures:
 
 * **FAILED**: the failed action, why, the commit, and the last 150 lines of its CodeBuild log
-  (credential-looking strings masked), plus how many times this pipeline failed today.
+  (credential-looking strings masked, and the log marked as data, not instructions), plus how many
+  times this pipeline failed today.
 * **APPROVAL WAITING**: what is waiting, with any Terraform plan summary. Claude never approves.
 * **RECOVERED**: a success that follows a reported failure. Other successes send nothing.
 
@@ -595,6 +597,9 @@ aws secretsmanager create-secret --name claude/pipeline-events-fire \
   --secret-string '{"url":"https://api.anthropic.com/v1/claude_code/routines/trig_.../fire","token":"sk-ant-oat01-..."}'
 cdk -a "python3 claude_events/app.py" deploy -c console_url=https://<your pipeline console>
 ```
+
+An event that could not be sent after three tries is kept for 14 days in the stack's dead-letter
+queue, with an alarm. Add `-c alarm_topic_arn=<SNS topic ARN>` to have the alarm sent somewhere.
 
 ## Contract tests: `specter_pipeline.testing`
 
@@ -710,6 +715,23 @@ deploy = DeployStep("app", stacks=["AppStack"],
 * Base images are pulled by the Dockerfile as written. Docker Hub limits anonymous pulls per IP,
   and CodeBuild shares IPs, so prefer `public.ecr.aws/docker/library/...` base images.
 
+## Build logs
+
+Every CodeBuild project of a pipeline, CDK Pipelines' own and the PR checks included, logs to a
+CloudWatch log group that keeps 90 days: `/aws/codebuild/<repo>-pipeline/<Stage>/<Step>` for a
+pipeline step and `/aws/codebuild/<project>/builds` for the others. Deleting the pipeline's stack
+deletes them.
+
+A pipeline built before this logged to `/aws/codebuild/<project>`, which CodeBuild creates and
+nothing expires. Those groups stay, with their old logs, until you set a retention on them. This
+sets 90 days on every group under `/aws/codebuild/` that has none, in one region:
+
+```bash
+R=us-east-1; aws logs describe-log-groups --region "$R" --log-group-name-prefix /aws/codebuild/ \
+  --query 'logGroups[?!retentionInDays].[logGroupName]' --output text | grep '^/' | while read -r g; do
+  aws logs put-retention-policy --region "$R" --log-group-name "$g" --retention-in-days 90 && echo "90 days: $g"; done
+```
+
 ## Results on GitHub: commit statuses
 
 Every pipeline run and PR check is posted back to the commit it ran on, so anyone who can read the
@@ -724,8 +746,15 @@ with GitHub Actions:
 
 Every status ends in success, failure or error. A run that is superseded by a newer one, stopped,
 cancelled, or rejected or expired at approval resolves whatever it left pending; a late event cannot
-turn a result back into pending (only a retry can); an older run of the same commit that ends early
-does not hide a newer run. Each description ends with `[run <id>]`, the first 8 characters of the
+turn a result back into pending (only a retry can).
+
+One commit can have more than one run: a pipeline that updates itself starts again on the same
+commit, and both runs can go on. A run that ends without succeeding does not hide another that is
+still going. Once one run has deployed the commit, that success stays: a second run that waits for
+approval, is rejected, is superseded or fails a gate changes nothing that is live, so it changes no
+status either. Only a run that had started deploying replaces the success, if it then fails or is
+stopped. So redeploying a commit by hand shows no pending on GitHub; follow it in the pipeline
+console. Each description ends with `[run <id>]`, the first 8 characters of the
 execution or build id. Statuses link to `console_url` (for example your pipeline console,
 `https://<host>/#pipeline/<name>`) or, without it, to the execution in the AWS console.
 
@@ -755,6 +784,14 @@ no GitHub reporting, CodeBuild's covers only webhook builds (and posts its resul
 name, not a custom one), and the CodeConnections app's token cannot be obtained by a Lambda function
 (GetConnectionToken is an IAM permission, not an API). The KMS key costs $1 a month.
 `commit_statuses=False` leaves the reporter out.
+
+**When GitHub does not answer.** An expired token is renewed and the request sent again. On a rate
+limit or a server error the function fails and Lambda runs it again after one and two more minutes.
+An event that still fails is kept for 14 days in the pipeline's dead-letter queue (`DeadLetters`),
+and an alarm on that queue alerts the notification topic. The email function shares the queue. Each
+message holds the event (`requestPayload`), the function (`requestContext.functionArn`) and the
+error (`responsePayload`); invoke that function with that event to post the result after all. The
+alarm costs $0.10 a month.
 
 ## Approvals and notifications
 
@@ -788,12 +825,19 @@ name, not a custom one), and the CodeConnections app's token cannot be obtained 
   which AWS Chatbot can read.
 * The approval carries the commit ID and message, and its review link opens that commit on GitHub.
   Check them before approving: an older execution can be waiting ahead of a newer one.
+* A gate can tell the approver what the deploy will change, as a Terraform plan does: with
+  `Gate("plan", [...], approval_summary_file="plan-summary.txt")` the first line of that file (cut
+  to 300 characters) is shown in the approval, its email and the console. The pipeline fails if the
+  gate did not write it.
 * An unanswered approval expires after 48 hours, which fails the execution. Change it with
-  `approval_timeout=cdk.Duration.hours(...)` (5 to 86400 minutes).
-* `notification_emails` subscribes addresses to the pipeline's own topic. To share one topic across
+  `approval_timeout=cdk.Duration.hours(...)` (5 to 86400 minutes). The pipeline's files are kept for
+  30 days, or for two such waits plus a day if that is longer.
+* `notification_emails` subscribes addresses to the pipeline's own topic. Without it, and with no
+  other subscription in the stack, synth warns that alerts reach nobody. To share one topic across
   pipelines, pass `notification_topic=` instead. For an imported topic (`Topic.from_topic_arn`) CDK
-  cannot edit the policy, so with `drift_schedule` it must already allow `events.amazonaws.com`
-  (and with `readable_emails=False`, `codestar-notifications.amazonaws.com`) to `sns:Publish`.
+  cannot edit the policy, so it must already allow `cloudwatch.amazonaws.com` (the dead-letter
+  alarm), with `drift_schedule` also `events.amazonaws.com`, and with `readable_emails=False` also
+  `codestar-notifications.amazonaws.com`, to `sns:Publish`.
 * Opening a closed deploy stage releases whatever is parked in front of it, which may be an old
   commit. Before turning `deploy_enabled` on, stop that execution.
 
@@ -862,7 +906,7 @@ Nothing is deployed by the checks, and their roles hold only logs and the connec
 
 The same stack backs up this repo's Git history every day (it has no pipeline to do it): the
 bundle goes to `pipeline-history/Specter099/cdk-pipeline-construct/` in the shared backup bucket.
-Pass `-c alarm_topic_arn=<SNS topic>` to hear about a failed backup; synth warns without it.
+It reports a failed backup to `alarm_topic_arn` (below); synth warns without one.
 
 Deploy it once, into a CDK-bootstrapped account (the commit-status function is an asset, so the
 stack needs the bootstrap bucket as well as the bootstrap roles):
@@ -870,6 +914,10 @@ stack needs the bootstrap bucket as well as the bootstrap roles):
 ```bash
 cdk -a "python3 ci_app.py" deploy -c connection_arn=<the SpecterGitHubConnection ARN>
 ```
+
+Add `-c alarm_topic_arn=<SNS topic ARN>` to be told when a result could not be posted or the
+history backup failed. The topic must let `cloudwatch.amazonaws.com` and `events.amazonaws.com`
+publish; without one the alarm only shows in CloudWatch.
 
 ## Moving a repo onto the pipeline (and retiring its GitHub Actions)
 

@@ -54,10 +54,15 @@ class Sts:
 
 
 class Audit:
-    def __init__(self):
-        self.items = []
+    """The audit table. ``fails_from``: the first write (0-based) that fails, and all after it."""
+
+    def __init__(self, fails_from=None):
+        self.items, self.fails_from, self.writes = [], fails_from, 0
 
     def put_item(self, TableName, Item):
+        self.writes += 1
+        if self.fails_from is not None and self.writes > self.fails_from:
+            raise RuntimeError("ProvisionedThroughputExceededException")
         self.items.append({k: v["S"] for k, v in Item.items()})
 
 
@@ -101,12 +106,14 @@ def request(**changes):
     }
 
 
-def call(body=None, *, token_claims=None, pipelines=None, approver=None, origin=ORIGIN, raw=None):
+def call(
+    body=None, *, token_claims=None, pipelines=None, approver=None, origin=ORIGIN, raw=None, audit=None
+):
     world = {
         "codepipeline": pipelines or Pipelines(),
         "approver": approver or Approver(),
         "sts": Sts(),
-        "dynamodb": Audit(),
+        "dynamodb": audit or Audit(),
     }
     event = {
         "headers": {"Origin": origin, "Content-Type": "application/json"},
@@ -132,7 +139,7 @@ def test_rejecting_the_old_commit_uses_the_fresh_token_and_names_the_user():
     )
     (assumed,) = world["sts"].calls
     assert assumed["SourceIdentity"] == "pat"
-    assert world["dynamodb"].items[0]["outcome"] == "rejected"
+    assert [i["outcome"] for i in world["dynamodb"].items] == ["attempting", "rejected"]
 
 
 def test_the_token_never_reaches_the_response_or_the_audit_record():
@@ -193,7 +200,7 @@ def test_an_approval_already_answered_refuses():
 def test_an_approval_answered_between_check_and_decision_refuses():
     status, body, world = call(approver=Approver(error=InvalidApprovalTokenException("used")))
     assert (status, body["code"]) == (409, "changed")
-    assert world["dynamodb"].items[0]["outcome"] == "refused:changed"
+    assert [i["outcome"] for i in world["dynamodb"].items] == ["attempting", "refused:changed"]
 
 
 def test_an_action_that_is_not_an_approval_refuses():
@@ -236,6 +243,11 @@ def test_malformed_requests_refuse(body):
     refused(400, "bad-request", body=body)
 
 
+@pytest.mark.parametrize("shown", [5, None, True, {"a": 1}, "all", [5]])
+def test_approve_latest_with_a_malformed_list_of_newer_commits_refuses(shown):
+    refused(400, "bad-request", body=request(decision="ApproveLatest", latest=fx.NEW, newerShown=shown))
+
+
 def test_not_json_refuses():
     refused(400, "bad-request", raw="approve please")
 
@@ -258,6 +270,52 @@ def test_source_identity_is_made_safe_for_sts(raw, expected):
 # --- approve latest: skip the older run, approve the newest -----------------------------------
 
 
+# --- the audit table fails ---------------------------------------------------------------------
+
+
+def test_without_an_audit_record_nothing_is_decided():
+    status, body, world = call(audit=Audit(fails_from=0))
+    assert (status, body["code"]) == (503, "audit")
+    assert "nothing was decided" in body["error"]
+    assert world["approver"].decisions == [] and world["sts"].calls == []
+
+
+def test_a_decision_that_was_sent_is_reported_even_if_its_outcome_is_not_recorded(caplog):
+    status, body, world = call(audit=Audit(fails_from=1))
+    assert (status, body["decision"]) == (200, "Rejected")
+    assert len(world["approver"].decisions) == 1
+    (attempting,) = world["dynamodb"].items
+    assert (attempting["outcome"], attempting["user"], attempting["sha"]) == ("attempting", "pat", fx.OLD)
+    # the log keeps what the table did not
+    assert attempting["attempt"] in caplog.text and '"outcome": "rejected"' in caplog.text
+
+
+def test_a_refusal_keeps_its_answer_when_the_audit_table_is_down():
+    status, body, _ = call(request(comment=""), audit=Audit(fails_from=0))
+    assert (status, body["code"]) == (400, "reason-needed")
+
+
+def test_both_records_of_a_decision_share_an_attempt_id():
+    _, _, world = call()
+    first, second = world["dynamodb"].items
+    assert first["attempt"] == second["attempt"] and first["id"] != second["id"]
+    _, _, other = call()
+    assert other["dynamodb"].items[0]["attempt"] != first["attempt"]
+
+
+def test_approve_latest_decides_nothing_without_an_audit_record():
+    status, body, world = call_latest(audit=Audit(fails_from=0))
+    assert (status, body["code"]) == (503, "audit")
+    assert world["approver"].decisions == []
+
+
+def test_approve_latest_finishes_when_the_audit_table_fails_halfway():
+    """It used to stop here: the old run closed, the new one not approved, and an error shown."""
+    status, body, world = call_latest(audit=Audit(fails_from=1))
+    assert (status, body["decision"]) == (200, "Approved")
+    assert [d["result"]["status"] for d in world["approver"].decisions] == ["Rejected", "Approved"]
+
+
 class Flipping(Approver):
     """Rejecting the waiting run lets the queued newest run reach the approval."""
 
@@ -275,9 +333,9 @@ def latest(**changes):
     return request(**{"decision": "ApproveLatest", "comment": "", "latest": fx.NEW, **changes})
 
 
-def call_latest(body=None, pipelines=None, arrives=True):
+def call_latest(body=None, pipelines=None, arrives=True, audit=None):
     pipelines = pipelines or Pipelines()
-    return call(body or latest(), pipelines=pipelines, approver=Flipping(pipelines, arrives))
+    return call(body or latest(), pipelines=pipelines, approver=Flipping(pipelines, arrives), audit=audit)
 
 
 def test_approve_latest_skips_the_old_run_then_approves_the_newest():
@@ -289,8 +347,8 @@ def test_approve_latest_skips_the_old_run_then_approves_the_newest():
     assert first["result"]["summary"] == f"via pipeline-console by pat for {fx.OLD[:7]}: folded into {fx.NEW[:7]}"
     assert second["result"]["status"] == "Approved"
     assert second["result"]["summary"] == f"via pipeline-console by pat for {fx.NEW[:7]}"
-    assert [i["outcome"] for i in world["dynamodb"].items] == ["rejected", "approved"]
-    assert [i["execution"] for i in world["dynamodb"].items] == ["old", "restart"]
+    assert [i["outcome"] for i in world["dynamodb"].items] == ["attempting", "rejected", "approved"]
+    assert [i["execution"] for i in world["dynamodb"].items] == ["old", "old", "restart"]
     assert fx.TOKEN not in json.dumps(body)
 
 
@@ -300,7 +358,7 @@ def test_when_the_newest_is_slow_to_arrive_only_the_skip_happens(monkeypatch):
     assert (status, body["decision"], body["pending"]) == (200, "Skipped", fx.NEW[:7])
     (only,) = world["approver"].decisions
     assert only["result"]["status"] == "Rejected"
-    assert [i["outcome"] for i in world["dynamodb"].items] == ["rejected"]
+    assert [i["outcome"] for i in world["dynamodb"].items] == ["attempting", "rejected"]
 
 
 def test_approve_latest_refuses_a_newest_that_is_still_building():

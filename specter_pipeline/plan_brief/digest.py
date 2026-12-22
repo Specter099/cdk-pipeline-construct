@@ -41,13 +41,14 @@ def sensitive_names(change, names):
 
 
 def digest(plan, root, sha):
-    counts = {k: 0 for k in ("add", "change", "destroy", "replace", "import", "forget")}
+    counts = {k: 0 for k in ("add", "change", "destroy", "replace", "import", "forget", "move")}
     resources, reasons, level = [], [], 0
     destroyed, touched = [], []
     for rc in plan.get("resource_changes") or []:
         change = rc.get("change") or {}
         actions = [a for a in change.get("actions") or [] if a not in ("no-op", "read")]
-        if not actions and not change.get("importing"):
+        moved_from = rc.get("previous_address")
+        if not actions and not change.get("importing") and not moved_from:
             continue
         replace = {"delete", "create"} <= set(actions)
         counts["replace"] += replace
@@ -56,6 +57,7 @@ def digest(plan, root, sha):
         counts["change"] += "update" in actions
         counts["forget"] += "forget" in actions
         counts["import"] += bool(change.get("importing"))
+        counts["move"] += bool(moved_from)
         address, rtype = str(rc.get("address")), str(rc.get("type"))
         if "delete" in actions or "forget" in actions:
             destroyed.append(address)
@@ -63,6 +65,8 @@ def digest(plan, root, sha):
             touched.append(address)
         names = changed_names(change)
         entry = {"address": address, "type": rtype, "actions": actions}
+        if moved_from:
+            entry["moved_from"] = str(moved_from)
         if names:
             entry["changed"] = names[:MAX_NAMES]
             marked = sensitive_names(change, names)

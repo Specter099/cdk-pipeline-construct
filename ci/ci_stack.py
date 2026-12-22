@@ -1,9 +1,9 @@
 """This repo's own CI: the library's PullRequestChecks, pointed at itself.
 
 Every pull request to Specter099/cdk-pipeline-construct gets a commit status per check, from the
-same webhook path that consuming repos use: ``specter/<check>`` from ``CommitStatusReporter`` (with
-the GitHub App set up) and CodeBuild's own. Nothing here deploys anything, and the PR-check roles
-hold only CloudWatch Logs and the GitHub connection token.
+same webhook path that consuming repos use: ``specter/<check>`` from ``CommitStatusReporter`` (it
+needs the GitHub App set up). CodeBuild posts its own status as well. Nothing here deploys anything,
+and the PR-check roles hold only CloudWatch Logs and the GitHub connection token.
 
 The ``ec2-smoke`` check doubles as the live test of EC2 compute: on the Amazon Linux 2023 standard
 6.0 image it must find Python 3.12 (selected through pyenv) and the pinned Node 22.
@@ -12,15 +12,28 @@ The ``ec2-smoke`` check doubles as the live test of EC2 compute: on the Amazon L
 from __future__ import annotations
 
 import aws_cdk as cdk
+from aws_cdk import aws_sns as sns
 from constructs import Construct
 
-from specter_pipeline import CommitStatusReporter, Ec2, Gate, PullRequestChecks, Runtime
+from specter_pipeline import (
+    CommitStatusReporter,
+    DeadLetters,
+    Ec2,
+    Gate,
+    PullRequestChecks,
+    Runtime,
+)
 from specter_pipeline.presets import PIP_AUDIT
 
 REPO = "Specter099/cdk-pipeline-construct"
 NAME_PREFIX = "cdk-pipeline-construct"
 DEV_INSTALL = ["pip install -r requirements-dev.txt -c constraints-dev.txt"]
 LINT_INSTALL = "pip install ruff -c constraints-dev.txt"
+
+#: Advisories the audit skips, all in docutils 0.19 (fixed in 0.23.1). It comes with awscli, whose
+#: newest release (1.46.3) allows no later docutils, and awscli is a test dependency only: nothing
+#: that installs specter-pipeline gets it. Remove both once awscli accepts docutils 0.23.1.
+IGNORED_ADVISORIES = ("CVE-2026-144963", "CVE-2026-144966")
 
 CI_GATES = [
     # Lint needs ruff alone, not aws-cdk-lib and the rest of the dev install. The constraints
@@ -32,7 +45,7 @@ CI_GATES = [
     Gate("tests", ["pytest -q -n auto"], Runtime.PYTHON_NODE, install=DEV_INSTALL, ec2=Ec2("medium", 30)),
     Gate(
         "dependency-audit",
-        ["pip-audit --skip-editable"],
+        [" ".join(["pip-audit --skip-editable", *(f"--ignore-vuln {v}" for v in IGNORED_ADVISORIES)])],
         Runtime.PYTHON,
         # pip-audit audits the whole venv, pip included: the pip that venv bundles has known
         # advisories, so bring it up to date first.
@@ -53,7 +66,16 @@ CI_GATES = [
 
 
 class LibraryCiStack(cdk.Stack):
-    def __init__(self, scope: Construct, construct_id: str, *, connection_arn: str, **kwargs) -> None:
+    def __init__(
+        self,
+        scope: Construct,
+        construct_id: str,
+        *,
+        connection_arn: str,
+        alarm_topic_arn: str | None = None,
+        **kwargs,
+    ) -> None:
+        """``alarm_topic_arn``: an SNS topic told when a check's result could not be posted."""
         super().__init__(scope, construct_id, **kwargs)
         self.checks = PullRequestChecks(
             self,
@@ -63,7 +85,8 @@ class LibraryCiStack(cdk.Stack):
             connection_arn=connection_arn,
             gates=CI_GATES,
             name_prefix=NAME_PREFIX,
-            # The reporter below posts specter/<check>; CodeBuild's own would show each check twice.
+            # The reporter below posts specter/<check>. CodeBuild ignores this for webhook builds
+            # and posts its own status too (see PullRequestChecks).
             report_build_status=False,
         )
         # Results as specter/<check>: CodeBuild reports its own under its default name only.
@@ -73,4 +96,12 @@ class LibraryCiStack(cdk.Stack):
             repo=REPO,
             pipeline_name=None,
             pr_checks=self.checks.gate_by_project,
+            dead_letters=DeadLetters(
+                self,
+                "DeadLetters",
+                subject=REPO,
+                topic=sns.Topic.from_topic_arn(self, "AlarmTopic", alarm_topic_arn)
+                if alarm_topic_arn
+                else None,
+            ),
         )

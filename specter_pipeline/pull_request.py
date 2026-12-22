@@ -7,7 +7,8 @@ would then be able to rewrite the production pipeline before any approval.
 Plain CodeBuild webhook projects have no self-mutation and no deploy rights,
 and they report a commit status back to the PR, which a CodePipeline PR trigger
 does not: ``specter/<gate>`` from ``CommitStatusReporter`` when the pipeline has
-one, otherwise CodeBuild's own (``report_build_status``), never both.
+one, and CodeBuild's own, which it posts for webhook builds even with
+``report_build_status=False``.
 
 Authorization uses the shared CodeConnections connection through the project
 source's ``Auth`` block (type ``CODECONNECTIONS``).
@@ -33,7 +34,7 @@ from aws_cdk import aws_codebuild as codebuild
 from aws_cdk import aws_iam as iam
 from constructs import Construct
 
-from .compute import Ec2, build_environment, build_timeout
+from .compute import Ec2, build_environment, build_timeout, project_prefix
 from .gate import BASE_ENV, Gate
 from .runtimes import (
     DEFAULT_NODE_VERSION,
@@ -69,6 +70,7 @@ class PullRequestChecks(Construct):
         owner, _, repo_name = repo.partition("/")
         if not owner or not repo_name:
             raise ValueError(f"repo must be 'owner/name', got {repo!r}")
+        name_prefix = project_prefix(name_prefix)
 
         self.projects: Mapping[str, codebuild.Project] = {}
         projects: dict[str, codebuild.Project] = {}
@@ -112,8 +114,9 @@ class PullRequestChecks(Construct):
                     owner=owner,
                     repo=repo_name,
                     webhook=True,
-                    # Off when ``CommitStatusReporter`` posts specter/<gate>, so each check
-                    # shows once. CodeBuild's own status cannot be renamed instead: with a custom
+                    # Off when ``CommitStatusReporter`` posts specter/<gate>, but CodeBuild still
+                    # posts its own for builds a webhook starts, so a check can show twice. Require
+                    # the specter/ one. CodeBuild's own status cannot be renamed instead: with a custom
                     # context it posted "started" under it but the result under its default
                     # name, so the custom status never left pending.
                     report_build_status=report_build_status,

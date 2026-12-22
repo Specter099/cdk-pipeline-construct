@@ -28,17 +28,52 @@ from __future__ import annotations
 from pathlib import Path
 
 import aws_cdk as cdk
+import jsii
 from aws_cdk import aws_events as events
-from aws_cdk import aws_events_targets as targets
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_sns as sns
-from constructs import Construct
+from constructs import Construct, IConstruct
+
+from .dead_letters import DeadLetters
 
 HANDLER_DIR = Path(__file__).parent / "pipeline_email"
 
 DEFAULT_TIME_ZONE = "America/New_York"
+
+#: Id of the "nobody gets the alerts" warning, for ``Annotations.acknowledge_warning``.
+UNHEARD_WARNING = "specter-pipeline:no-alert-subscribers"
+
+
+@jsii.implements(cdk.IAspect)
+class _WarnIfUnheard:
+    """Runs at synth, so it also sees subscriptions added after the pipeline was constructed."""
+
+    def __init__(self, scope: Construct, topic: sns.Topic) -> None:
+        self._scope, self._topic = scope, topic
+
+    def visit(self, node: IConstruct) -> None:
+        if node.node.path != self._topic.node.path:
+            return  # the topic's own children
+        if any(
+            isinstance(found, sns.CfnSubscription) and found.topic_arn == self._topic.topic_arn
+            for found in cdk.Stack.of(self._topic).node.find_all()
+        ):
+            return
+        cdk.Annotations.of(self._scope).add_warning_v2(
+            UNHEARD_WARNING,
+            "nobody is subscribed to this pipeline's notification topic, so failed runs and deploys "
+            "waiting for approval alert no one. Pass notification_emails=[...], or "
+            "notification_topic= for a topic you already watch. If AWS Chatbot or something outside this "
+            "stack listens to it, silence this with "
+            f"Annotations.of(pipeline).acknowledge_warning({UNHEARD_WARNING!r})",
+        )
+
+
+def warn_if_unheard(scope: Construct, topic: sns.Topic) -> None:
+    """Warn on ``scope`` at synth when nothing in the stack subscribes to ``topic``."""
+    cdk.Aspects.of(topic).add(_WarnIfUnheard(scope, topic))
 
 
 class PipelineEmails(Construct):
@@ -54,17 +89,22 @@ class PipelineEmails(Construct):
         approval_minutes: int | None = None,
         console_url: str | None = None,
         time_zone: str = DEFAULT_TIME_ZONE,
+        dead_letters: DeadLetters | None = None,
     ) -> None:
         """``pipeline_name`` is the CodePipeline's name; emails go to ``topic``. ``approvals``
         also emails when a deploy waits for approval, with the time it expires after
         ``approval_minutes``. ``console_url`` (for example https://<your pipeline console>) is
-        where each email links; without it, the run in the AWS console."""
+        where each email links; without it, the run in the AWS console. ``dead_letters`` keeps the events
+        that fail for good, default a queue of its own with an alarm to ``topic``."""
         super().__init__(scope, construct_id)
         if console_url is not None and not console_url.startswith("https://"):
             raise ValueError(f"console_url must be an https:// URL, got {console_url!r}")
         if not time_zone or " " in time_zone:
             raise ValueError(f"time_zone must be an IANA name like America/New_York, got {time_zone!r}")
 
+        self.dead_letters = dead_letters or DeadLetters(
+            self, "DeadLetters", subject=pipeline_name, topic=topic
+        )
         self.function = lambda_.Function(
             self,
             "Function",
@@ -77,6 +117,7 @@ class PipelineEmails(Construct):
             ),
             memory_size=128,
             timeout=cdk.Duration.seconds(30),
+            on_failure=self.dead_letters.destination(),
             environment={
                 "TOPIC_ARN": topic.topic_arn,
                 "REPO": repo,
@@ -99,9 +140,7 @@ class PipelineEmails(Construct):
             )
         )
 
-        target = targets.LambdaFunction(
-            self.function, retry_attempts=4, max_event_age=cdk.Duration.hours(1)
-        )
+        target = self.dead_letters.target(self.function)
         events.Rule(
             self,
             "Failed",

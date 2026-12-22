@@ -1,6 +1,7 @@
 from .backup import SourceBackup
 from .compute import Ec2
 from .connection import GitHubConnectionStack
+from .dead_letters import DeadLetters
 from .gate import Assembly, DeployStep, Gate, PostDeployStep
 from .notifications import PipelineEmails
 from .pipeline import StandardPipeline, artifact_bucket_purpose
@@ -15,6 +16,7 @@ __all__ = [
     "Arch",
     "Assembly",
     "CommitStatusReporter",
+    "DeadLetters",
     "DeployStep",
     "Ec2",
     "Gate",

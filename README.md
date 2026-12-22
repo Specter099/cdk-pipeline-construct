@@ -172,8 +172,8 @@ publishing, the gates, the deploy, post-deploy steps and every pull-request chec
   and toolchain set-up are only proven on x86.
 * **What to check first.** Your own `install` must work on arm64: a Python package with native
   code and no `aarch64` wheel builds from source (or fails), and a downloaded binary must be the
-  arm64 build. Not yet proven on a live pipeline: try it on one repo, watch a full run and a PR
-  check, then roll it out.
+  arm64 build. Four repos have run on ARM since December 2026; still, try a new repo with a
+  full run and a PR check first.
 
 ```python
 from specter_pipeline import Arch, StandardPipeline
@@ -449,7 +449,8 @@ Deploy: Approve -> Deploy-main (EC2: terraform apply tfplan) -> post-deploy step
 * **Stale plans:** a plan is applied only against the state it was made from. If another run
   changes the state first (two releases close together), the later apply fails with "Saved plan
   is stale"; release again to plan afresh. Retrying the stage re-applies the same stale plan.
-  A plan that changes nothing (every resource and output change a no-op) is not applied at all:
+  A plan that changes nothing (every resource and output change a no-op, and nothing imported or
+  moved by a `moved` block) is not applied at all:
   Deploy logs that and succeeds, leaving the state as it is. Applying it would only rewrite the
   state, so two runs queued behind one approval would otherwise always fail the second one.
 * **Failed state writes:** if apply fails after creating resources but before writing state,
@@ -523,7 +524,7 @@ CodeBuild project per root, started by an EventBridge schedule:
   credentials) both fail the build: the log says which.
 * Reports that are not drift:
   * The check plans the branch head, not the last applied commit. A merged change waiting at the
-    approval that changes a root output or adds a `moved` block also exits 2.
+    approval that changes a root output also exits 2. One that only adds a `moved` block does not.
   * A check that runs while `Deploy-<root>` applies compares half-applied infrastructure with the
     state from before the apply. Schedule the check away from release times.
 * Each root gets its own schedule rule (an EventBridge rule takes at most 5 targets) and its own
@@ -578,7 +579,8 @@ Not yet: CDK deploys (there is no saved plan to read), and a cost estimate.
 Claude scheduled task about pipeline events, so Claude can debug and fix failures:
 
 * **FAILED**: the failed action, why, the commit, and the last 150 lines of its CodeBuild log
-  (credential-looking strings masked), plus how many times this pipeline failed today.
+  (credential-looking strings masked, and the log marked as data, not instructions), plus how many
+  times this pipeline failed today.
 * **APPROVAL WAITING**: what is waiting, with any Terraform plan summary. Claude never approves.
 * **RECOVERED**: a success that follows a reported failure. Other successes send nothing.
 
@@ -594,6 +596,9 @@ aws secretsmanager create-secret --name claude/pipeline-events-fire \
   --secret-string '{"url":"https://api.anthropic.com/v1/claude_code/routines/trig_.../fire","token":"sk-ant-oat01-..."}'
 cdk -a "python3 claude_events/app.py" deploy -c console_url=https://<your pipeline console>
 ```
+
+An event that could not be sent after three tries is kept for 14 days in the stack's dead-letter
+queue, with an alarm. Add `-c alarm_topic_arn=<SNS topic ARN>` to have the alarm sent somewhere.
 
 ## Contract tests: `specter_pipeline.testing`
 
@@ -719,7 +724,7 @@ with GitHub Actions:
 | --- | --- |
 | `specter/pipeline` | the whole execution: pending, then success (every stage, so the deploy and post-deploy steps, succeeded), failure or error |
 | `specter/pipeline/<Stage>` | each stage: Source, Build, UpdatePipeline, Assets, Gates, Deploy. The deploy stage says "Waiting for approval" while it waits |
-| `specter/<gate>` | each PR check. CodeBuild's own `AWS CodeBuild <region> (<project>)` status is off, so each check shows once; with `commit_statuses=False` that is the one you get instead |
+| `specter/<gate>` | each PR check. CodeBuild's own `AWS CodeBuild <region> (<project>)` status also shows on webhook-triggered builds: AWS posts it even with `reportBuildStatus` off, which the construct sets. Require the `specter/` one; with `commit_statuses=False` CodeBuild's is the only one |
 
 Every status ends in success, failure or error. A run that is superseded by a newer one, stopped,
 cancelled, or rejected or expired at approval resolves whatever it left pending; a late event cannot
@@ -755,6 +760,14 @@ name, not a custom one), and the CodeConnections app's token cannot be obtained 
 (GetConnectionToken is an IAM permission, not an API). The KMS key costs $1 a month.
 `commit_statuses=False` leaves the reporter out.
 
+**When GitHub does not answer.** An expired token is renewed and the request sent again. On a rate
+limit or a server error the function fails and Lambda runs it again after one and two more minutes.
+An event that still fails is kept for 14 days in the pipeline's dead-letter queue (`DeadLetters`),
+and an alarm on that queue alerts the notification topic. The email function shares the queue. Each
+message holds the event (`requestPayload`), the function (`requestContext.functionArn`) and the
+error (`responsePayload`); invoke that function with that event to post the result after all. The
+alarm costs $0.10 a month.
+
 ## Approvals and notifications
 
 * The pipeline's notification topic receives failed executions and, when `require_approval` is on,
@@ -789,10 +802,12 @@ name, not a custom one), and the CodeConnections app's token cannot be obtained 
   Check them before approving: an older execution can be waiting ahead of a newer one.
 * An unanswered approval expires after 48 hours, which fails the execution. Change it with
   `approval_timeout=cdk.Duration.hours(...)` (5 to 86400 minutes).
-* `notification_emails` subscribes addresses to the pipeline's own topic. To share one topic across
+* `notification_emails` subscribes addresses to the pipeline's own topic. Without it, and with no
+  other subscription in the stack, synth warns that alerts reach nobody. To share one topic across
   pipelines, pass `notification_topic=` instead. For an imported topic (`Topic.from_topic_arn`) CDK
-  cannot edit the policy, so with `drift_schedule` it must already allow `events.amazonaws.com`
-  (and with `readable_emails=False`, `codestar-notifications.amazonaws.com`) to `sns:Publish`.
+  cannot edit the policy, so it must already allow `cloudwatch.amazonaws.com` (the dead-letter
+  alarm), with `drift_schedule` also `events.amazonaws.com`, and with `readable_emails=False` also
+  `codestar-notifications.amazonaws.com`, to `sns:Publish`.
 * Opening a closed deploy stage releases whatever is parked in front of it, which may be an old
   commit. Before turning `deploy_enabled` on, stop that execution.
 
@@ -859,12 +874,15 @@ Nothing is deployed by the checks, and their roles hold only logs and the connec
 * The checks are deployed from `main`. A PR that changes `ci/ci_stack.py` is still checked by the
   deployed projects until someone redeploys after the merge.
 
-Deploy it once, into a CDK-bootstrapped account (the stack has no assets, but CloudFormation
-deploys it through the bootstrap roles):
+Deploy it once, into a CDK-bootstrapped account (the commit-status function is an asset, so the
+stack needs the bootstrap bucket as well as the bootstrap roles):
 
 ```bash
 cdk -a "python3 ci_app.py" deploy -c connection_arn=<the SpecterGitHubConnection ARN>
 ```
+
+Add `-c alarm_topic_arn=<SNS topic ARN>` to be told when a result could not be posted. The topic must
+let `cloudwatch.amazonaws.com` publish; without one the alarm only shows in CloudWatch.
 
 ## Moving a repo onto the pipeline (and retiring its GitHub Actions)
 

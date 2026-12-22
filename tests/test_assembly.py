@@ -261,7 +261,7 @@ def test_without_stacks_a_deploy_step_still_needs_commands():
 
 
 def test_repo_work_runs_in_its_own_action_before_the_deploy():
-    stmt = iam.PolicyStatement(actions=["ssm:GetParameter"], resources=["arn:aws:ssm:us-east-1:0:parameter/x"])
+    stmt = iam.PolicyStatement(actions=["ssm:GetParameter"], resources=["arn:aws:ssm:us-east-1:000000000000:parameter/x"])
     t = asm_build(
         deploy_step=DeployStep(
             "app", ["./scripts/pre-deploy.sh"], stacks=["AppStack"], policy_statements=[stmt],
@@ -364,7 +364,7 @@ def test_scan_gate_and_deploy_read_the_same_artifact(tpl):
 
 
 @pytest.mark.parametrize("extra", [{"env": {"X": "1"}}, {"policy_statements": [
-    iam.PolicyStatement(actions=["ssm:GetParameter"], resources=["arn:aws:ssm:us-east-1:0:parameter/x"])]}])
+    iam.PolicyStatement(actions=["ssm:GetParameter"], resources=["arn:aws:ssm:us-east-1:000000000000:parameter/x"])]}])
 def test_env_or_iam_without_pre_deploy_work_is_refused_not_dropped(extra):
     with pytest.raises(ValueError, match="would be dropped"):
         asm_build(deploy_step=DeployStep("app", stacks=["AppStack"], **extra))

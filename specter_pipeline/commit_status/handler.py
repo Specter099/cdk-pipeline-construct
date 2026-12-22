@@ -17,6 +17,10 @@ Every status this function leaves pending ends in success, failure or error:
   of that run still pending is resolved from what its actions actually did.
 * An older run that ends without finishing does not overwrite the pending status of a newer run
   of the same commit (self-mutation restarts the execution on the same commit).
+* A request GitHub did not take now but may take later (rate limit, 5xx) raises, so Lambda runs the
+  event again after one and two more minutes. If it still fails, the event goes to the dead-letter
+  queue, whose alarm says so (``dead_letters.py``). Running an event twice is safe: a status that
+  already says this is not posted again.
 
 Each description ends with ``[run <id>]`` (the first 8 characters of the execution or build id):
 that tag is how a later event knows which run a status belongs to.
@@ -165,17 +169,47 @@ def _github_token() -> str:
     return token
 
 
+def rate_limited(error: urllib.error.HTTPError, detail: bytes) -> bool:
+    """GitHub answers a rate limit with 429, or with 403 like a refusal: then the headers (or, for
+    some secondary limits, only the message) tell the two apart."""
+    if error.code == 429:
+        return True
+    headers = error.headers or {}
+    return error.code == 403 and (
+        headers.get("retry-after") is not None
+        or headers.get("x-ratelimit-remaining") == "0"
+        or b"rate limit" in detail.lower()
+    )
+
+
 def github(method: str, path: str, body: dict | None = None) -> Any:
+    global _token
     try:
         return _request(method, path, _github_token(), body)
     except urllib.error.HTTPError as e:
-        # 4xx will not get better on retry (no access, bad request): log and drop. 5xx: raise,
-        # so Lambda's async retry tries again.
-        detail = e.read()[:300]
-        if 400 <= e.code < 500:
-            LOG.error("GitHub %s %s: %s %s", method, path, e.code, detail)
-            return None
-        raise
+        if e.code != 401:
+            return _refused(method, path, e)
+    # The token expired or was revoked (the app was reinstalled, its permissions changed). Never
+    # keep it: every later event would fail with it too.
+    LOG.warning("GitHub %s %s: 401, trying again with a new token", method, path)
+    _token = None
+    try:
+        return _request(method, path, _github_token(), body)
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            _token = None
+            raise
+        return _refused(method, path, e)
+
+
+def _refused(method: str, path: str, e: urllib.error.HTTPError) -> None:
+    """4xx will not get better on retry (no access, bad request): log and drop. 5xx and rate
+    limits: raise, so Lambda's async retry tries again (twice, after 1 and 2 more minutes)."""
+    detail = e.read()[:300]
+    if 400 <= e.code < 500 and not rate_limited(e, detail):
+        LOG.error("GitHub %s %s: %s %s", method, path, e.code, detail)
+        return
+    raise e
 
 
 def run_tag(run_id: str) -> str:

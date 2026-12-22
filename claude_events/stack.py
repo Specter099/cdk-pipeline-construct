@@ -17,12 +17,14 @@ from pathlib import Path
 import aws_cdk as cdk
 from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_events as events
-from aws_cdk import aws_events_targets as targets
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_secretsmanager as secretsmanager
+from aws_cdk import aws_sns as sns
 from constructs import Construct
+
+from specter_pipeline.dead_letters import DeadLetters
 
 HERE = Path(__file__).parent
 DEFAULT_SECRET = "claude/pipeline-events-fire"
@@ -36,8 +38,10 @@ class PipelineEventsToClaudeStack(cdk.Stack):
         *,
         secret_name: str = DEFAULT_SECRET,
         console_url: str | None = None,
+        alarm_topic_arn: str | None = None,
         **kwargs,
     ) -> None:
+        """``alarm_topic_arn``: an SNS topic told when an event could not be sent to Claude."""
         super().__init__(scope, construct_id, **kwargs)
         if console_url is not None and not console_url.startswith("https://"):
             raise ValueError(f"console_url must be an https:// URL, got {console_url!r}")
@@ -52,6 +56,12 @@ class PipelineEventsToClaudeStack(cdk.Stack):
         )
         secret = secretsmanager.Secret.from_secret_name_v2(self, "FireSecret", secret_name)
 
+        self.dead_letters = DeadLetters(
+            self,
+            "DeadLetters",
+            subject="Pipeline events to Claude",
+            topic=sns.Topic.from_topic_arn(self, "AlarmTopic", alarm_topic_arn) if alarm_topic_arn else None,
+        )
         self.function = lambda_.Function(
             self,
             "Function",
@@ -64,6 +74,7 @@ class PipelineEventsToClaudeStack(cdk.Stack):
             ),
             memory_size=256,
             timeout=cdk.Duration.seconds(60),
+            on_failure=self.dead_letters.destination(),
             environment={
                 "TABLE_NAME": table.table_name,
                 "SECRET_ID": secret_name,
@@ -111,9 +122,7 @@ class PipelineEventsToClaudeStack(cdk.Stack):
             )
         )
 
-        target = targets.LambdaFunction(
-            self.function, retry_attempts=4, max_event_age=cdk.Duration.hours(1)
-        )
+        target = self.dead_letters.target(self.function)
         events.Rule(
             self,
             "Executions",

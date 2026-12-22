@@ -14,5 +14,5 @@ cattrs==26.2.1
 pytest==9.2.0
 pytest-xdist==3.9.0
 execnet==2.1.2
-ruff==0.17.7
+ruff==0.17.8
 awscli==1.46.3

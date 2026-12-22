@@ -710,6 +710,23 @@ deploy = DeployStep("app", stacks=["AppStack"],
 * Base images are pulled by the Dockerfile as written. Docker Hub limits anonymous pulls per IP,
   and CodeBuild shares IPs, so prefer `public.ecr.aws/docker/library/...` base images.
 
+## Build logs
+
+Every CodeBuild project of a pipeline, CDK Pipelines' own and the PR checks included, logs to a
+CloudWatch log group that keeps 90 days: `/aws/codebuild/<repo>-pipeline/<Stage>/<Step>` for a
+pipeline step and `/aws/codebuild/<project>/builds` for the others. Deleting the pipeline's stack
+deletes them.
+
+A pipeline built before this logged to `/aws/codebuild/<project>`, which CodeBuild creates and
+nothing expires. Those groups stay, with their old logs, until you set a retention on them. This
+sets 90 days on every group under `/aws/codebuild/` that has none, in one region:
+
+```bash
+R=us-east-1; aws logs describe-log-groups --region "$R" --log-group-name-prefix /aws/codebuild/ \
+  --query 'logGroups[?!retentionInDays].[logGroupName]' --output text | grep '^/' | while read -r g; do
+  aws logs put-retention-policy --region "$R" --log-group-name "$g" --retention-in-days 90 && echo "90 days: $g"; done
+```
+
 ## Results on GitHub: commit statuses
 
 Every pipeline run and PR check is posted back to the commit it ran on, so anyone who can read the

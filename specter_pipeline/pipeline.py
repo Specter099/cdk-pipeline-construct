@@ -85,6 +85,7 @@ from .gate import (
 )
 from .notifications import DEFAULT_TIME_ZONE, PipelineEmails
 from .pull_request import PullRequestChecks
+from .retention import expire_build_logs
 from .runtimes import (
     DEFAULT_CDK_CLI_VERSION,
     DEFAULT_NODE_VERSION,
@@ -1009,3 +1010,6 @@ class StandardPipeline(Construct):
                     else None
                 ),
             )
+
+        # --- build logs that expire: every project above, CDK Pipelines' own included ---
+        expire_build_logs(self, f"{name}-pipeline")

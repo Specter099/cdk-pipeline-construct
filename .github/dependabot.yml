@@ -8,3 +8,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      # These pin each other's versions, so one updated alone cannot install.
+      aws-cdk:
+        patterns: ["aws-cdk*", "constructs", "jsii", "publication"]
+    ignore:
+      # jsii pins the version it works with.
+      - dependency-name: typeguard

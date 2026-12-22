@@ -745,8 +745,15 @@ with GitHub Actions:
 
 Every status ends in success, failure or error. A run that is superseded by a newer one, stopped,
 cancelled, or rejected or expired at approval resolves whatever it left pending; a late event cannot
-turn a result back into pending (only a retry can); an older run of the same commit that ends early
-does not hide a newer run. Each description ends with `[run <id>]`, the first 8 characters of the
+turn a result back into pending (only a retry can).
+
+One commit can have more than one run: a pipeline that updates itself starts again on the same
+commit, and both runs can go on. A run that ends without succeeding does not hide another that is
+still going. Once one run has deployed the commit, that success stays: a second run that waits for
+approval, is rejected, is superseded or fails a gate changes nothing that is live, so it changes no
+status either. Only a run that had started deploying replaces the success, if it then fails or is
+stopped. So redeploying a commit by hand shows no pending on GitHub; follow it in the pipeline
+console. Each description ends with `[run <id>]`, the first 8 characters of the
 execution or build id. Statuses link to `console_url` (for example your pipeline console,
 `https://<host>/#pipeline/<name>`) or, without it, to the execution in the AWS console.
 

@@ -152,6 +152,13 @@ def test_a_delete_or_replace_sets_the_floor_high():
     assert d.digest(plan("create"), "main", SHA)["floor"] in ("low", "medium")
 
 
+def test_a_move_is_a_change_the_brief_covers():
+    out = d.digest(plan("move"), "main", SHA)
+    assert out["counts"]["move"] == 1 and out["total"] == 1 and out["floor"] == "low"
+    (entry,) = out["resources"]
+    assert entry["address"] == "terraform_data.new" and entry["moved_from"] == "terraform_data.old"
+
+
 def test_access_resources_set_the_floor_medium():
     p = {"resource_changes": [{"address": "aws_iam_role.x", "type": "aws_iam_role",
                                "change": {"actions": ["update"], "before": {"name": "a", "p": "secret-1"},

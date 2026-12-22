@@ -579,7 +579,8 @@ Not yet: CDK deploys (there is no saved plan to read), and a cost estimate.
 Claude scheduled task about pipeline events, so Claude can debug and fix failures:
 
 * **FAILED**: the failed action, why, the commit, and the last 150 lines of its CodeBuild log
-  (credential-looking strings masked), plus how many times this pipeline failed today.
+  (credential-looking strings masked, and the log marked as data, not instructions), plus how many
+  times this pipeline failed today.
 * **APPROVAL WAITING**: what is waiting, with any Terraform plan summary. Claude never approves.
 * **RECOVERED**: a success that follows a reported failure. Other successes send nothing.
 

@@ -596,6 +596,9 @@ aws secretsmanager create-secret --name claude/pipeline-events-fire \
 cdk -a "python3 claude_events/app.py" deploy -c console_url=https://<your pipeline console>
 ```
 
+An event that could not be sent after three tries is kept for 14 days in the stack's dead-letter
+queue, with an alarm. Add `-c alarm_topic_arn=<SNS topic ARN>` to have the alarm sent somewhere.
+
 ## Contract tests: `specter_pipeline.testing`
 
 Every consumer must prove the same things about its pipeline. Instead of copying a test file:
@@ -756,6 +759,14 @@ name, not a custom one), and the CodeConnections app's token cannot be obtained 
 (GetConnectionToken is an IAM permission, not an API). The KMS key costs $1 a month.
 `commit_statuses=False` leaves the reporter out.
 
+**When GitHub does not answer.** An expired token is renewed and the request sent again. On a rate
+limit or a server error the function fails and Lambda runs it again after one and two more minutes.
+An event that still fails is kept for 14 days in the pipeline's dead-letter queue (`DeadLetters`),
+and an alarm on that queue alerts the notification topic. The email function shares the queue. Each
+message holds the event (`requestPayload`), the function (`requestContext.functionArn`) and the
+error (`responsePayload`); invoke that function with that event to post the result after all. The
+alarm costs $0.10 a month.
+
 ## Approvals and notifications
 
 * The pipeline's notification topic receives failed executions and, when `require_approval` is on,
@@ -792,8 +803,9 @@ name, not a custom one), and the CodeConnections app's token cannot be obtained 
   `approval_timeout=cdk.Duration.hours(...)` (5 to 86400 minutes).
 * `notification_emails` subscribes addresses to the pipeline's own topic. To share one topic across
   pipelines, pass `notification_topic=` instead. For an imported topic (`Topic.from_topic_arn`) CDK
-  cannot edit the policy, so with `drift_schedule` it must already allow `events.amazonaws.com`
-  (and with `readable_emails=False`, `codestar-notifications.amazonaws.com`) to `sns:Publish`.
+  cannot edit the policy, so it must already allow `cloudwatch.amazonaws.com` (the dead-letter
+  alarm), with `drift_schedule` also `events.amazonaws.com`, and with `readable_emails=False` also
+  `codestar-notifications.amazonaws.com`, to `sns:Publish`.
 * Opening a closed deploy stage releases whatever is parked in front of it, which may be an old
   commit. Before turning `deploy_enabled` on, stop that execution.
 
@@ -866,6 +878,9 @@ stack needs the bootstrap bucket as well as the bootstrap roles):
 ```bash
 cdk -a "python3 ci_app.py" deploy -c connection_arn=<the SpecterGitHubConnection ARN>
 ```
+
+Add `-c alarm_topic_arn=<SNS topic ARN>` to be told when a result could not be posted. The topic must
+let `cloudwatch.amazonaws.com` publish; without one the alarm only shows in CloudWatch.
 
 ## Moving a repo onto the pipeline (and retiring its GitHub Actions)
 

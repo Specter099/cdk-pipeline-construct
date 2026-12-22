@@ -90,6 +90,10 @@ def test_function_reads_only_its_pipeline_and_publishes_only_to_the_topic(tpl):
         "sns:Publish",
         "codepipeline:GetPipelineExecution",
         "codepipeline:ListActionExecutions",
+        # CDK's grant to send to the dead-letter queue
+        "sqs:SendMessage",
+        "sqs:GetQueueAttributes",
+        "sqs:GetQueueUrl",
     }
 
 

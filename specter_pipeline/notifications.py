@@ -29,12 +29,13 @@ from pathlib import Path
 
 import aws_cdk as cdk
 from aws_cdk import aws_events as events
-from aws_cdk import aws_events_targets as targets
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_sns as sns
 from constructs import Construct
+
+from .dead_letters import DeadLetters
 
 HANDLER_DIR = Path(__file__).parent / "pipeline_email"
 
@@ -54,17 +55,22 @@ class PipelineEmails(Construct):
         approval_minutes: int | None = None,
         console_url: str | None = None,
         time_zone: str = DEFAULT_TIME_ZONE,
+        dead_letters: DeadLetters | None = None,
     ) -> None:
         """``pipeline_name`` is the CodePipeline's name; emails go to ``topic``. ``approvals``
         also emails when a deploy waits for approval, with the time it expires after
         ``approval_minutes``. ``console_url`` (for example https://<your pipeline console>) is
-        where each email links; without it, the run in the AWS console."""
+        where each email links; without it, the run in the AWS console. ``dead_letters`` keeps the events
+        that fail for good, default a queue of its own with an alarm to ``topic``."""
         super().__init__(scope, construct_id)
         if console_url is not None and not console_url.startswith("https://"):
             raise ValueError(f"console_url must be an https:// URL, got {console_url!r}")
         if not time_zone or " " in time_zone:
             raise ValueError(f"time_zone must be an IANA name like America/New_York, got {time_zone!r}")
 
+        self.dead_letters = dead_letters or DeadLetters(
+            self, "DeadLetters", subject=pipeline_name, topic=topic
+        )
         self.function = lambda_.Function(
             self,
             "Function",
@@ -77,6 +83,7 @@ class PipelineEmails(Construct):
             ),
             memory_size=128,
             timeout=cdk.Duration.seconds(30),
+            on_failure=self.dead_letters.destination(),
             environment={
                 "TOPIC_ARN": topic.topic_arn,
                 "REPO": repo,
@@ -99,9 +106,7 @@ class PipelineEmails(Construct):
             )
         )
 
-        target = targets.LambdaFunction(
-            self.function, retry_attempts=4, max_event_age=cdk.Duration.hours(1)
-        )
+        target = self.dead_letters.target(self.function)
         events.Rule(
             self,
             "Failed",

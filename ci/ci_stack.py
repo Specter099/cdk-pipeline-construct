@@ -12,9 +12,17 @@ The ``ec2-smoke`` check doubles as the live test of EC2 compute: on the Amazon L
 from __future__ import annotations
 
 import aws_cdk as cdk
+from aws_cdk import aws_sns as sns
 from constructs import Construct
 
-from specter_pipeline import CommitStatusReporter, Ec2, Gate, PullRequestChecks, Runtime
+from specter_pipeline import (
+    CommitStatusReporter,
+    DeadLetters,
+    Ec2,
+    Gate,
+    PullRequestChecks,
+    Runtime,
+)
 from specter_pipeline.presets import PIP_AUDIT
 
 REPO = "Specter099/cdk-pipeline-construct"
@@ -58,7 +66,16 @@ CI_GATES = [
 
 
 class LibraryCiStack(cdk.Stack):
-    def __init__(self, scope: Construct, construct_id: str, *, connection_arn: str, **kwargs) -> None:
+    def __init__(
+        self,
+        scope: Construct,
+        construct_id: str,
+        *,
+        connection_arn: str,
+        alarm_topic_arn: str | None = None,
+        **kwargs,
+    ) -> None:
+        """``alarm_topic_arn``: an SNS topic told when a check's result could not be posted."""
         super().__init__(scope, construct_id, **kwargs)
         self.checks = PullRequestChecks(
             self,
@@ -78,4 +95,12 @@ class LibraryCiStack(cdk.Stack):
             repo=REPO,
             pipeline_name=None,
             pr_checks=self.checks.gate_by_project,
+            dead_letters=DeadLetters(
+                self,
+                "DeadLetters",
+                subject=REPO,
+                topic=sns.Topic.from_topic_arn(self, "AlarmTopic", alarm_topic_arn)
+                if alarm_topic_arn
+                else None,
+            ),
         )

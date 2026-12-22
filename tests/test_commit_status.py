@@ -1,9 +1,12 @@
 """Commit statuses: the reporter's resources, and the handler's state machine against a fake GitHub."""
 
+import email.message
+import io
 import json
 import re
 import sys
 import types
+import urllib.error
 
 import pytest
 from aws_cdk.assertions import Template
@@ -86,6 +89,10 @@ def test_reporter_reads_only_its_pipeline_its_builds_and_signs_with_the_app_key(
         "codepipeline:GetPipelineExecution",
         "codepipeline:ListActionExecutions",
         "codebuild:BatchGetBuilds",
+        # CDK's grant to send to the dead-letter queue
+        "sqs:SendMessage",
+        "sqs:GetQueueAttributes",
+        "sqs:GetQueueUrl",
     }
     text = json.dumps(statements)
     assert ":000000000000:demo-pipeline\"" in text
@@ -565,6 +572,68 @@ def test_a_rate_limit_is_retried_and_a_refusal_is_dropped(app, monkeypatch, code
             h.github("POST", "/x", {})
     else:
         assert h.github("POST", "/x", {}) is None
+
+
+# --- when GitHub does not take the request ------------------------------------------------------
+
+
+class FlakyGitHub:
+    """The API behind ``_request``: answers with these errors, one per status or commit call, then
+    normally. Hands out a new token (ghs_1, ghs_2, ...) each time one is asked for."""
+
+    def __init__(self, *errors):
+        self.errors, self.tokens, self.used = list(errors), 0, []
+
+    def __call__(self, method, path, auth, body=None):
+        if path.endswith("/installation"):
+            return {"id": 7}
+        if path.endswith("/access_tokens"):
+            self.tokens += 1
+            return {"token": f"ghs_{self.tokens}"}
+        self.used.append(auth)
+        if self.errors:
+            code, headers, text = self.errors.pop(0)
+            message = email.message.Message()
+            for key, value in headers.items():
+                message[key] = value
+            raise urllib.error.HTTPError(path, code, "x", message, io.BytesIO(text))
+        return {"ok": True}
+
+
+def test_an_expired_token_is_replaced_and_the_request_sent_again(app, monkeypatch):
+    fake = FlakyGitHub((401, {}, b"Bad credentials"))
+    monkeypatch.setattr(h, "_request", fake)
+    assert h.github("POST", "/x", {}) == {"ok": True}
+    assert fake.used == ["ghs_1", "ghs_2"]
+
+
+def test_a_token_refused_twice_is_retried_later_and_not_kept(app, monkeypatch):
+    monkeypatch.setattr(h, "_request", FlakyGitHub((401, {}, b"no"), (401, {}, b"no")))
+    with pytest.raises(urllib.error.HTTPError, match="401"):
+        h.github("POST", "/x", {})
+    assert h._token is None
+
+
+def test_an_event_run_again_after_a_rate_limit_posts_what_was_missing_once(gh, monkeypatch):
+    """The run's result was posted, then GitHub limited the stage's. Lambda runs the event again."""
+    h.handler(pipeline_event("STARTED"))
+    h.handler(stage_event("Gates", "STARTED"))
+    gh.pipeline.actions[RUN] = [action("Gates", "unit", "Failed")]
+    posted = len(gh.posts)
+
+    def limited(method, path, body=None):
+        if method == "POST" and body["context"] == "specter/pipeline/Gates":
+            raise urllib.error.HTTPError(path, 429, "x", {}, None)
+        return gh(method, path, body)
+
+    monkeypatch.setattr(h, "github", limited)
+    with pytest.raises(urllib.error.HTTPError):
+        h.handler(pipeline_event("FAILED"))
+    assert gh.state()["specter/pipeline/Gates"] == "pending"
+    monkeypatch.setattr(h, "github", gh)
+    h.handler(pipeline_event("FAILED"))
+    assert gh.state() == {"specter/pipeline": "failure", "specter/pipeline/Gates": "failure"}
+    assert [b["context"] for _, b in gh.posts[posted:]] == ["specter/pipeline", "specter/pipeline/Gates"]
 
 
 def test_the_setup_script_wraps_the_key_the_way_kms_unwraps_it():

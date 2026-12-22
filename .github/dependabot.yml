@@ -8,3 +8,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # aws-cdk-lib and jsii pin these, so a bump on its own can never install. They move in the PR
+    # that raises aws-cdk-lib.
+    ignore:
+      - dependency-name: aws-cdk-asset-awscli-v1
+      - dependency-name: aws-cdk.asset-awscli-v1
+      - dependency-name: aws-cdk-cloud-assembly-schema
+      - dependency-name: aws-cdk.cloud-assembly-schema
+      - dependency-name: typeguard

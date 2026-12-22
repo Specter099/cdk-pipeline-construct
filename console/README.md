@@ -6,28 +6,39 @@ pipeline's stages and history, with a link to every commit's PR.
 
 ## What an approval shows
 
-Each waiting approval is shown as a **release**: every commit that approving would make live, from
-the live commit (not included) to the newest one, newest first, each with its PR. Main is
-cumulative, so the newest commit contains every PR below it. When four PRs merge while one waits,
-the card reads "Deploy 4 PRs?" and lists all four, including the ones whose own runs were
-superseded on the way.
+Each waiting approval is one card with one recommended button. Main is cumulative, so the newest
+commit contains every PR merged before it. When four PRs merge while one waits, the card asks
+"Deploy PR #54?" and says that one approval ships them all. The older PRs since the live commit,
+including the ones whose own runs were superseded on the way, are folded under **Also included**.
 
-- **Deploy all** approves the newest commit: it closes the older run (its code ships in the newest
-  one, so nothing is dropped) and approves the newest once it reaches the approval. It is offered
-  only when the newest commit's run has passed its checks and is next in line at the approval.
-- While the newest is still in its checks, or queued behind another run, the choice is **Close
-  #N's run, wait for #M** instead. That closes the waiting run and nothing else: you approve the
-  newest when it comes up. The console never approves a commit whose checks have not passed. If
-  the newest commit's run failed or was stopped, the card says so and offers no waiting.
-- **Deploy only up to #N** ships the waiting commit and everything before it; the newer PRs then
+The recommended button depends on where the newest commit's run is:
+
+- **Deploy PR #54**, when that run has passed its checks and is next in line at the approval. It
+  closes the older run (its code ships in the newest one, so nothing is dropped) and approves the
+  newest once it reaches the approval.
+- **Close #51's run, wait for #54**, while the newest is still in its checks or queued behind
+  another run. That closes the waiting run and nothing else: you approve the newest when it comes
+  up. The console never approves a commit whose checks have not passed.
+- **Deploy PR #51**, the waiting commit, when nothing newer can reach the approval. If that is
+  because the newest commit's run failed or was stopped, the card says so and lists the PRs that
+  have to wait under **Not in this deploy**.
+
+**Other options** holds the rarer choices:
+
+- **Deploy only up to PR #51** ships the waiting commit and everything before it; the newer PRs then
   need a second approval. Use it to ship a risky change on its own. In `QUEUED` mode, each queued
-  run comes up for its own approval, oldest first, and the card says so.
+  run comes up for its own approval, oldest first, and the card says so. The waiting commit's own
+  Terraform plan is shown here, next to that choice.
 - **Reject** stops that run only. Its code stays on main and ships with the next approval: to keep a
   PR out, revert it on main.
 
+What changes the decision is never folded: a rollback, a failed newest run, a list that may be
+incomplete, and the Terraform plan of the commit the recommended button deploys. A rollback has no
+recommended button: rolling back and rejecting are shown side by side.
+
 "Newest" means the last commit merged, never the run that started last. A run started by hand, a
-re-run or a rollback of an older commit is not new code: the card lists it under "runs again" and
-says that it, not the newest, reaches the approval next if the waiting run is closed. When the
+re-run or a rollback of an older commit is not new code: the card names it as not in the list and
+says when it, not the newest, reaches the approval next if the waiting run is closed. When the
 commit live now is newer than the waiting one (after a rollback, or in `PARALLEL` mode), the card
 says that approving is a **rollback** and lists the PRs it would take out. When the waiting commit
 is already live, the card says so and does not count it as new.

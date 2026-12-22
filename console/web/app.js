@@ -78,14 +78,25 @@ const canApprove = (pipeline, w) => Boolean(w.commit) && approvable(pipeline.nam
 
 // --- the approval card -------------------------------------------------------------------------
 //
-// One card per waiting approval, shown as a release: every commit that approving would make live,
-// from the live one (exclusive) to the newest, newest first, each with its PR. The branch is
-// cumulative, so the newest commit contains every PR below it: closing an older run never drops
-// its code, and rejecting a run does not keep its PR out (only a revert does). Only one run waits
-// at the approval at a time; a newer merge queues behind it.
+// One card per waiting approval, built around one commit and one recommended button: the newest
+// commit, or the waiting one when no newer run can reach the approval. The branch is cumulative, so
+// the newest commit contains every PR merged before it: those are folded under "Also included".
+// Closing an older run never drops its code, and rejecting a run does not keep its PR out (only a
+// revert does). The rarer choices are folded under "Other options". What changes the decision (a
+// rollback, a failed newest run, a list that may be incomplete, the plan of what the button deploys)
+// is never folded. Only one run waits at the approval at a time; a newer merge queues behind it.
 
 const compareUrl = (c, base) =>
   c && base && c.repo && base.sha !== c.sha ? `https://github.com/${c.repo}/compare/${base.sha}...${c.sha}` : null;
+
+// A closed section. The page redraws itself on every refresh, so what the reader opened is
+// remembered and stays open.
+const unfolded = new Set();
+function fold(key, summary, ...children) {
+  const node = el("details", { class: "fold", open: unfolded.has(key) }, el("summary", {}, summary), ...children);
+  node.addEventListener("toggle", () => (node.open ? unfolded.add(key) : unfolded.delete(key)));
+  return node;
+}
 
 const planList = (plans) =>
   plans && plans.length > 0 && el("div", { class: "plans" },
@@ -135,7 +146,7 @@ const plural = (list, one, many) => (list.length > 1 ? many : one);
 const shipsText = (list) => (list.length ? `It ships ${names(list)}.` : "It deploys the live commit again.");
 
 const planBlock = (label, plans, briefs) =>
-  ((plans && plans.length) || (briefs && briefs.length)) &&
+  ((plans && plans.length > 0) || (briefs && briefs.length > 0)) &&
   el("div", { class: "plan-block" }, el("div", { class: "mut small" }, label), planList(plans), briefList(briefs));
 
 // Everything the card and its decision panel say, worked out once. ``latest`` is the newest commit
@@ -150,9 +161,12 @@ function release(pipeline, w) {
   const at = Math.max(0, list.findIndex((c) => c.role === "waiting"));
   const rest = list.slice(0, at); // merged after the waiting commit
   const each = pipeline.mode === "QUEUED"; // queued runs each come up for approval on their own
+  const alive = state === "next" || state === "queued" || state === "running";
+  const lead = alive ? 0 : at;
   return {
-    list, latest, state, at, rest,
-    alive: state === "next" || state === "queued" || state === "running",
+    latest, state, rest, alive,
+    main: list[lead], // the commit the card is about: what its recommended button deploys or waits for
+    older: list.slice(lead + 1).filter((c) => !c.alreadyLive), // merged before it, so contained in it
     again: Boolean(list[at].alreadyLive),
     next: w.next || null,
     rollback: w.rollback || [],
@@ -164,39 +178,56 @@ function release(pipeline, w) {
   };
 }
 
-function prRow(c, i, r) {
+function prRow(c, r) {
   const tag = c.role === "newest"
     ? { next: ["newest", "Newest · checks passed"],
         queued: ["newest", "Newest · checks passed, in line"],
         running: ["building", "Newest · checks running"] }[r.state] || ["bad", `Newest · its run ${human(c.status)}`]
-    : c.role === "waiting" ? ["waiting", c.alreadyLive ? "At the approval · already live" : "At the approval"]
-      : i > r.at || r.alive ? ["in", "In this deploy"] : ["in", "Waits for a passing run"];
+    : c.role === "waiting" ? ["waiting", c.alreadyLive ? "At the approval · already live" : "At the approval"] : null;
   return el("li", { class: c.role === "newest" && r.state === "running" ? "building" : "" },
     el("code", {}, c.short),
     // a squash merge's title ends in "(#54)": the chip beside it already says so
     el("span", { class: "t" }, c.pr ? c.title.replace(` (#${c.pr})`, "") : c.title),
     link(c.url, prName(c), "chip"),
     el("div", { class: "sub" },
-      el("span", { class: `tag ${tag[0]}` }, tag[1]),
+      tag && el("span", { class: `tag ${tag[0]}` }, tag[1]),
       c.role === "included" && c.status === "Failed" && el("span", { class: "mut small" }, "its own run failed"),
       c.body && el("details", { class: "message" }, el("summary", {}, "Full commit message"), el("pre", {}, c.body))));
 }
+const prRows = (list, r) => el("ul", { class: "prs" }, ...list.map((c) => prRow(c, r)));
 
 const REVERT = "Rejecting doesn't take a PR off main: to leave one out, revert it, and the revert gets its own run.";
 
-// What else the approver must know, as [kind, lead, text] notes above the list.
+// Why the card points at this commit, and what its button leads to. Null when the headline says it all.
+function reason(w, r, mayApprove) {
+  const name = prName(r.main);
+  const kind = r.older.every((c) => c.pr) ? "PR" : "commit";
+  const older = `the ${r.older.length > 1 ? `${r.older.length} ` : ""}older ${plural(r.older, kind, `${kind}s`)}`;
+  const deploys = `so this one approval deploys ${plural(r.older, "both", "them all")}.`;
+  if (!r.alive) return r.older.length ? `${name} already contains ${older}, ${deploys}` : null;
+  const newest = `${name} is the newest${r.older.length ? ` and already contains ${older}` : ""}`;
+  const idle = r.again ? ` The run at the approval now is for ${ref(w.commit)}, which is already live.` : "";
+  // the AWS console answers only the run at the approval, which is not the newest
+  const how = mayApprove ? `Close the older run now, then approve ${name} when it comes up here.`
+    : `In the AWS console, reject the older run, then approve ${name} when it comes up.`;
+  if (r.state === "running") return `${newest}, but its checks are still running.${idle} ${how}`;
+  if (r.state === "queued") return `${newest}, but another run is ahead of it in line.${idle} ${how}`;
+  if (!mayApprove) return `${newest}.${idle} ${how}`;
+  return `${newest}${r.older.length ? `, ${deploys}` : "."}${idle}`;
+}
+
+// What else the approver must know, as [kind, lead, text] notes that are always in view.
 function notes(w, r, live) {
   const found = [];
   const comesNext = (c) => (r.next && r.next.sha === c.sha ? " It comes up next if you close this run." : "");
   if (r.rollback.length) {
     found.push(["warn", "This rolls back. ", `${live.short} is live and newer than ${w.commit.short}: approving takes ${names(r.rollback)} off live.`]);
   }
-  if (r.state === "running") {
-    found.push(["", `${prName(r.latest)} is still in its checks. `, r.next && r.next.sha !== r.latest.sha
-      ? `If you close this run, ${r.next.short} (${prName(r.next)}) comes up first: it is already through its checks.`
-      : "It needs your approval once it passes."]);
+  if (r.state === "running" && r.next && r.next.sha !== r.latest.sha) {
+    found.push(["", `${prName(r.next)} comes up first. `,
+      `If you close this run, ${r.next.short} is next at the approval: it is already through its checks.`]);
   } else if (r.state === "queued") {
-    found.push(["", `${prName(r.latest)} is in line behind ${r.next ? `${r.next.short} (${prName(r.next)})` : "another run"}. `,
+    found.push(["", `${r.next ? prName(r.next) : "Another run"} comes up first. `,
       "Each queued run comes up for approval on its own."]);
   } else if (r.state === "stopped") {
     found.push(["warn", `${prName(r.latest)}'s run ${human(r.latest.status)}. `,
@@ -225,29 +256,33 @@ function approval(pipeline, w) {
     return card;
   }
   const r = release(pipeline, w);
-  const { list, latest, rest, upTo } = r;
+  const { latest, rest, upTo, main: lead, older } = r;
   const live = "live" in w ? w.live : pipeline.live; // what this approval's stage last deployed
+  const mayApprove = canApprove(pipeline, w);
+  const key = (name) => [pipeline.name, w.stage, w.execution, name].join("/");
 
   const ask = r.rollback.length ? `Roll back to ${w.commit.short}?`
-    : r.state === "next" ? `Deploy ${count(r.ships)}?`
-      : r.alive ? `${count(r.ships)} in line`
-        : upTo.length > 1 ? `Deploy ${count(upTo)}?`
-          : r.again ? `Deploy ${w.commit.short} again?` : `Deploy ${w.commit.short}?`;
-  const intro = live && !w.includedUnknown
-    ? `Everything merged since live ${live.short}${live.pr ? ` (PR #${live.pr})` : ""}, newest first.`
-    : "Newest first.";
-  // the furthest this approval can lead to, for the links to GitHub
-  const top = r.alive ? list[0] : w.commit;
-  const links = [];
-  if (r.rollback.length) {
-    links.push(link(compareUrl(live, w.commit), `What the rollback removes (${w.commit.short}…${live.short})`, "chip"));
-  } else if (live) {
-    const all = compareUrl(top, live);
-    if (all) links.push(link(all, `All changes on GitHub (${live.short}…${top.short})`, "chip"));
-    const mine = r.alive && rest.length && compareUrl(w.commit, live);
-    if (mine) links.push(link(mine, `Only up to ${ref(w.commit)} (${live.short}…${w.commit.short})`, "chip"));
-  } else if (top.repo) {
-    links.push(link(`https://github.com/${top.repo}/commits/${top.sha}`, `History on GitHub up to ${top.short}`, "chip"));
+    : r.state === "next" ? `Deploy ${prName(lead)}?`
+      : r.alive ? `Wait for ${prName(lead)}`
+        : `Deploy ${prName(lead)}${r.again ? " again" : ""}?`;
+  const why = r.rollback.length ? null : reason(w, r, mayApprove);
+
+  const changes = r.rollback.length
+    ? link(compareUrl(live, w.commit), `What the rollback removes (${w.commit.short}…${live.short})`, "chip")
+    : !live
+      ? lead.repo && link(`https://github.com/${lead.repo}/commits/${lead.sha}`, `History on GitHub up to ${lead.short}`, "chip")
+      : compareUrl(lead, live) && link(compareUrl(lead, live), `All changes on GitHub (${live.short}…${lead.short})`, "chip");
+
+  // the plan of what the recommended button deploys stays in view; the waiting run's own plan
+  // matters only for deploying that run alone, so it goes with that choice
+  const ownPlan = planBlock(`The plan of ${w.commit.short}`, w.plans, w.briefs);
+  let plan = ownPlan;
+  if (r.alive) {
+    const queued = r.queuedLatest || {};
+    plan = planBlock(`The plan of ${lead.short}`, queued.plans, queued.briefs) ||
+      (ownPlan && el("p", { class: "mut small" }, r.state === "running"
+        ? `The Terraform plan of ${lead.short} shows here once its checks pass.`
+        : `No Terraform plan was found for ${lead.short}.`));
   }
 
   card.append(...[
@@ -255,64 +290,64 @@ function approval(pipeline, w) {
       el("span", { class: "eyebrow" }, `${pipeline.name} · ${w.stage}`),
       el("span", { class: "mut small" }, `waiting ${ago(w.since)}`)),
     el("h3", { class: "ask" }, ask),
-    list.length > 1 && el("p", { class: "mut small intro" }, `${intro} Each commit contains the ones below it.`),
-    ...notes(w, r, live).map(([kind, lead, text]) => el("div", { class: `explain ${kind}` }, el("strong", {}, lead), text)),
-    el("ul", { class: "prs" }, ...list.map((c, i) => prRow(c, i, r))),
-    links.length > 0 && el("div", { class: "links" }, ...links),
+    why && el("p", { class: "why" }, why),
+    ...notes(w, r, live).map(([kind, bold, text]) => el("div", { class: `explain ${kind}` }, el("strong", {}, bold), text)),
+    prRows([lead], r),
+    older.length > 0 && fold(key("included"), `Also included (${older.length})`, prRows(older, r)),
+    r.state === "stopped" && fold(key("left out"), `Not in this deploy (${rest.length})`, prRows(rest, r)),
+    changes && el("div", { class: "links" }, changes),
     pipeline.pathFilters && el("p", { class: "mut small" },
       "Merges that changed only ignored paths start no run, so they aren't listed. They still deploy."),
-    r.state === "next" && r.queuedLatest
-      ? planBlock(`If you deploy all: the plan of ${latest.short}`, r.queuedLatest.plans, r.queuedLatest.briefs)
-      : null,
-    planBlock(r.state === "next" ? `If you deploy only up to ${ref(w.commit)}: the plan of ${w.commit.short}` : `The plan of ${w.commit.short}`,
-      w.plans, w.briefs),
+    plan,
     el("dl", { class: "meta" },
       el("dt", {}, "Live now"), el("dd", {}, live ? commitLine(live) : el("span", { class: "mut" }, "not found in the recent runs read")),
       w.expires && el("dt", {}, "Expires"), w.expires && el("dd", {}, `${until(w.expires)} (${when(w.expires)})`)),
   ].filter(Boolean));
 
-  if (!canApprove(pipeline, w)) {
+  if (!mayApprove) {
     card.append(link(consoleUrl(pipeline.name), "Answer in the AWS console", "button"),
       el("p", { class: "mut small" }, "This console is not set up to approve this pipeline."));
     return card;
   }
 
-  const only = (moment) => `${upTo.length > 1 ? "Deploy only up to" : "Deploy only"} ${prName(w.commit)} ${moment}`;
-  const choices = [];
-  if (r.rollback.length) {
-    choices.push(["Approved", "ghost", `Roll back to ${w.commit.short}`]);
-  } else if (r.state === "next") {
-    choices.push(["ApproveLatest", "approve big",
-      r.ships.length > 1 ? `Deploy all ${count(r.ships)} (${latest.short})` : `Deploy ${prName(latest)} (${latest.short})`]);
-    choices.push(["Approved", "ghost", only("first")]);
-  } else if (r.alive) {
-    choices.push(["Wait", "approve big", `Close ${ref(w.commit)}'s run, wait for ${ref(latest)}`]);
-    choices.push(["Approved", "ghost", only("now")]);
-  } else {
-    choices.push(["Approved", "approve big", upTo.length > 1 ? `Deploy ${count(upTo)} (${w.commit.short})` : `Approve ${w.commit.short}`]);
-  }
-  choices.push(["Rejected", "reject", "Reject…"]);
-
+  const button = (decision, cls, label) => el("button", { class: cls, onclick: () => open(decision) }, label);
+  const reject = button("Rejected", "reject", "Reject…");
   const slot = el("div");
-  const buttons = el("div", { class: "choices" },
-    ...choices.map(([decision, cls, label]) => el("button", { class: cls, onclick: () => open(decision) }, label)));
-  const hint = el("p", { class: "mut small hint" },
-    r.alive && rest.length
-      ? `${upTo.length > 1 ? `Deploying only up to ${ref(w.commit)}` : `Deploying ${ref(w.commit)} alone`} means ` +
-        `${names(rest)} ${plural(rest, "needs", "need")} ${r.second}. `
-      : "",
-    r.state === "running" || r.state === "queued" ? `Closing the run doesn't approve ${ref(latest)}: you do that when it comes up. ` : "",
-    REVERT);
-  card.append(buttons, hint, slot);
+  const hideWhileDeciding = [];
+  if (r.rollback.length) {
+    // neither choice is recommended, so neither is folded away
+    hideWhileDeciding.push(el("div", { class: "choices" }, button("Approved", "ghost", `Roll back to ${w.commit.short}`), reject));
+    card.append(hideWhileDeciding[0], slot);
+  } else {
+    const recommended = el("div", { class: "choices" },
+      r.state === "next" ? button("ApproveLatest", "approve big", `Deploy ${prName(lead)}`)
+        : r.alive ? button("Wait", "approve big", `Close ${ref(w.commit)}'s run, wait for ${ref(lead)}`)
+          : button("Approved", "approve big", `Deploy ${prName(lead)}${r.again ? " again" : ""}`));
+    const only = r.alive && button("Approved", "ghost",
+      `${upTo.length > 1 ? "Deploy only up to" : "Deploy only"} ${prName(w.commit)} ${r.state === "next" ? "first" : "now"}`);
+    const mine = r.alive && live && compareUrl(w.commit, live);
+    const others = el("div", { class: "choices" }, only, reject);
+    const hint = el("p", { class: "mut small hint" },
+      r.alive
+        ? `${upTo.length > 1 ? `Deploying only up to ${ref(w.commit)}` : `Deploying ${ref(w.commit)} alone`} means ` +
+          `${names(rest)} ${plural(rest, "needs", "need")} ${r.second}. `
+        : "",
+      REVERT);
+    const options = fold(key("options"), "Other options",
+      r.alive && ownPlan,
+      mine && el("div", { class: "links" }, link(mine, `Only up to ${ref(w.commit)} (${live.short}…${w.commit.short})`, "chip")),
+      others, hint);
+    // the waiting run's plan stays readable while its deploy is being confirmed
+    hideWhileDeciding.push(recommended, ...(r.alive && ownPlan ? [others, hint] : [options]));
+    card.append(recommended, options, slot);
+  }
 
   function open(decision) {
     deciding = true;
-    buttons.hidden = true;
-    hint.hidden = true;
+    hideWhileDeciding.forEach((node) => (node.hidden = true));
     slot.replaceChildren(panel(pipeline, w, decision, r, live, () => {
       deciding = false;
-      buttons.hidden = false;
-      hint.hidden = false;
+      hideWhileDeciding.forEach((node) => (node.hidden = false));
       slot.replaceChildren();
     }));
   }

@@ -242,7 +242,7 @@ input, textarea {
   width: 100%; font: inherit; color: var(--fg); background: var(--card);
   border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px;
 }
-input:focus, textarea:focus, button:focus-visible, a:focus-visible {
+input:focus, textarea:focus, button:focus-visible, a:focus-visible, summary:focus-visible {
   outline: 2px solid var(--acc); outline-offset: 2px;
 }
 textarea { min-height: 72px; resize: vertical; }
@@ -334,8 +334,26 @@ textarea { min-height: 72px; resize: vertical; }
 .choices .big { grid-column: 1 / -1; min-height: 56px; font-size: 1.05rem; }
 .choices button:only-child { grid-column: 1 / -1; }
 
-/* --- the release: every PR an approval would make live, newest first ------------------------- */
-.intro { margin: 0 0 4px; }
+/* --- the release: the commit the card is about, and what is folded away ----------------------- */
+.why { margin: 0 0 4px; }
+.fold { margin: 12px 0; border: 1px solid var(--line); border-radius: 12px; }
+.fold > summary {
+  display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 10px 14px;
+  cursor: pointer; font-weight: 600; list-style: none;
+}
+.fold > summary::-webkit-details-marker { display: none; }
+.fold > summary::before {
+  content: ""; width: 7px; height: 7px; flex-shrink: 0; margin-right: 2px;
+  border-right: 2px solid var(--mut); border-bottom: 2px solid var(--mut);
+  transform: rotate(-45deg); transition: transform .15s ease;
+}
+.fold[open] > summary::before { transform: rotate(45deg); }
+.fold > :not(summary) { margin-left: 14px; margin-right: 14px; }
+.fold > :last-child:not(summary) { margin-bottom: 14px; }
+/* the list fills its section edge to edge */
+.fold > .prs:last-child { margin: 0; border: 0; border-top: 1px solid var(--line); border-radius: 0 0 12px 12px; }
+.fold > .choices { margin-top: 4px; }
+.fold > .links { margin-bottom: 12px; }
 .prs { list-style: none; margin: 12px 0; padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--card-2); }
 .prs li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px 10px; align-items: center; padding: 10px 12px; border-top: 1px solid var(--line); }
 .prs li:first-child { border-top: 0; }
@@ -345,7 +363,6 @@ textarea { min-height: 72px; resize: vertical; }
 .prs .t { font-weight: 600; min-width: 0; }
 .prs .sub { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
 .prs .sub .message { flex-basis: 100%; margin-top: 2px; }
-.tag.in { color: var(--fg); background: var(--card); border: 1px solid var(--line); }
 .tag.bad { color: var(--bad); background: var(--bad-bg); }
 .plan-block { margin: 12px 0 4px; }
 .plan-block > .small { margin-bottom: -6px; }

@@ -6,8 +6,8 @@ result to the commit it deployed, so it reads like GitHub Actions did:
 * ``specter/pipeline``          the whole execution: pending, then success, failure or error
 * ``specter/pipeline/<Stage>``  each stage (Source, Build, UpdatePipeline, Assets, Gates, Deploy);
                                 the deploy stage says when it is waiting for approval
-* ``specter/<gate>``            each PR check (CodeBuild's own status, which it posts under its
-                                default name, is kept as well)
+* ``specter/<gate>``            each PR check (CodeBuild also posts its own status for these;
+                                require the ``specter/`` one)
 
 The run's status is ``pipeline``, not ``deploy``: a run on the branch goes through Source, Build
 and Gates before anything deploys, and only ``specter/pipeline/Deploy`` is the deploy itself.

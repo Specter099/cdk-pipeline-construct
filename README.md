@@ -172,8 +172,8 @@ publishing, the gates, the deploy, post-deploy steps and every pull-request chec
   and toolchain set-up are only proven on x86.
 * **What to check first.** Your own `install` must work on arm64: a Python package with native
   code and no `aarch64` wheel builds from source (or fails), and a downloaded binary must be the
-  arm64 build. Not yet proven on a live pipeline: try it on one repo, watch a full run and a PR
-  check, then roll it out.
+  arm64 build. Four repos have run on ARM since December 2026; still, try a new repo with a
+  full run and a PR check first.
 
 ```python
 from specter_pipeline import Arch, StandardPipeline
@@ -524,7 +524,7 @@ CodeBuild project per root, started by an EventBridge schedule:
   credentials) both fail the build: the log says which.
 * Reports that are not drift:
   * The check plans the branch head, not the last applied commit. A merged change waiting at the
-    approval that changes a root output or adds a `moved` block also exits 2.
+    approval that changes a root output also exits 2. One that only adds a `moved` block does not.
   * A check that runs while `Deploy-<root>` applies compares half-applied infrastructure with the
     state from before the apply. Schedule the check away from release times.
 * Each root gets its own schedule rule (an EventBridge rule takes at most 5 targets) and its own
@@ -720,7 +720,7 @@ with GitHub Actions:
 | --- | --- |
 | `specter/pipeline` | the whole execution: pending, then success (every stage, so the deploy and post-deploy steps, succeeded), failure or error |
 | `specter/pipeline/<Stage>` | each stage: Source, Build, UpdatePipeline, Assets, Gates, Deploy. The deploy stage says "Waiting for approval" while it waits |
-| `specter/<gate>` | each PR check. CodeBuild's own `AWS CodeBuild <region> (<project>)` status is off, so each check shows once; with `commit_statuses=False` that is the one you get instead |
+| `specter/<gate>` | each PR check. CodeBuild's own `AWS CodeBuild <region> (<project>)` status also shows on webhook-triggered builds: AWS posts it even with `reportBuildStatus` off, which the construct sets. Require the `specter/` one; with `commit_statuses=False` CodeBuild's is the only one |
 
 Every status ends in success, failure or error. A run that is superseded by a newer one, stopped,
 cancelled, or rejected or expired at approval resolves whatever it left pending; a late event cannot

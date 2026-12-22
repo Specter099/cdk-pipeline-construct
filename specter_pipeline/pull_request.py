@@ -36,6 +36,7 @@ from constructs import Construct
 
 from .compute import Ec2, build_environment, build_timeout, project_prefix
 from .gate import BASE_ENV, Gate
+from .retention import expire_build_logs
 from .runtimes import (
     DEFAULT_NODE_VERSION,
     DEFAULT_TERRAFORM_VERSION,
@@ -201,3 +202,4 @@ class PullRequestChecks(Construct):
             projects[gate.name] = project
 
         self.projects = projects
+        expire_build_logs(self)

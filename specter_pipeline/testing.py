@@ -1474,7 +1474,7 @@ def _drift_project(template: Template, root: TerraformRoot, repo_name: str | Non
 #: The settings of a drift project, as the construct writes them (no secondary sources, no
 #: batch builds, no VPC).
 _DRIFT_PROJECT_KEYS = frozenset({
-    "Artifacts", "Cache", "Description", "EncryptionKey", "Environment", "Name", "ServiceRole",
+    "Artifacts", "Cache", "Description", "EncryptionKey", "Environment", "LogsConfig", "Name", "ServiceRole",
     "Source", "SourceVersion", "TimeoutInMinutes", "Triggers", "Tags",
 })
 

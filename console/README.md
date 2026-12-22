@@ -67,7 +67,10 @@ Approving goes through a separate function and role, never the read API:
   pipelines, with your user name as the session's source identity, so CloudTrail names you. The
   approval's summary reads `via pipeline-console by <you> for <sha>`.
 - Every attempt, refused or not, is written to a DynamoDB audit table (point-in-time recovery,
-  kept when the stack is deleted). The function can only add records.
+  kept when the stack is deleted). The function can only add records. A decision has two, with the
+  same `attempt` id: `attempting`, written before it is sent (if that write fails, nothing is
+  decided), and its outcome. An `attempting` record without an outcome means the outcome's own write
+  failed or the function was cut off: the function's log and CloudTrail say what happened.
 - Approving needs a sign-in at most `fresh_sign_in_minutes` old; otherwise the page sends you
   through the passkey prompt again.
 

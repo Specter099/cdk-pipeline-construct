@@ -6,7 +6,9 @@ commit the page showed, and that no newer commit has arrived that the page did n
 token never reaches the browser. The decision is made under a separate approver role, with the
 signed-in user as the session's source identity, so CloudTrail names the person.
 
-Every attempt, refused or not, is written to the audit table.
+Every attempt, refused or not, is written to the audit table. A decision is recorded twice under one
+``attempt`` id: as "attempting" before it is sent (if that fails, nothing is sent) and with its
+outcome after. Once a decision is sent, a failed audit write is logged and the answer stays true.
 """
 
 from __future__ import annotations
@@ -229,7 +231,9 @@ def queued_latest(client, request: dict) -> str:
     )
 
 
-def approve_latest(client, request: dict, who: str, role_arn: str, sts, make_client, sleep, record) -> dict:
+def approve_latest(
+    client, request: dict, who: str, role_arn: str, sts, make_client, sleep, begin, record
+) -> dict:
     """Close the waiting older run, then approve the newest once it reaches the approval.
 
     The newest commit contains the older one, so closing the older run drops none of its code.
@@ -237,6 +241,7 @@ def approve_latest(client, request: dict, who: str, role_arn: str, sts, make_cli
     target = queued_latest(client, request)
     skip = {**request, "decision": "Rejected", "comment": f"folded into {request['latest'][:7]}"}
     token, commit = fresh_token(client, skip)
+    begin(f"closing this run, then approving {request['latest'][:7]}")
     skipped = decide(skip, token, commit, who, role_arn, sts, make_client)
     record(skip, "rejected", skipped)
     approve = {
@@ -279,9 +284,10 @@ def _codepipeline_with(credentials: dict):
     )
 
 
-def audit(table, who: str, request: dict | None, outcome: str, detail: str) -> None:
+def audit(table, who: str, request: dict | None, outcome: str, detail: str, attempt: str) -> None:
     item = {
         "id": {"S": str(uuid.uuid4())},
+        "attempt": {"S": attempt},
         "at": {"S": datetime.now(UTC).isoformat()},
         "user": {"S": who},
         "outcome": {"S": outcome},
@@ -306,6 +312,30 @@ def handler(event: dict, context: object, clients: dict | None = None) -> dict:
     who = identity(claims)
     headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
     request = None
+    attempt = str(uuid.uuid4())
+
+    def begin(detail: str) -> None:
+        """Record the decision about to be sent. No record, no decision."""
+        try:
+            audit(dynamodb, who, request, "attempting", detail, attempt)
+        except Exception:
+            log.exception("audit table not writable; refusing to decide")
+            raise Refused(
+                503, "audit", "This could not be written to the audit table, so nothing was decided. Try again."
+            ) from None
+
+    def record(req: dict | None, outcome: str, detail: str) -> None:
+        """Record what happened. It has happened, so a failed write must not change the answer: the
+        log keeps the record instead."""
+        try:
+            audit(dynamodb, who, req, outcome, detail, attempt)
+        except Exception:
+            log.exception(
+                "audit record not written: %s",
+                json.dumps({"attempt": attempt, "user": who, "outcome": outcome, "detail": detail,
+                            **{k: (req or {}).get(k) for k in ("pipeline", "execution", "sha")}}),
+            )
+
     try:
         # bearer token, not a cookie, but check the origin as well: writes come from the page only
         if headers.get("origin") != os.environ["ORIGIN"]:
@@ -323,18 +353,18 @@ def handler(event: dict, context: object, clients: dict | None = None) -> dict:
         if request["decision"] == "ApproveLatest":
             result = approve_latest(
                 codepipeline, request, who, role_arn, sts, make_client,
-                clients.get("sleep") or time.sleep,
-                lambda req, outcome, detail: audit(dynamodb, who, req, outcome, detail),
+                clients.get("sleep") or time.sleep, begin, record,
             )
             return response(200, result)
         token, commit = fresh_token(codepipeline, request)
+        begin(f"sending {request['decision']} for {commit['short']}")
         summary = decide(request, token, commit, who, role_arn, sts, make_client)
     except Refused as refused:
-        audit(dynamodb, who, request, f"refused:{refused.code}", refused.message)
+        record(request, f"refused:{refused.code}", refused.message)
         return response(refused.status, {"error": refused.message, "code": refused.code, **refused.extra})
     except Exception:
         log.exception("approval failed")
-        audit(dynamodb, who, request, "error", "unexpected failure; see the function's logs")
+        record(request, "error", "unexpected failure; see the function's logs")
         return response(502, {"error": "Could not reach CodePipeline. Nothing may have been decided: look again."})
-    audit(dynamodb, who, request, request["decision"].lower(), summary)
+    record(request, request["decision"].lower(), summary)
     return response(200, {"decision": request["decision"], "summary": summary})

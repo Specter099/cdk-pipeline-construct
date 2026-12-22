@@ -175,7 +175,7 @@ def test_repos_come_from_the_accounts_pipelines(monkeypatch):
 
 def test_one_failing_repo_does_not_stop_the_others_but_fails_the_run(monkeypatch, capsys):
     monkeypatch.setenv("CONSTRUCT", CONSTRUCT)
-    monkeypatch.setattr(u, "connection_token", lambda: "secret-token")
+    monkeypatch.setattr(u, "connection_token", lambda source: "secret-token")
     monkeypatch.setattr(u, "latest_release", lambda gh, construct: (TAG, NEW))
     monkeypatch.setattr(u, "pipeline_repos", lambda owner: ["octo/bad", "octo/good"])
 
@@ -193,6 +193,24 @@ def test_one_failing_repo_does_not_stop_the_others_but_fails_the_run(monkeypatch
     assert u.main() == 0
     monkeypatch.setattr(u, "pipeline_repos", lambda owner: [])
     assert u.main() == 1, "no pipelines at all means something is wrong"
+
+
+def test_the_token_comes_from_the_source_repos_credential(monkeypatch, tmp_path):
+    """Real git, with a helper that answers only for the source repo, as CodeBuild's does."""
+    helper = tmp_path / "helper"
+    helper.write_text(
+        "#!/bin/sh\n"
+        f"grep -qx 'path={CONSTRUCT}.git' && printf 'username=x\\npassword=tok\\n' || exit 0\n"
+    )
+    helper.chmod(0o755)
+    config = tmp_path / "gitconfig"
+    config.write_text(f"[credential]\n\thelper = {helper}\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.chdir(tmp_path)
+    assert u.connection_token(CONSTRUCT) == "tok"
+    with pytest.raises(SystemExit, match="no GitHub credential for octo/other: .+"):
+        u.connection_token("octo/other")
 
 
 # --- the stack ---------------------------------------------------------------------------------

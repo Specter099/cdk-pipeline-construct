@@ -60,11 +60,14 @@ class GitHub:
             raise RuntimeError(f"GitHub {method} {path}: {e.code} {detail}") from e
 
 
-def connection_token() -> str:
-    """The GitHub token CodeBuild cloned this build's source with, from its git credential helper."""
+def connection_token(source: str) -> str:
+    """The GitHub token CodeBuild cloned this build's source with, from its git credential helper.
+
+    The helper answers for the project's own source repo, so the request names it: git leaves the
+    path out unless ``useHttpPath`` is on."""
     answer = subprocess.run(
-        ["git", "credential", "fill"],
-        input="protocol=https\nhost=github.com\n\n",
+        ["git", "-c", "credential.useHttpPath=true", "credential", "fill"],
+        input=f"protocol=https\nhost=github.com\npath={source}.git\n\n",
         capture_output=True, text=True, check=False, timeout=60,
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
     )
@@ -72,7 +75,8 @@ def connection_token() -> str:
         key, _, value = line.partition("=")
         if key == "password" and value:
             return value
-    raise SystemExit("no GitHub credential: is git-credential-helper on in the buildspec?")
+    # git's own words, never its output: that is where a credential would be.
+    raise SystemExit(f"no GitHub credential for {source}: {answer.stderr.strip()[-500:]}")
 
 
 def aws(*args: str) -> dict:
@@ -173,7 +177,8 @@ def update(gh: GitHub, repo: str, construct: str, tag: str, sha: str, *, dry_run
     if pulls:
         return f"{pulls[0]['html_url']} was closed, not opening it again"
     if dry_run:
-        return f"would open a pull request for {tag}"
+        access = "" if info.get("permissions", {}).get("push") else " (but GitHub shows no push access)"
+        return f"would open a pull request for {tag}{access}"
 
     if gh("GET", f"repos/{repo}/git/ref/heads/{branch}") is None:
         tip = gh("GET", f"repos/{repo}/git/ref/heads/{base}")["object"]["sha"]
@@ -207,7 +212,7 @@ def update(gh: GitHub, repo: str, construct: str, tag: str, sha: str, *, dry_run
 def main() -> int:
     construct = os.environ["CONSTRUCT"]
     dry_run = os.environ.get("DRY_RUN", "") == "true"
-    gh = GitHub(connection_token())
+    gh = GitHub(connection_token(construct))
     release = latest_release(gh, construct)
     if release is None:
         print(f"{construct} has no release yet; nothing to do")

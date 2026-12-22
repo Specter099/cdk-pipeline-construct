@@ -83,7 +83,7 @@ from .gate import (
     names_path,
     snapshot_commands,
 )
-from .notifications import DEFAULT_TIME_ZONE, PipelineEmails
+from .notifications import DEFAULT_TIME_ZONE, PipelineEmails, warn_if_unheard
 from .pull_request import PullRequestChecks
 from .runtimes import (
     DEFAULT_CDK_CLI_VERSION,
@@ -880,6 +880,7 @@ class StandardPipeline(Construct):
                 self.notification_topic.add_subscription(
                     subscriptions.EmailSubscription(email)
                 )
+            warn_if_unheard(self, self.notification_topic)
         else:
             self.notification_topic = notification_topic
             scheduled = drift_schedule is not None or (

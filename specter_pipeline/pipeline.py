@@ -70,6 +70,7 @@ from .brief import (
 )
 from .compute import Ec2, build_environment, build_timeout
 from .costs import COST_TAG_KEY, PipelineBudget
+from .dead_letters import DeadLetters
 from .drift import TerraformDriftChecks
 from .gate import (
     BASE_ENV,
@@ -907,6 +908,13 @@ class StandardPipeline(Construct):
                 topic=self.notification_topic,
             )
 
+        # --- events the functions below could not handle: kept, and an alarm to the topic ---
+        self.dead_letters: DeadLetters | None = None
+        if readable_emails or commit_statuses:
+            self.dead_letters = DeadLetters(
+                self, "DeadLetters", subject=f"{name}-pipeline", topic=self.notification_topic
+            )
+
         # Not the approval action's own SNS option either way: its message carries the approval
         # token.
         self.emails: PipelineEmails | None = None
@@ -922,6 +930,7 @@ class StandardPipeline(Construct):
                 approval_minutes=approval_minutes,
                 console_url=console_url,
                 time_zone=email_time_zone,
+                dead_letters=self.dead_letters,
             )
         else:
             # The CodeStar rule (raw JSON emails; the format AWS Chatbot reads). The id stays
@@ -1008,4 +1017,5 @@ class StandardPipeline(Construct):
                     if self.pull_request_checks is not None
                     else None
                 ),
+                dead_letters=self.dead_letters,
             )

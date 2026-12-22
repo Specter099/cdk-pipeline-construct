@@ -43,6 +43,8 @@ from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_logs as logs
 from constructs import Construct
 
+from .dead_letters import DeadLetters
+
 #: The KMS alias of the GitHub App's signing key. One per account, shared by every pipeline in it.
 DEFAULT_APP_KEY = "alias/specter-pipeline-github-status"
 
@@ -68,11 +70,13 @@ class CommitStatusReporter(Construct):
         app_key: str = DEFAULT_APP_KEY,
         console_url: str | None = None,
         pr_checks: Mapping[str, str] | None = None,
+        dead_letters: DeadLetters | None = None,
     ) -> None:
         """``pipeline_name`` is the CodePipeline's name (None: PR checks only); ``pr_checks``
         maps each PR-check CodeBuild project name to its gate name. ``console_url`` (for example
         the pipeline console's https://host) is where each deploy status links; without it, the
-        AWS console's execution page."""
+        AWS console's execution page. ``dead_letters`` keeps the events that fail for good, default
+        a queue and alarm of its own, which no topic hears."""
         super().__init__(scope, construct_id)
         if console_url is not None and not console_url.startswith("https://"):
             raise ValueError(f"console_url must be an https:// URL, got {console_url!r}")
@@ -84,6 +88,7 @@ class CommitStatusReporter(Construct):
             # Its status, specter/pipeline, would be the same context as the pipeline run's.
             raise ValueError("a PR check cannot be named 'pipeline': specter/pipeline is the run's")
         subject = pipeline_name or repo
+        self.dead_letters = dead_letters or DeadLetters(self, "DeadLetters", subject=subject)
 
         if not app_key.startswith("alias/"):
             raise ValueError(f"app_key must be a KMS alias (alias/...), got {app_key!r}")
@@ -99,6 +104,7 @@ class CommitStatusReporter(Construct):
             ),
             memory_size=128,
             timeout=cdk.Duration.seconds(30),
+            on_failure=self.dead_letters.destination(),
             environment={
                 "REPO": repo,
                 "APP_KEY": app_key,
@@ -132,11 +138,7 @@ class CommitStatusReporter(Construct):
                 )
             )
 
-        target = targets.LambdaFunction(
-            self.function,
-            retry_attempts=4,
-            max_event_age=cdk.Duration.hours(1),
-        )
+        target = self.dead_letters.target(self.function)
         if pipeline_name is not None:
             self._pipeline_rules(pipeline_name, target)
         if checks:

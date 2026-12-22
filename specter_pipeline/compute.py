@@ -56,6 +56,12 @@ EC2_ARM_IMAGE = codebuild.LinuxArmBuildImage.AMAZON_LINUX_2023_STANDARD_4_0
 EC2_IMAGES = {Arch.X86_64: EC2_IMAGE, Arch.ARM64: EC2_ARM_IMAGE}
 
 
+def project_prefix(name: str) -> str:
+    """``name`` as the start of a CodeBuild project name, which allows letters, digits, hyphens and
+    underscores but no dots. Same rule as the bucket names: dots become hyphens."""
+    return name.replace(".", "-")
+
+
 def compute_type(memory_gb: int) -> codebuild.ComputeType:
     """The Lambda compute type for ``memory_gb``."""
     try:

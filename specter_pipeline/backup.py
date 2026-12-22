@@ -43,7 +43,7 @@ from aws_cdk import aws_iam as iam
 from aws_cdk import aws_sns as sns
 from constructs import Construct
 
-from .compute import build_environment
+from .compute import build_environment, project_prefix
 from .runtimes import Arch, Runtime
 
 #: The action's name in the Build stage, and the step name in its project's description.
@@ -234,7 +234,7 @@ class GitHistoryBackup(Construct):
         self.project = codebuild.Project(
             self,
             "Project",
-            project_name=f"{name_prefix}-history-backup",
+            project_name=f"{project_prefix(name_prefix)}-history-backup",
             description=f"Git history backup for {repo}",
             # Full history: CodeBuild clones every commit when no depth is set.
             source=codebuild.Source.git_hub(

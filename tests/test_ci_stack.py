@@ -79,6 +79,13 @@ def test_the_audit_upgrades_the_venvs_own_pip_first():
     assert install[0] == "python -m pip install --upgrade pip"
 
 
+def test_the_audit_skips_only_the_two_docutils_advisories():
+    (audit,) = [g for g in CI_GATES if g.name == "dependency-audit"]
+    assert audit.commands == [
+        "pip-audit --skip-editable --ignore-vuln CVE-2026-144963 --ignore-vuln CVE-2026-144966"
+    ]
+
+
 def test_every_gate_installs_with_the_exact_versions():
     for gate in CI_GATES:
         for cmd in gate.install:

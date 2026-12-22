@@ -22,6 +22,11 @@ NAME_PREFIX = "cdk-pipeline-construct"
 DEV_INSTALL = ["pip install -r requirements-dev.txt -c constraints-dev.txt"]
 LINT_INSTALL = "pip install ruff -c constraints-dev.txt"
 
+#: Advisories the audit skips, all in docutils 0.19 (fixed in 0.23.1). It comes with awscli, whose
+#: newest release (1.46.3) allows no later docutils, and awscli is a test dependency only: nothing
+#: that installs specter-pipeline gets it. Remove both once awscli accepts docutils 0.23.1.
+IGNORED_ADVISORIES = ("CVE-2026-144963", "CVE-2026-144966")
+
 CI_GATES = [
     # Lint needs ruff alone, not aws-cdk-lib and the rest of the dev install. The constraints
     # file pins it, so this is the same ruff the dev install would bring.
@@ -32,7 +37,7 @@ CI_GATES = [
     Gate("tests", ["pytest -q -n auto"], Runtime.PYTHON_NODE, install=DEV_INSTALL, ec2=Ec2("medium", 30)),
     Gate(
         "dependency-audit",
-        ["pip-audit --skip-editable"],
+        [" ".join(["pip-audit --skip-editable", *(f"--ignore-vuln {v}" for v in IGNORED_ADVISORIES)])],
         Runtime.PYTHON,
         # pip-audit audits the whole venv, pip included: the pip that venv bundles has known
         # advisories, so bring it up to date first.

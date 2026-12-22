@@ -23,6 +23,7 @@ APPS = {
     "ci_app.py": ({"connection_arn": CONN}, "CdkPipelineConstructCi"),
     "tools_app.py": ({}, "ClaudePipelineTools"),
     "claude_events/app.py": ({}, "PipelineEventsToClaude"),
+    "updater/app.py": ({"connection_arn": CONN}, "PipelinePinUpdater"),
     "console/app.py": ({"settings": "console/settings.example.toml"}, "PipelineConsole"),
 }
 

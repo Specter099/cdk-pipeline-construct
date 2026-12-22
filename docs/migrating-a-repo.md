@@ -23,10 +23,8 @@ and nothing reaches production before step 6, which a person approves.
 - `pipeline_stack.py` with `StandardPipeline(..., deploy_enabled=_flag(context "specter:deploy_enabled"))`,
   gates that match the repo's existing Actions checks one for one, and
   `tests/pipeline/test_pipeline_stack.py` calling `specter_pipeline.testing.assert_standard_contract`.
-- Pin the construct by commit SHA in `requirements-pipeline.txt` and copy
-  [`consumer/specter-pipeline-update.yml`](../consumer/specter-pipeline-update.yml) to
-  `.github/workflows/` (and turn on *Actions > General > Allow GitHub Actions to create and approve
-  pull requests*).
+- Pin the construct by commit SHA in `requirements-pipeline.txt`. The updater (`updater/` here)
+  opens a PR for each new release once the pipeline exists; the repo needs nothing for it.
 - `cdk.json`: `"specter:deploy_enabled": false`. Actions keeps deploying.
 - A person deploys the pipeline stack once (`cdk deploy -a "python3 pipeline_app.py"` with the
   account's profile). After that it updates itself from `main`.
@@ -64,7 +62,6 @@ One PR deletes every workflow that runs on `pull_request` or on pushes to branch
 repeats a gate (tests, lint, synth, security scans the presets already run). Keep workflows the
 pipeline does not replace, and say why in the PR, for example:
 
-- `specter-pipeline-update.yml` (picks up construct releases);
 - a plan or diff that is posted as a PR comment (the pipeline's PR checks are static, so that
   comment can be the only preview of a change; github-as-code keeps `terraform-personal.yml` for
   this);

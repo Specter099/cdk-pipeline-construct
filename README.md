@@ -917,13 +917,29 @@ them until that pin moves. Releases make moving it routine:
 1. **Release.** Bump `version` in `pyproject.toml` in a PR. When it merges,
    `.github/workflows/release.yml` tags the merge commit `v<version>` and publishes a GitHub
    release with generated notes. A merge that keeps the version releases nothing.
-2. **Pick it up.** Each consumer has `.github/workflows/specter-pipeline-update.yml`, a copy of
-   [`consumer/specter-pipeline-update.yml`](consumer/specter-pipeline-update.yml). Every Monday
-   (or on demand) it reads the latest release, and if the pin is older it opens a PR that moves
-   `requirements-pipeline.txt` to the release's commit SHA with the tag in a comment
-   (`...git@<sha>  # v0.6.0`). The pin stays a SHA; the PR runs the repo's checks like any other.
-   It needs the repository setting *Actions > General > Allow GitHub Actions to create and approve
-   pull requests*; without it the run fails and its summary links the change to open by hand.
+2. **Pick it up.** The updater (`updater/`, stack `PipelinePinUpdater`, one per account) runs in
+   CodeBuild every Monday. For every repo that a pipeline in the account builds from, if the pin is
+   older than the latest release it opens a PR that moves `requirements-pipeline.txt` to the
+   release's commit SHA with the tag in a comment (`...git@<sha>  # v0.6.0`), and closes its own PRs
+   for earlier releases. The PR runs the repo's checks like any other; closing it skips that
+   release. Nothing needs setting up in the repo.
+
+Deploy the updater once, and again after a change to `updater/`:
+
+```bash
+cdk -a "python3 updater/app.py" deploy -c connection_arn=<the SpecterGitHubConnection ARN> -c notification_emails=<address>
+```
+
+A run that could not update some repo fails and is emailed to `notification_emails`. To run it now
+(add `--environment-variables-override name=DRY_RUN,value=true` to only list what it would do):
+
+```bash
+aws codebuild start-build --project-name specter-pipeline-updater
+```
+
+It writes to GitHub with the shared connection's own token, which CodeBuild gives a build through
+`git-credential-helper`. See `updater/stack.py` for what that token reaches and why the build never
+runs code from its checkout.
 
 ## Development
 

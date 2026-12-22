@@ -484,7 +484,7 @@ def test_a_docker_deploy_is_privileged_on_the_arm_image_with_the_arm_node():
     assert env["Type"] == "ARM_CONTAINER" and env["Image"] == EC2_ARM_IMAGE.image_id
     assert env["ComputeType"] == "BUILD_GENERAL1_SMALL"
     cmds = c.step_commands(t, "Deploy-app")
-    assert any("node-v22.22.0-linux-arm64.tar.gz" in x for x in cmds)
+    assert any("node-v22.24.0-linux-arm64.tar.gz" in x for x in cmds)
     assert not any("linux-x64" in x for x in cmds)
     # nothing else is privileged or on the ARM EC2 image
     for name, res in c.projects(t).items():

@@ -24,7 +24,7 @@ from aws_cdk import aws_codebuild as codebuild
 
 #: Node used for ``Runtime.PYTHON_NODE``. Must satisfy the frontends' engines
 #: field (a consumer requires >=22.22).
-DEFAULT_NODE_VERSION = "v22.22.0"
+DEFAULT_NODE_VERSION = "v22.24.0"
 
 #: Pinned so every run uses the same CLI (an unpinned CLI deploys with whatever
 #: shipped that day).
@@ -130,14 +130,17 @@ def python_prelude(*, ec2: bool = False) -> list[str]:
 #: https://nodejs.org/dist/<version>/SHASUMS256.txt in a reviewed change.
 NODE_LINUX_X64_SHA256 = {
     "v22.22.0": "c33c39ed9c80deddde77c960d00119918b9e352426fd604ba41638d6526a4744",
+    "v22.24.0": "041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463",
 }
 
 #: SHA-256 of ``node-<version>-linux-arm64.tar.gz``, for ARM Lambda steps. Copied from
 #: ``SHASUMS256.txt`` after verifying ``SHASUMS256.txt.sig`` with the releaser's key listed in
 #: nodejs/node's README (v22.22.0: Marco Ippolito, CC68 F5A3 106F F448 322E 48ED 27F5 E38D
-#: 5B0A 215F). Add a version only with the matching x64 hash, in a reviewed change.
+#: 5B0A 215F; v22.24.0: Antoine du Hamel, 5BE8 A3F6 C8A5 C01D 106C 0AD8 20B1 A390 B168 D356).
+#: Add a version only with the matching x64 hash, in a reviewed change.
 NODE_LINUX_ARM64_SHA256 = {
     "v22.22.0": "25ba95dfb96871fa2ef977f11f95ea90818c8fa15c0f2110771db08d4ba423be",
+    "v22.24.0": "c43161714546e5d65752727747aa2cec49248b03429bc26d406a8c1b097cee85",
 }
 
 _NODE_SHA256 = {"x64": NODE_LINUX_X64_SHA256, "arm64": NODE_LINUX_ARM64_SHA256}

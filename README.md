@@ -119,6 +119,7 @@ Lambda compute has no instance, so there is no EC2 user data. The per-repo hooks
 | Extra IAM for a step | `policy_statements=[...]` |
 | Repo-specific logic | the repo's own script (e.g. `scripts/ci-local.sh`), called from `commands` |
 | Inspect the deployed templates | `Gate(uses_assembly=True)` reads `cdk.out` |
+| Show the approver what will change | `Gate(approval_summary_file="plan-summary.txt")` (see "Approvals and notifications") |
 | Skip runs for docs-only pushes | `StandardPipeline(ignore_paths=["docs/**", "**/*.md"])` (below) |
 | Track what the pipeline costs | always tagged `specter:pipeline=<repo name>`; `monthly_budget_usd=5` adds a budget (below) |
 | Repo name longer than 23 characters | `StandardPipeline(name="short-name")`: AWS resource names (and the cost tag) use it; GitHub still sees the real repo |
@@ -817,6 +818,10 @@ alarm costs $0.10 a month.
   which AWS Chatbot can read.
 * The approval carries the commit ID and message, and its review link opens that commit on GitHub.
   Check them before approving: an older execution can be waiting ahead of a newer one.
+* A gate can tell the approver what the deploy will change, as a Terraform plan does: with
+  `Gate("plan", [...], approval_summary_file="plan-summary.txt")` the first line of that file (cut
+  to 300 characters) is shown in the approval, its email and the console. The pipeline fails if the
+  gate did not write it.
 * An unanswered approval expires after 48 hours, which fails the execution. Change it with
   `approval_timeout=cdk.Duration.hours(...)` (5 to 86400 minutes).
 * `notification_emails` subscribes addresses to the pipeline's own topic. Without it, and with no

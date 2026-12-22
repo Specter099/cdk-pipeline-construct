@@ -720,7 +720,7 @@ with GitHub Actions:
 | --- | --- |
 | `specter/pipeline` | the whole execution: pending, then success (every stage, so the deploy and post-deploy steps, succeeded), failure or error |
 | `specter/pipeline/<Stage>` | each stage: Source, Build, UpdatePipeline, Assets, Gates, Deploy. The deploy stage says "Waiting for approval" while it waits |
-| `specter/<gate>` | each PR check. CodeBuild's own `AWS CodeBuild <region> (<project>)` status is off, so each check shows once; with `commit_statuses=False` that is the one you get instead |
+| `specter/<gate>` | each PR check. CodeBuild's own `AWS CodeBuild <region> (<project>)` status also shows on webhook-triggered builds: AWS posts it even with `reportBuildStatus` off, which the construct sets. Require the `specter/` one; with `commit_statuses=False` CodeBuild's is the only one |
 
 Every status ends in success, failure or error. A run that is superseded by a newer one, stopped,
 cancelled, or rejected or expired at approval resolves whatever it left pending; a late event cannot

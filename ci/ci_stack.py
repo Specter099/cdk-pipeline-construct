@@ -2,8 +2,8 @@
 
 Every pull request to Specter099/cdk-pipeline-construct gets a commit status per check, from the
 same webhook path that consuming repos use: ``specter/<check>`` from ``CommitStatusReporter`` (it
-needs the GitHub App set up; CodeBuild's own status is off). Nothing here deploys anything, and the PR-check roles
-hold only CloudWatch Logs and the GitHub connection token.
+needs the GitHub App set up). CodeBuild posts its own status as well. Nothing here deploys anything,
+and the PR-check roles hold only CloudWatch Logs and the GitHub connection token.
 
 The ``ec2-smoke`` check doubles as the live test of EC2 compute: on the Amazon Linux 2023 standard
 6.0 image it must find Python 3.12 (selected through pyenv) and the pinned Node 22.
@@ -68,7 +68,8 @@ class LibraryCiStack(cdk.Stack):
             connection_arn=connection_arn,
             gates=CI_GATES,
             name_prefix=NAME_PREFIX,
-            # The reporter below posts specter/<check>; CodeBuild's own would show each check twice.
+            # The reporter below posts specter/<check>. CodeBuild ignores this for webhook builds
+            # and posts its own status too (see PullRequestChecks).
             report_build_status=False,
         )
         # Results as specter/<check>: CodeBuild reports its own under its default name only.

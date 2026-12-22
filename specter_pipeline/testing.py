@@ -44,7 +44,7 @@ from .brief import (
     DEFAULT_BRIEF_MODEL,
     brief_commands,
 )
-from .compute import EC2_ARM_IMAGE, EC2_IMAGE
+from .compute import EC2_ARM_IMAGE, EC2_IMAGE, project_prefix
 from .drift import drift_commands
 from .gate import (
     Assembly,
@@ -235,7 +235,7 @@ def pr_projects(template: Template, name_prefix: str) -> dict:
     return {
         lid: res
         for lid, res in projects(template).items()
-        if str(res["Properties"].get("Name", "")).startswith(f"{name_prefix}-pr-")
+        if str(res["Properties"].get("Name", "")).startswith(f"{project_prefix(name_prefix)}-pr-")
     }
 
 
@@ -262,6 +262,7 @@ def _construct_generated(props: dict, pr_prefix: str | None = None) -> bool:
     if str(props.get("Description", "")).startswith("Pipeline step "):
         return True
     if pr_prefix is not None:
+        pr_prefix = project_prefix(pr_prefix)
         return str(props.get("Name", "")).startswith((f"{pr_prefix}-pr-", f"{pr_prefix}-drift-"))
     return str(props.get("Description", "")).startswith(("PR check ", "Terraform drift check "))
 
@@ -1461,7 +1462,7 @@ def _drift_project(template: Template, root: TerraformRoot, repo_name: str | Non
     found = [
         r["Properties"] for r in projects(template).values()
         if (
-            str(r["Properties"].get("Name", "")) == f"{repo_name}-drift-{root.name}"
+            str(r["Properties"].get("Name", "")) == f"{project_prefix(repo_name)}-drift-{root.name}"
             if repo_name
             else str(r["Properties"].get("Name", "")).endswith(f"-drift-{root.name}")
         )
@@ -1823,7 +1824,7 @@ def _assert_history_backup(
     through the pipeline's connection, runs exactly the construct's commands, has a put-only role
     plus the connection token, and reports failures. Without it: no such project. ``name`` is the
     pipeline's ``name=`` when it set one (default: the repo's name)."""
-    name = name or repo.partition("/")[2]
+    name = project_prefix(name or repo.partition("/")[2])
     found = {
         lid: r for lid, r in projects(template).items()
         if r["Properties"].get("Name") == f"{name}-history-backup"
@@ -1901,7 +1902,7 @@ def assert_pr_checks(
     found = pr_projects(template, name_prefix)
     reported = _reported_by_commit_status_function(template)
     assert {r["Properties"]["Name"] for r in found.values()} == {
-        f"{name_prefix}-pr-{g.name}" for g in gates if g.runs_on_pull_requests
+        f"{project_prefix(name_prefix)}-pr-{g.name}" for g in gates if g.runs_on_pull_requests
     }, "PR check projects differ from the gates"
     for res in found.values():
         props = res["Properties"]
@@ -2119,6 +2120,7 @@ def assert_standard_contract(
     ``PreDeploy-<name>``). ``ec2_steps`` names any other EC2 project."""
     assert repo.partition("/")[2], f"repo must be 'owner/name', got {repo!r}"
     name = name or repo.partition("/")[2]
+    projects_named = project_prefix(name)  # CodeBuild project names hold no dots
     expected_ec2 = set(ec2_steps)
     runtimes: dict[str, Runtime] = {}
     assembly_on_ec2 = assembly is not None and assembly.ec2 is not None
@@ -2129,12 +2131,12 @@ def assert_standard_contract(
     for g in gates:
         runtimes[f"Gate-{g.name}"] = g.runtime
         # a uses_assembly gate's PR check synthesizes first, on Python+Node
-        runtimes[f"{name}-pr-{g.name}"] = Runtime.PYTHON_NODE if g.uses_assembly else g.runtime
+        runtimes[f"{projects_named}-pr-{g.name}"] = Runtime.PYTHON_NODE if g.uses_assembly else g.runtime
         if g.ec2 is not None:
             expected_ec2.add(f"Gate-{g.name}")
         pr_on_ec2 = g.ec2 is not None or (g.uses_assembly and assembly_on_ec2)
         if pr_on_ec2 and pull_request_checks and g.runs_on_pull_requests:
-            expected_ec2.add(f"{name}-pr-{g.name}")
+            expected_ec2.add(f"{projects_named}-pr-{g.name}")
     declared = {f"Post-{step.name}" for step in post_deploy}
     # Pipeline steps only (a PR check of a repo named "Post-..." is not one), found both by the
     # project's description and by the pipeline's own action names, which a description edit
@@ -2168,8 +2170,8 @@ def assert_standard_contract(
         runtimes[f"PreDeploy-{deploy_step.name}"] = deploy_step.runtime
     for root in _roots(terraform):
         if drift:
-            expected_ec2.add(f"{name}-drift-{root.name}")
-            runtimes[f"{name}-drift-{root.name}"] = Runtime.TERRAFORM
+            expected_ec2.add(f"{projects_named}-drift-{root.name}")
+            runtimes[f"{projects_named}-drift-{root.name}"] = Runtime.TERRAFORM
         expected_ec2 |= {f"Plan-{root.name}", f"Deploy-{root.name}"}
         runtimes[f"Plan-{root.name}"] = Runtime.TERRAFORM
         runtimes[f"Deploy-{root.name}"] = Runtime.TERRAFORM
@@ -2232,7 +2234,7 @@ def assert_standard_contract(
         assert_drift_checks(template, roots, name, repo, base_branch)
     # Secrets reach only the Plan, Deploy and drift check of a root that declares them.
     holders = {f"{kind}-{r.name}" for r in roots if r.secrets for kind in ("Plan", "Deploy")}
-    holders |= {f"{name}-drift-{r.name}" for r in roots if r.secrets}
+    holders |= {f"{projects_named}-drift-{r.name}" for r in roots if r.secrets}
     for res in projects(template).values():
         spec = _read_buildspec(res["Properties"]) or {}
         if spec.get("env", {}).get("secrets-manager"):

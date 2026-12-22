@@ -23,7 +23,7 @@ from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_sns as sns
 from constructs import Construct
 
-from .compute import build_environment, build_timeout
+from .compute import build_environment, build_timeout, project_prefix
 from .runtimes import (
     DEFAULT_NODE_VERSION,
     DEFAULT_TERRAFORM_VERSION,
@@ -97,7 +97,7 @@ class TerraformDriftChecks(Construct):
             project = codebuild.Project(
                 self,
                 f"Drift-{root.name}",
-                project_name=f"{name_prefix}-drift-{root.name}",
+                project_name=f"{project_prefix(name_prefix)}-drift-{root.name}",
                 description=f"Terraform drift check '{root.name}' for {repo}",
                 source=codebuild.Source.git_hub(
                     owner=owner, repo=repo_name, branch_or_ref=branch, webhook=False,

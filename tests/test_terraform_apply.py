@@ -1342,8 +1342,8 @@ def test_plan_bucket(tpl):
     (res,) = [r for r in tpl.find_resources("AWS::S3::Bucket").values()
               if r["Properties"].get("BucketNamePrefix") == "demo-tfplan"]
     rules = res["Properties"]["LifecycleConfiguration"]["Rules"]
-    # 48-hour default approval timeout: kept 2 days, plus one
-    assert [r["ExpirationInDays"] for r in rules] == [3]
+    # 48-hour default approval timeout: two waits of 2 days, plus one
+    assert [r["ExpirationInDays"] for r in rules] == [5]
     c.assert_plan_bucket(tpl, "demo")
 
 
@@ -1352,7 +1352,16 @@ def test_plan_retention_outlasts_a_long_approval():
     t = tf_build(approval_timeout=Duration.days(10))
     (res,) = [r for r in t.find_resources("AWS::S3::Bucket").values()
               if r["Properties"].get("BucketNamePrefix") == "demo-tfplan"]
-    assert [r["ExpirationInDays"] for r in res["Properties"]["LifecycleConfiguration"]["Rules"]] == [11]
+    assert [r["ExpirationInDays"] for r in res["Properties"]["LifecycleConfiguration"]["Rules"]] == [21]
+
+
+@pytest.mark.parametrize(("approval_days", "kept"), [(2, 30), (14, 30), (15, 31), (45, 91), (60, 121)])
+def test_the_pipelines_files_outlast_a_long_approval(approval_days, kept):
+    from aws_cdk import Duration
+    t = tf_build(approval_timeout=Duration.days(approval_days))
+    (res,) = [r for r in t.find_resources("AWS::S3::Bucket").values()
+              if r["Properties"].get("BucketNamePrefix") == "demo-pipeline"]
+    assert [r["ExpirationInDays"] for r in res["Properties"]["LifecycleConfiguration"]["Rules"]] == [kept]
 
 
 def test_who_can_reach_the_saved_plan(tpl):

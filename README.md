@@ -172,8 +172,8 @@ publishing, the gates, the deploy, post-deploy steps and every pull-request chec
   and toolchain set-up are only proven on x86.
 * **What to check first.** Your own `install` must work on arm64: a Python package with native
   code and no `aarch64` wheel builds from source (or fails), and a downloaded binary must be the
-  arm64 build. Not yet proven on a live pipeline: try it on one repo, watch a full run and a PR
-  check, then roll it out.
+  arm64 build. Four repos have run on ARM since December 2026; still, try a new repo with a
+  full run and a PR check first.
 
 ```python
 from specter_pipeline import Arch, StandardPipeline
@@ -524,7 +524,7 @@ CodeBuild project per root, started by an EventBridge schedule:
   credentials) both fail the build: the log says which.
 * Reports that are not drift:
   * The check plans the branch head, not the last applied commit. A merged change waiting at the
-    approval that changes a root output or adds a `moved` block also exits 2.
+    approval that changes a root output also exits 2. One that only adds a `moved` block does not.
   * A check that runs while `Deploy-<root>` applies compares half-applied infrastructure with the
     state from before the apply. Schedule the check away from release times.
 * Each root gets its own schedule rule (an EventBridge rule takes at most 5 targets) and its own

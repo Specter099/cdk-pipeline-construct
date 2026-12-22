@@ -904,6 +904,10 @@ Nothing is deployed by the checks, and their roles hold only logs and the connec
 * The checks are deployed from `main`. A PR that changes `ci/ci_stack.py` is still checked by the
   deployed projects until someone redeploys after the merge.
 
+The same stack backs up this repo's Git history every day (it has no pipeline to do it): the
+bundle goes to `pipeline-history/Specter099/cdk-pipeline-construct/` in the shared backup bucket.
+It reports a failed backup to `alarm_topic_arn` (below); synth warns without one.
+
 Deploy it once, into a CDK-bootstrapped account (the commit-status function is an asset, so the
 stack needs the bootstrap bucket as well as the bootstrap roles):
 
@@ -911,8 +915,9 @@ stack needs the bootstrap bucket as well as the bootstrap roles):
 cdk -a "python3 ci_app.py" deploy -c connection_arn=<the SpecterGitHubConnection ARN>
 ```
 
-Add `-c alarm_topic_arn=<SNS topic ARN>` to be told when a result could not be posted. The topic must
-let `cloudwatch.amazonaws.com` publish; without one the alarm only shows in CloudWatch.
+Add `-c alarm_topic_arn=<SNS topic ARN>` to be told when a result could not be posted or the
+history backup failed. The topic must let `cloudwatch.amazonaws.com` and `events.amazonaws.com`
+publish; without one the alarm only shows in CloudWatch.
 
 ## Moving a repo onto the pipeline (and retiring its GitHub Actions)
 

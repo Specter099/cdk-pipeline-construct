@@ -112,9 +112,11 @@ def test_a_dotted_repo_name_is_a_valid_group_name():
         assert re.fullmatch(r"[A-Za-z0-9._/#-]{1,512}", name), name
 
 
-def test_this_repos_own_checks_expire_too():
+def test_this_repos_own_checks_and_history_backup_expire_too():
     stack = LibraryCiStack(cdk.App(), "S", connection_arn=CONN, env=ENV)
-    assert len(_groups(Template.from_stack(stack))) == 4
+    names = set(_groups(Template.from_stack(stack)).values())
+    assert len(names) == 5  # four checks and the backup
+    assert "/aws/codebuild/cdk-pipeline-construct-history-backup/builds" in names
 
 
 def test_a_project_with_its_own_log_settings_is_left_alone():

@@ -1,29 +1,34 @@
-"""This repo's own CI stack: PR checks only, least privilege, the EC2 smoke check on EC2."""
+"""This repo's own CI stack: PR checks and a history backup, least privilege, the EC2 smoke check on EC2."""
 
 import json
 
 import aws_cdk as cdk
 import pytest
-from aws_cdk.assertions import Template
+from aws_cdk.assertions import Annotations, Match, Template
 
-from ci.ci_stack import CI_GATES, NAME_PREFIX, LibraryCiStack
+from ci.ci_stack import CI_GATES, HISTORY_BACKUP, NAME_PREFIX, REPO, LibraryCiStack
 from specter_pipeline import testing as c
 from specter_pipeline.compute import EC2_IMAGE
 
 CONN = "arn:aws:codeconnections:us-east-1:000000000000:connection/abc"
 
 
+TOPIC = f"arn:aws:sns:us-east-1:{'0' * 12}:alerts"
+
+
+def _stack(**kwargs):
+    return LibraryCiStack(cdk.App(), "Ci", connection_arn=CONN,
+                          env=cdk.Environment(account="0" * 12, region="us-east-1"), **kwargs)
+
+
 @pytest.fixture(scope="module")
 def tpl():
-    app = cdk.App()
-    stack = LibraryCiStack(app, "Ci", connection_arn=CONN,
-                           env=cdk.Environment(account="0" * 12, region="us-east-1"))
-    return Template.from_stack(stack)
+    return Template.from_stack(_stack(alarm_topic_arn=TOPIC))
 
 
-def test_one_pr_check_per_gate_and_nothing_else(tpl):
+def test_one_pr_check_per_gate_and_the_history_backup_and_nothing_else(tpl):
     names = {r["Properties"]["Name"] for r in c.projects(tpl).values()}
-    assert names == {f"{NAME_PREFIX}-pr-{g.name}" for g in CI_GATES}
+    assert names == {f"{NAME_PREFIX}-pr-{g.name}" for g in CI_GATES} | {f"{NAME_PREFIX}-history-backup"}
     assert not tpl.find_resources("AWS::CodePipeline::Pipeline")
 
 
@@ -110,3 +115,44 @@ def test_lint_installs_only_the_pinned_ruff():
 def test_the_suite_runs_in_parallel():
     (tests,) = [g for g in CI_GATES if g.name == "tests"]
     assert tests.commands == ["pytest -q -n auto"]
+
+
+# --- the history backup (this repo has no pipeline to carry it) ----------------------------------
+
+
+def test_the_history_backup_runs_daily_and_can_only_put_under_this_repos_prefix(tpl):
+    ((project_id, project),) = [(k, r["Properties"]) for k, r in c.projects(tpl).items()
+                                if r["Properties"]["Name"].endswith("-history-backup")]
+    env = {v["Name"]: v["Value"] for v in project["Environment"]["EnvironmentVariables"]}
+    assert env["SOURCE_BACKUP_BUCKET"] == HISTORY_BACKUP.bucket
+    assert env["SOURCE_BACKUP_PREFIX"] == f"pipeline-history/{REPO}/"
+    assert project["Triggers"] == {"Webhook": False}  # the schedule only, never a push or a pull request
+    (rule,) = [r["Properties"] for r in tpl.find_resources("AWS::Events::Rule").values()
+               if "ScheduleExpression" in r["Properties"]]
+    assert rule["ScheduleExpression"] == HISTORY_BACKUP.history_schedule
+    assert rule["Targets"][0]["Arn"] == {"Fn::GetAtt": [project_id, "Arn"]}
+    s3 = [s for p in tpl.find_resources("AWS::IAM::Policy").values()
+          for s in p["Properties"]["PolicyDocument"]["Statement"] if "s3:" in json.dumps(s["Action"])]
+    (put,) = s3
+    assert put["Action"] == "s3:PutObject"
+    assert f"{HISTORY_BACKUP.bucket}/pipeline-history/{REPO}/*" in json.dumps(put["Resource"])
+
+
+def test_a_failed_history_backup_is_sent_to_the_alarm_topic(tpl):
+    (rule,) = [r["Properties"] for r in tpl.find_resources("AWS::Events::Rule").values()
+               if "history" in json.dumps(r["Properties"].get("Description", "")) and "EventPattern" in r["Properties"]]
+    assert [t["Arn"] for t in rule["Targets"]] == [TOPIC]
+    assert not tpl.find_resources("AWS::SNS::Topic")
+
+
+def test_without_an_alarm_topic_synth_says_that_nobody_hears_a_failure():
+    stack = _stack()
+    found = Annotations.from_stack(stack).find_warning("*", Match.string_like_regexp("alarm_topic_arn"))
+    assert len(found) == 1
+
+
+def test_no_github_actions_workflow_backs_up_the_repo():
+    from pathlib import Path
+
+    workflows = Path(__file__).parent.parent / ".github" / "workflows"
+    assert not [p.name for p in workflows.glob("*.y*ml") if "backup" in p.read_text().lower()]

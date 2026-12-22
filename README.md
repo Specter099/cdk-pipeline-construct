@@ -802,7 +802,8 @@ alarm costs $0.10 a month.
   Check them before approving: an older execution can be waiting ahead of a newer one.
 * An unanswered approval expires after 48 hours, which fails the execution. Change it with
   `approval_timeout=cdk.Duration.hours(...)` (5 to 86400 minutes).
-* `notification_emails` subscribes addresses to the pipeline's own topic. To share one topic across
+* `notification_emails` subscribes addresses to the pipeline's own topic. Without it, and with no
+  other subscription in the stack, synth warns that alerts reach nobody. To share one topic across
   pipelines, pass `notification_topic=` instead. For an imported topic (`Topic.from_topic_arn`) CDK
   cannot edit the policy, so it must already allow `cloudwatch.amazonaws.com` (the dead-letter
   alarm), with `drift_schedule` also `events.amazonaws.com`, and with `readable_emails=False` also

@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import aws_cdk as cdk
 import pytest
 from aws_cdk import aws_sns as sns
+from aws_cdk import aws_sns_subscriptions as subscriptions
 from aws_cdk.assertions import Annotations, Match, Template
 
 from specter_pipeline.testing import assert_no_wildcard_resources
@@ -17,6 +18,7 @@ sys.modules.setdefault("boto3", types.SimpleNamespace(client=lambda name: None))
 from test_pipeline import CONN, ENV, GATES, TEST_ACCOUNT, TEST_REGION, AppStage, build
 
 from specter_pipeline import StandardPipeline
+from specter_pipeline.notifications import UNHEARD_WARNING
 from specter_pipeline.pipeline_email import notify as n
 
 SHA = "1a2b3c4d" + "0" * 32
@@ -121,6 +123,65 @@ def test_an_imported_topic_needs_no_codestar_permission():
         ),
     )
     assert not Annotations.from_stack(stack).find_warning("*", Match.string_like_regexp("codestar"))
+
+
+def _unheard(stack) -> list:
+    Template.from_stack(stack)  # aspects run at synth
+    return Annotations.from_stack(stack).find_warning("*", Match.string_like_regexp("alert no one"))
+
+
+def _pipeline(**kwargs):
+    app = cdk.App()
+    stack = cdk.Stack(app, "PipelineStack", env=ENV)
+    pipeline = StandardPipeline(
+        stack,
+        "P",
+        repo="Specter099/demo",
+        connection_arn=CONN,
+        application_stage=AppStage(app, "Prod", env=ENV),
+        gates=GATES,
+        synth_commands=["cdk synth"],
+        **{k: v(stack) if callable(v) else v for k, v in kwargs.items()},
+    )
+    return stack, pipeline
+
+
+def test_a_topic_nobody_subscribed_to_warns_at_synth():
+    stack, _ = _pipeline()
+    (warning,) = _unheard(stack)
+    assert warning.id == "/PipelineStack/P"
+    assert "notification_emails" in warning.entry.data
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"notification_emails": ["ops@example.com"]},
+        # whoever owns a shared topic decides who hears it
+        {"notification_topic": lambda stack: sns.Topic(stack, "Shared")},
+    ],
+)
+def test_no_warning_when_someone_is_told(kwargs):
+    stack, _ = _pipeline(**kwargs)
+    assert not _unheard(stack)
+
+
+def test_a_subscription_added_after_the_pipeline_counts():
+    stack, pipeline = _pipeline()
+    pipeline.notification_topic.add_subscription(subscriptions.EmailSubscription("ops@example.com"))
+    assert not _unheard(stack)
+
+
+def test_a_subscription_to_another_topic_does_not_count():
+    stack, _ = _pipeline()
+    sns.Topic(stack, "Other").add_subscription(subscriptions.EmailSubscription("ops@example.com"))
+    assert _unheard(stack)
+
+
+def test_the_warning_can_be_acknowledged():
+    stack, pipeline = _pipeline()
+    cdk.Annotations.of(pipeline).acknowledge_warning(UNHEARD_WARNING)
+    assert not _unheard(stack)
 
 
 @pytest.mark.parametrize("bad", [{"console_url": "http://x"}, {"email_time_zone": "New York"}])

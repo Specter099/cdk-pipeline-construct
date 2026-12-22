@@ -65,20 +65,20 @@ def parse(body: str | None) -> dict:
         raise Refused(400, "bad-request", "sha must be the full 40-character commit id.")
     if data.get("decision") not in DECISIONS:
         raise Refused(400, "bad-request", "decision must be Approved, Rejected or ApproveLatest.")
+    shown = data.get("newerShown", [])
+    if not isinstance(shown, list) or len(shown) > 50 or not all(
+        isinstance(s, str) and _SHA.match(s) for s in shown
+    ):
+        raise Refused(400, "bad-request", "newerShown must be a list of commit ids.")
     latest = data.get("latest", "")
     if data["decision"] == "ApproveLatest" and (
-        not isinstance(latest, str) or not _SHA.match(latest) or latest not in data.get("newerShown", [])
+        not isinstance(latest, str) or not _SHA.match(latest) or latest not in shown
     ):
         raise Refused(400, "bad-request", "latest must be one of the newer commits shown.")
     comment = data.get("comment", "")
     if not isinstance(comment, str) or len(comment) > MAX_COMMENT:
         raise Refused(400, "bad-request", f"comment must be text of at most {MAX_COMMENT} characters.")
     comment = " ".join(comment.split())  # no control characters or line breaks in the summary
-    shown = data.get("newerShown", [])
-    if not isinstance(shown, list) or len(shown) > 50 or not all(
-        isinstance(s, str) and _SHA.match(s) for s in shown
-    ):
-        raise Refused(400, "bad-request", "newerShown must be a list of commit ids.")
     confirm = data.get("confirm", "")
     if not isinstance(confirm, str):
         raise Refused(400, "bad-request", "confirm must be text.")

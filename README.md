@@ -838,9 +838,14 @@ hour. `PipelineToolsRole` is the same thing as a construct, for a stack of your 
 
 ## This repo's own CI
 
-`ci_app.py` deploys the library's own `PullRequestChecks` for this repo, with a
-`CommitStatusReporter`. Every PR gets four commit statuses, `specter/<check>` (with the GitHub
-App set up) and CodeBuild's own:
+`.github/workflows/ci.yml` runs `lint`, `tests` and `dependency-audit` on GitHub's runners for every
+PR and every push to `main`. They run the PR's code, which there gets a read-only token for this
+repository alone and no AWS access.
+
+`ci_app.py` is optional: it runs the same three checks, and `ec2-smoke`, through the library's own
+`PullRequestChecks` with a `CommitStatusReporter`, which is the live test of that path. Both use the
+commands in `ci/ci_stack.py` (`tests/test_ci_workflow.py` fails if they differ). With it deployed,
+every PR also gets four commit statuses, `specter/<check>` (with the GitHub App set up):
 * `lint`: ruff over the whole repo;
 * `tests`: pytest, on Python+Node because the tests import `aws_cdk`, on EC2 (30 minutes): the
   suite synthesizes hundreds of pipelines and would come close to Lambda's 15-minute limit;
@@ -851,7 +856,7 @@ App set up) and CodeBuild's own:
 The checks install from `requirements-dev.txt` with the exact versions in `constraints-dev.txt`,
 so a new CDK release cannot turn unrelated PRs red; raise them in a PR of their own.
 
-Nothing is deployed by the checks, and their roles hold only logs and the connection token.
+Nothing is deployed by the CodeBuild checks, and their roles hold only logs and the connection token.
 * `lint`, `tests` and `dependency-audit` run the PR's code (its requirements, its package build,
   its tests) with that token, which reaches every repository the GitHub connection's app is
   installed on. PRs from forks wait for a maintainer's approval comment: before approving, read

@@ -207,8 +207,8 @@ def aws(monkeypatch):
     return fakes
 
 
-def execution_event(state, run=RUN):
-    return {"detail-type": h.EXECUTION, "region": REGION, "account": ACCOUNT,
+def execution_event(state, run=RUN, event_id="e1"):
+    return {"id": event_id, "detail-type": h.EXECUTION, "region": REGION, "account": ACCOUNT,
             "time": "2026-12-05T15:00:00Z",
             "resources": [f"arn:aws:codepipeline:{REGION}:{ACCOUNT}:{PIPELINE}"],
             "detail": {"pipeline": PIPELINE, "execution-id": run, "state": state}}
@@ -278,6 +278,15 @@ def test_same_event_twice_sends_once(aws):
     h.handler(execution_event("FAILED"))
     h.handler(execution_event("FAILED"))
     assert len(aws["sent"]) == 1
+
+
+def test_a_run_that_fails_again_after_a_stage_retry_is_sent_and_counted_again(aws):
+    # a retried stage keeps the run's execution id, so only the event tells the two failures apart
+    h.handler(execution_event("FAILED", event_id="first"))
+    h.handler(execution_event("FAILED", event_id="after-retry"))
+    assert len(aws["sent"]) == 2
+    assert "1 today" in aws["sent"][0]["text"]
+    assert "2 today" in aws["sent"][1]["text"]  # else "ask from 3" would never be reached
 
 
 def test_attempts_count_per_day(aws):

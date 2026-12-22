@@ -173,16 +173,16 @@ def clear_failing(pipeline: str) -> None:
     forget(f"failing#{pipeline}")
 
 
-def count_failure(pipeline: str, execution_id: str, now: float) -> int:
-    """How many different runs of ``pipeline`` failed today (UTC), this one included. Runs are
-    kept as a set, so EventBridge retrying the same run does not count it twice."""
+def count_failure(pipeline: str, failure: str, now: float) -> int:
+    """How many times ``pipeline`` failed today (UTC), this one included. Failures are kept as a
+    set, so the same event delivered again does not count twice."""
     db, table = _table()
     day = datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%d")
     out = db.update_item(
         TableName=table,
         Key={"pk": {"S": f"count#{pipeline}#{day}"}},
         UpdateExpression="ADD runs :run SET expires = :exp",
-        ExpressionAttributeValues={":run": {"SS": [execution_id]}, ":exp": {"N": str(int(now) + 2 * DAY)}},
+        ExpressionAttributeValues={":run": {"SS": [failure]}, ":exp": {"N": str(int(now) + 2 * DAY)}},
         ReturnValues="UPDATED_NEW",
     )
     return len(out["Attributes"]["runs"]["SS"])
@@ -452,7 +452,11 @@ def handler(event: dict, _context: Any = None) -> None:
         LOG.info("%s: approval rejected or expired, nothing to fix", pipeline)
         return
 
-    key = f"event#{kind}#{execution_id}#{detail.get('action-execution-id', '')}"
+    # An execution event has no id of its own attempt: a run that fails, has its stage retried and
+    # fails again sends the same execution id twice. The event id differs, and stays the same when
+    # one event is delivered again.
+    occurrence = detail.get("action-execution-id") or event.get("id", "")
+    key = f"event#{kind}#{execution_id}#{occurrence}"
     if not first_time(key, now):
         LOG.info("already sent %s", key)
         return
@@ -464,7 +468,7 @@ def handler(event: dict, _context: Any = None) -> None:
         attempt = None
         if kind == "FAILED":
             mark_failing(pipeline, now)
-            attempt = count_failure(pipeline, execution_id, now)
+            attempt = count_failure(pipeline, f"{execution_id}#{occurrence}", now)
         session = fire(config, compose(event, kind, attempt))
         if kind == "RECOVERED":
             clear_failing(pipeline)  # only once the message is out, so a retry can still send it

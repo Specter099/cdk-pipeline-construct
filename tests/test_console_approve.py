@@ -236,6 +236,11 @@ def test_malformed_requests_refuse(body):
     refused(400, "bad-request", body=body)
 
 
+@pytest.mark.parametrize("shown", [5, None, True, {"a": 1}, "all", [5]])
+def test_approve_latest_with_a_malformed_list_of_newer_commits_refuses(shown):
+    refused(400, "bad-request", body=request(decision="ApproveLatest", latest=fx.NEW, newerShown=shown))
+
+
 def test_not_json_refuses():
     refused(400, "bad-request", raw="approve please")
 

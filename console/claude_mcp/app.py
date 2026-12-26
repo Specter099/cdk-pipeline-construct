@@ -57,7 +57,11 @@ def add_read_api(assets: Path) -> None:
 def mcp_app(config: settings.Settings, assets: Path) -> cdk.App:
     return build_app(
         env=cdk.Environment(account=config.account, region=config.region),
-        context={"console_url": f"https://{config.domain_name}"},
+        context={
+            "console_url": f"https://{config.domain_name}",
+            # as in the gateway's own cdk.json, which an importing app does not read
+            "@aws-cdk/core:defaultCrossStackReferences": "strong",
+        },
         servers_dir=SERVERS,
         config=gateway_config(config),
         asset_root=assets,

@@ -50,6 +50,7 @@ def test_a_missing_file_says_what_to_copy(tmp_path):
         (('region = "us-east-1"', 'region = "eu-west-1"'), "same region"),
         (('"auth.example.com"', '"https://auth.example.com"'), "without https"),
         (('domain_name = ""', 'domain_name = "x.example.com"'), "go together"),
+        (('mcp_domain_name = ""', 'mcp_domain_name = "mcp.example.com"'), "needs the three"),
         (("access_token_minutes = 15", "access_token_minutes = 600"), "5 to 60"),
         (("log_retention_days = 30", "log_retention_days = 31"), "one of"),
         (("throttle_rate = 5", 'throttle_rate = "5"'), "of type int"),

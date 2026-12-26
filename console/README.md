@@ -91,9 +91,41 @@ With `notification_emails` set, each address gets an email whenever a pipeline i
 for approval, linking to that pipeline's page here. It goes EventBridge to SNS directly, so it holds
 no approval token and needs no code. Confirm the subscription from the first email AWS sends.
 
+## Claude: the MCP server
+
+[`claude_mcp/`](claude_mcp) gives Claude what the page shows, read-only, through two tools:
+`list_pipelines` and `get_pipeline`. It runs the page's own read API code, so the two always agree.
+
+**Claude cannot approve.** The function's role has the read API's permissions and no others. Each
+result carries the pipeline's `console_url`, where a person decides.
+
+Sign-in, API and runtime are imported from
+[`serverless-mcp-gateway`](https://github.com/Specter099/serverless-mcp-gateway), not copied. The
+import follows that repo's `main`: `deploy.sh` installs its newest commit each time, so an update
+there reaches this server with the next deploy, and the tests here run against it. A breaking
+change there therefore shows up as a failing check on this repo's next pull request.
+
+It is a gateway of its own (stacks `pipeline-mcp-auth` and `pipeline-mcp-gateway`), with its own user
+pool, separate from the page's. Set `mcp_domain_name` in `settings.toml`, then, with Node.js, the CDK
+CLI, Python 3.12 or later and credentials for the account:
+
+```bash
+console/claude_mcp/deploy.sh
+```
+
+Then create your user, add it to the group `pipeline-console` (the pool id is the `UserPoolId` output of
+`pipeline-mcp-auth`), and add `https://<mcp_domain_name>/pipeline-console/mcp` to Claude as a custom
+connector. No client ID is needed.
+
+```bash
+aws cognito-idp admin-create-user --user-pool-id <pool id> --username <email> --user-attributes Name=email,Value=<email> Name=email_verified,Value=true
+aws cognito-idp admin-add-user-to-group --user-pool-id <pool id> --username <email> --group-name pipeline-console
+```
+
 ```
 web/      static page (plain HTML, CSS, JavaScript; no build step)
 lambda/   read API (handler.py, model.py) and the approve function (approve.py)
+claude_mcp/  MCP server for Claude, a separate CDK app
 stack.py  S3 + CloudFront + HTTP API + Lambdas, signing in through an existing Cognito user pool
 ```
 

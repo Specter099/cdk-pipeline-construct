@@ -1,0 +1,6 @@
+name = "pipeline-console"
+description = "Read-only view of the CodePipeline pipelines"
+memory_mb = 512
+timeout_seconds = 28
+# Only people in this group of the gateway's user pool may use it.
+allowed_groups = ["pipeline-console"]

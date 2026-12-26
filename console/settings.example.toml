@@ -17,6 +17,10 @@ domain_name = ""                    # e.g. "pipelines.example.com"
 hosted_zone_name = ""               # e.g. "example.com"
 hosted_zone_id = ""                 # e.g. "Z0000000000000"
 
+# --- MCP server for Claude (console/claude_mcp), optional ---------------------
+# Its own host name in the same hosted zone. Needs the three settings above. Empty: not used.
+mcp_domain_name = ""                # e.g. "pipelines-mcp.example.com"
+
 # --- approving in the console ------------------------------------------------
 # Pipelines the console may approve and reject. Every pipeline is shown; only these get buttons,
 # and the approver role can answer approvals of these pipelines only. Empty: read-only.

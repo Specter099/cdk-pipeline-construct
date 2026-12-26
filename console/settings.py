@@ -23,6 +23,7 @@ class Settings:
     domain_name: str = ""
     hosted_zone_name: str = ""
     hosted_zone_id: str = ""
+    mcp_domain_name: str = ""
     access_token_minutes: int = 15
     throttle_rate: int = 5
     throttle_burst: int = 10
@@ -60,6 +61,13 @@ class Settings:
             raise ValueError("domain_name, hosted_zone_name and hosted_zone_id go together")
         if self.domain_name and self.region != "us-east-1":
             raise ValueError("a domain_name needs region us-east-1 (CloudFront certificate)")
+        if self.mcp_domain_name:
+            if not self.domain_name:
+                raise ValueError("mcp_domain_name needs the three domain settings above it")
+            if self.mcp_domain_name == self.domain_name:
+                raise ValueError("mcp_domain_name must differ from domain_name")
+            if not self.mcp_domain_name.endswith("." + self.hosted_zone_name):
+                raise ValueError("mcp_domain_name must be inside hosted_zone_name")
         if not 5 <= self.access_token_minutes <= 60:
             raise ValueError("access_token_minutes must be 5 to 60")
         if self.log_retention_days not in LOG_RETENTION_DAYS:

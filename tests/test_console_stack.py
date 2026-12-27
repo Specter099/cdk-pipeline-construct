@@ -209,6 +209,12 @@ def _api_behavior(t: Template) -> dict:
     return api
 
 
+def test_cloudfront_requires_tls_1_3():
+    (dist,) = synth(**DOMAIN).find_resources("AWS::CloudFront::Distribution").values()
+    cert = dist["Properties"]["DistributionConfig"]["ViewerCertificate"]
+    assert cert["MinimumProtocolVersion"] == "TLSv1.3_2025"
+
+
 def test_cloudfront_lets_the_approve_post_through(approving):
     # regression: the default GET/HEAD made CloudFront answer POST /api/approve with a 403
     assert "POST" in _api_behavior(approving)["AllowedMethods"]

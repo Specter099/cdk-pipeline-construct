@@ -9,3 +9,4 @@ dist/
 cdk.context.json
 # the console's real parameters; settings.example.toml is the committed template
 console/settings.toml
+console/client-ca.pem

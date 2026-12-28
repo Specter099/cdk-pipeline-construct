@@ -35,6 +35,7 @@ from aws_cdk import aws_sns as sns
 from aws_cdk import aws_sns_subscriptions as subscriptions
 from constructs import Construct
 
+from console.client_certs import ClientCertificates
 from console.settings import Settings
 
 HERE = Path(__file__).parent
@@ -172,6 +173,18 @@ class PipelineConsoleStack(cdk.Stack):
                 ),
             ),
         )
+        certs = (
+            ClientCertificates(
+                self,
+                "ClientCertificates",
+                ca_file=config.client_ca_file,
+                approved=config.approved_certificates,
+                required=config.require_client_certificate,
+            )
+            if config.client_ca_file
+            else None
+        )
+        site_origin = origins.S3BucketOrigin.with_origin_access_control(bucket)
         distribution = cloudfront.Distribution(
             self,
             "Site",
@@ -179,10 +192,13 @@ class PipelineConsoleStack(cdk.Stack):
             domain_names=[domain_name] if domain_name else None,
             certificate=certificate,
             minimum_protocol_version=cloudfront.SecurityPolicyProtocol.TLS_V1_3_2025,
+            # not HTTP/3: CloudFront cannot ask for client certificates over it
+            http_version=cloudfront.HttpVersion.HTTP2,
             default_behavior=cloudfront.BehaviorOptions(
-                origin=origins.S3BucketOrigin.with_origin_access_control(bucket),
+                origin=site_origin,
                 viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
                 response_headers_policy=headers,
+                **(certs.site_options() if certs else {}),
             ),
             additional_behaviors={
                 "/api/*": cloudfront.BehaviorOptions(
@@ -197,13 +213,18 @@ class PipelineConsoleStack(cdk.Stack):
                         if config.approvable_pipelines
                         else cloudfront.AllowedMethods.ALLOW_GET_HEAD
                     ),
-                    cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
                     # forwards Authorization
                     origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
                     response_headers_policy=headers,
+                    **{
+                        "cache_policy": cloudfront.CachePolicy.CACHING_DISABLED,
+                        **(certs.api_options() if certs else {}),
+                    },
                 )
             },
         )
+        if certs:
+            certs.add_to(distribution, site_origin, headers)
         if zone is not None:
             alias = route53.RecordTarget.from_alias(targets.CloudFrontTarget(distribution))
             route53.ARecord(self, "A", zone=zone, record_name=domain_name, target=alias)

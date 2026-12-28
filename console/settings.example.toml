@@ -33,6 +33,17 @@ fresh_sign_in_minutes = 10          # approving needs a sign-in at most this old
 # pipeline's page in the console. Each address must confirm the subscription once.
 notification_emails = []            # e.g. ["you@example.com"]
 
+# --- only your own devices (client certificates), optional --------------------
+# See "Only your own devices" in README.md, and turn these on in this order. The distribution must
+# be on CloudFront's pay-as-you-go or Premium plan.
+# 1. The PUBLIC certificate of your certificate authority, relative to this file. CloudFront then
+#    asks for a certificate and /cert-check shows what arrived. Nobody is refused.
+client_ca_file = ""                 # e.g. "client-ca.pem" (git-ignored)
+# 2. The SHA-256 fingerprint of each device's certificate, as /cert-check shows it.
+approved_certificates = []          # 64 lowercase hex digits each, without colons
+# 3. Refuse every other device. Only after /cert-check says "approved" on each of yours.
+require_client_certificate = false
+
 # --- tuning ------------------------------------------------------------------
 access_token_minutes = 15           # 5 to 60
 throttle_rate = 5                   # API requests per second

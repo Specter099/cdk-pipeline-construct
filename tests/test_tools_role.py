@@ -64,6 +64,14 @@ def test_scoped_reads_stay_in_the_account(statements):
     assert set(_actions(statements["ListAccount"])) == set(tools_role.ACCOUNT_LISTS)
 
 
+def test_the_policy_description_stays_as_deployed():
+    """A new description makes the update fail: IAM cannot change it and the policy's name is fixed."""
+    (policy,) = _template().find_resources("AWS::IAM::ManagedPolicy").values()
+    assert policy["Properties"]["Description"] == (
+        "Read pipelines, builds, logs and stacks. Never approve. Also the boundary."
+    )
+
+
 def test_the_policy_is_also_the_boundary():
     template = _template()
     ((policy_id, _),) = template.find_resources("AWS::IAM::ManagedPolicy").items()

@@ -34,6 +34,9 @@ class Settings:
     approvable_pipelines: tuple[str, ...] = ()
     fresh_sign_in_minutes: int = 10
     notification_emails: tuple[str, ...] = ()
+    client_ca_file: str = ""
+    approved_certificates: tuple[str, ...] = ()
+    require_client_certificate: bool = False
 
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
@@ -42,7 +45,7 @@ class Settings:
                 if type(value) is not tuple or not all(type(v) is str and v for v in value):
                     raise ValueError(f"{field.name} must be a list of non-empty strings")
                 continue
-            expected = int if field.type == "int" else str
+            expected = {"int": int, "bool": bool}.get(field.type, str)
             if type(value) is not expected:
                 raise ValueError(f"{field.name} must be of type {expected.__name__}")
         for name in ("account", "region", "stack_name", "user_pool_id", "auth_domain"):
@@ -89,6 +92,29 @@ class Settings:
         for email in self.notification_emails:
             if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
                 raise ValueError(f"notification_emails: {email!r} is not an email address")
+        for sha256 in self.approved_certificates:
+            if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+                raise ValueError(
+                    f"approved_certificates: {sha256!r} is not a SHA-256 fingerprint "
+                    "(64 lowercase hex digits, no colons)"
+                )
+        if self.approved_certificates and not self.client_ca_file:
+            raise ValueError("approved_certificates needs client_ca_file")
+        if self.require_client_certificate and not self.approved_certificates:
+            raise ValueError(
+                "require_client_certificate needs approved_certificates, or nobody could get in"
+            )
+
+
+def _check_ca_file(path: Path) -> None:
+    """Refuse to upload anything but certificates."""
+    if not path.is_file():
+        raise FileNotFoundError(f"client_ca_file: {path} not found")
+    pem = path.read_text(encoding="utf-8")
+    if "PRIVATE KEY" in pem:
+        raise ValueError(f"client_ca_file: {path} holds a private key; use the certificate only")
+    if "-----BEGIN CERTIFICATE-----" not in pem:
+        raise ValueError(f"client_ca_file: {path} is not a PEM certificate")
 
 
 def load(path: str | Path = DEFAULT_PATH) -> Settings:
@@ -109,4 +135,10 @@ def load(path: str | Path = DEFAULT_PATH) -> Settings:
             # ValueError like every other settings mistake: app.py reports those to the user
             raise ValueError(f"{name} must be a list, e.g. [\"a\", \"b\"]")  # noqa: TRY004
         values[name] = tuple(values[name])
-    return Settings(**values)
+    config = Settings(**values)
+    if config.client_ca_file:
+        # relative to the settings file, so it does not depend on the current directory
+        ca_file = path.resolve().parent / config.client_ca_file
+        _check_ca_file(ca_file)
+        config = dataclasses.replace(config, client_ca_file=str(ca_file))
+    return config

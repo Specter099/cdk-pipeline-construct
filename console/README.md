@@ -85,6 +85,31 @@ Approving goes through a separate function and role, never the read API:
 - Approving needs a sign-in at most `fresh_sign_in_minutes` old; otherwise the page sends you
   through the passkey prompt again.
 
+## Only your own devices
+
+Optional: CloudFront can ask each browser for a certificate from your own certificate authority
+(mutual TLS) and refuse every device that is not on your list. The sign-in stays on behind it. It
+needs CloudFront's pay-as-you-go or Premium plan. Three settings, turned on in this order, with a
+deploy after each step:
+
+1. **`client_ca_file`**: the authority's public certificate, never its key. `/cert-check` then says
+   what each device sent. Nobody is refused.
+2. **`approved_certificates`**: the fingerprints that `/cert-check` showed, one per device. Open the
+   page again on every device: it must say "This device is approved."
+3. **`require_client_certificate = true`**: every other device gets a 403, on every path except
+   `/cert-check`.
+
+- **Locked out?** Set `require_client_certificate = false` and deploy. Deploying needs no
+  certificate. Meanwhile, approve in the AWS console: CodePipeline, the pipeline, **Review**.
+- **A lost device**: remove its fingerprint and deploy.
+- **A new or renewed certificate**: add its fingerprint and deploy before the old one expires.
+- **iPhone**: only Safari can use an installed certificate. A link opened in another app's own
+  browser is refused; open it in Safari.
+- **Not affected**: the MCP server (its own host name, and it reads CodePipeline directly), the
+  approval emails and the pipelines' links to the console.
+- **Not covered**: the API also answers on its own `execute-api` address, which skips CloudFront. It
+  still needs a sign-in there. The Cognito sign-in page stays public.
+
 ## Approval emails
 
 With `notification_emails` set, each address gets an email whenever a pipeline in the region waits
@@ -126,6 +151,7 @@ aws cognito-idp admin-add-user-to-group --user-pool-id <pool id> --username <ema
 web/      static page (plain HTML, CSS, JavaScript; no build step)
 lambda/   read API (handler.py, model.py) and the approve function (approve.py)
 claude_mcp/  MCP server for Claude, a separate CDK app
+client_certs.py  the certificate check in front of the page
 stack.py  S3 + CloudFront + HTTP API + Lambdas, signing in through an existing Cognito user pool
 ```
 

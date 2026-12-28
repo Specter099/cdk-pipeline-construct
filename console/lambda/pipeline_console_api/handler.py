@@ -13,6 +13,7 @@ import time
 from datetime import UTC, datetime
 
 from . import model
+from .origin import through_cloudfront_only
 
 log = logging.getLogger(__name__)
 
@@ -102,6 +103,7 @@ def route(client, path: str) -> tuple[int, dict]:
     return 404, {"error": "not found"}
 
 
+@through_cloudfront_only
 def handler(event: dict, context: object, client=None) -> dict:
     claims = event.get("requestContext", {}).get("authorizer", {}).get("jwt", {}).get("claims", {})
     if not allowed(claims, os.environ["CLIENT_ID"], os.environ["APPROVERS_GROUP"]):

@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 
 from . import model
 from .handler import allowed, response
+from .origin import through_cloudfront_only
 
 log = logging.getLogger(__name__)
 
@@ -299,6 +300,7 @@ def audit(table, who: str, request: dict | None, outcome: str, detail: str, atte
     table.put_item(TableName=os.environ["AUDIT_TABLE"], Item=item)
 
 
+@through_cloudfront_only
 def handler(event: dict, context: object, clients: dict | None = None) -> dict:
     clients = clients or {}
     codepipeline = clients.get("codepipeline") or _aws("codepipeline")

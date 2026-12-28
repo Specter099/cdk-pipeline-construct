@@ -865,14 +865,14 @@ cdk -a "python3 tools_app.py" deploy            # stack ClaudePipelineTools, rol
 | Read pipelines | definitions, state, executions, action executions (with their output variables) and tags |
 | Read builds and logs | CodeBuild builds and projects, and log groups under `/aws/codebuild/` only |
 | Read stacks | CloudFormation status, events and resources (not templates) |
-| Start a run | only on a pipeline tagged `specter:claude-start = allow`: `StandardPipeline(claude_can_start=True)` |
 
 Everything else is refused by an explicit Deny on every action that is not on that list, so
 attaching a broader policy to the role later does not widen it, and the same policy is the role's
-permissions boundary. `codepipeline:PutApprovalResult` is also denied by name, together with
-retry, rollback, stage transitions, condition overrides, pipeline updates and pipeline tagging
-(so the role cannot give itself the start tag). A run the role starts still stops at the
-pipeline's manual approval. The role cannot read secrets, parameters, S3 objects (saved plans,
+permissions boundary. `codepipeline:PutApprovalResult` is also denied by name, together with starts,
+retry, rollback, stage transitions, condition overrides, pipeline updates and pipeline tagging.
+Runs start by merging to `main`. The role cannot start one, because a start can name any commit, and
+that commit's code runs in Synth, and through UpdatePipeline with deploy rights, before the approval.
+The role cannot read secrets, parameters, S3 objects (saved plans,
 state) or any other log group.
 
 Use it through an AWS profile that assumes it:

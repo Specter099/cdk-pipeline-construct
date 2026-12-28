@@ -744,6 +744,14 @@ with GitHub Actions:
 | `specter/pipeline/<Stage>` | each stage: Source, Build, UpdatePipeline, Assets, Gates, Deploy. The deploy stage says "Waiting for approval" while it waits |
 | `specter/<gate>` | each PR check. CodeBuild's own `AWS CodeBuild <region> (<project>)` status also shows on webhook-triggered builds: AWS posts it even with `reportBuildStatus` off, which the construct sets. Require the `specter/` one; with `commit_statuses=False` CodeBuild's is the only one |
 
+The deploy of a merged pull request also reports to that PR, as statuses of its last commit, so that
+a person or a Claude session watching the PR hears of it without AWS access or polling:
+
+| Context | What it reports |
+| --- | --- |
+| `specter/merged/approval` | "Waiting for approval", then approved, or why that never came |
+| `specter/merged/deploy` | how the run ended: deployed, failed (with the reason), rejected or superseded |
+
 Every status ends in success, failure or error. A run that is superseded by a newer one, stopped,
 cancelled, or rejected or expired at approval resolves whatever it left pending; a late event cannot
 turn a result back into pending (only a retry can).

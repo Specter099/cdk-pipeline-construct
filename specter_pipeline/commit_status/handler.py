@@ -9,6 +9,13 @@ a deploy or a check passed:
 * ``specter/pipeline/<Stage>``  each pipeline stage (Source, Build, Gates, Deploy ...)
 * ``specter/<gate>``            each PR check
 
+A deploy also reports to the pull request it came from, on that PR's last commit: GitHub sends a
+merged PR's watchers nothing about the merge commit, but does tell them about this one. So whoever
+watches the PR (a Claude session that waits to go on, say) hears of it:
+
+* ``specter/merged/approval``   waiting for approval, then approved, or why that never came
+* ``specter/merged/deploy``     how the run ended: only its result, never a pending
+
 Every status this function leaves pending ends in success, failure or error:
 
 * Events can arrive out of order. A ``pending`` never replaces a final result of the same run,
@@ -57,6 +64,9 @@ PREFIX = "specter"
 #: The whole pipeline run, and the parent of every per-stage status. Not "deploy": the run
 #: covers Source, Build and Gates too, and only its Deploy stage deploys.
 RUN = f"{PREFIX}/pipeline"
+#: On the merged pull request: its deploy's approval, and how the deploy ended.
+PR_APPROVAL = f"{PREFIX}/merged/approval"
+PR_DEPLOY = f"{PREFIX}/merged/deploy"
 GITHUB_API = "https://api.github.com"
 SHA = re.compile(r"[0-9a-f]{40}")
 #: GitHub's limit for a status description.
@@ -413,6 +423,48 @@ def resolve_stages(commit: Commit, actions: list[dict], state: str, url: str, ru
             commit.post(context, outcome, text, url, run_id)
 
 
+def merged_pull_request(repo: str, sha: str) -> Commit | None:
+    """The last commit of the PR whose merge made ``sha``; None for a commit pushed directly."""
+    for pull in github("GET", f"/repos/{repo}/commits/{sha}/pulls") or []:
+        if pull.get("merged_at") and pull.get("merge_commit_sha") == sha:
+            return Commit(repo, pull["head"]["sha"])
+    return None
+
+
+def tell_approval(commit: Commit, state: str, url: str, run_id: str) -> None:
+    """Tell the merged PR about its deploy's approval. A rejection comes with the run's end."""
+    outcome = {
+        "STARTED": (PENDING, "Waiting for approval"),
+        "SUCCEEDED": (SUCCESS, "Approved, deploying"),
+    }.get(state)
+    pull = merged_pull_request(commit.repo, commit.sha) if outcome else None
+    if pull is not None:
+        pull.post(PR_APPROVAL, *outcome, url, run_id)
+
+
+def tell_result(commit: Commit, actions: list[dict], state: str, url: str, run_id: str) -> None:
+    """Tell the merged PR how the run ended, if that is also what the commit itself shows: while
+    another run of the commit goes on, or has deployed it, this one's end is not the news."""
+    shown = commit.latest().get(RUN)
+    if shown is None or shown["state"] not in FINAL or not of_run(shown, run_id):
+        return
+    pull = merged_pull_request(commit.repo, commit.sha)
+    if pull is None:
+        return
+    if state == "SUCCEEDED":
+        outcome, text = SUCCESS, "Deployed: every stage succeeded"
+    elif state == "FAILED":
+        outcome, text = FAILURE, failure_summary(actions)
+    else:
+        outcome, text = ERROR, f"Not deployed by this run: {UNFINISHED[state].lower()}"
+    waiting = pull.latest().get(PR_APPROVAL)
+    if waiting is not None and waiting["state"] == PENDING and of_run(waiting, run_id):
+        # Its own event was lost, or the approval was rejected, expired or never answered.
+        approval = "Approved" if outcome == SUCCESS else text
+        pull.post(PR_APPROVAL, outcome, approval, url, run_id)
+    pull.post(PR_DEPLOY, outcome, text, url, run_id)
+
+
 def on_pipeline(event: dict) -> None:
     detail, kind = event["detail"], event["detail-type"]
     pipeline, execution_id, state = detail["pipeline"], detail["execution-id"], detail["state"]
@@ -448,6 +500,7 @@ def on_pipeline(event: dict) -> None:
             commit.post(f"{RUN}/{stage}", PENDING, f"Waiting for approval ({action})", url, execution_id)
         elif state == "SUCCEEDED":
             commit.post(f"{RUN}/{stage}", PENDING, "Approved, deploying", url, execution_id)
+        tell_approval(commit, state, url, execution_id)
         return  # a rejection fails the stage, which reports it
 
     if kind == "CodePipeline Stage Execution State Change":
@@ -494,6 +547,7 @@ def on_pipeline(event: dict) -> None:
     else:
         commit.post(RUN, ERROR, UNFINISHED[state], url, execution_id)
     resolve_stages(commit, actions, state, url, execution_id)
+    tell_result(commit, actions, state, url, execution_id)
 
 
 # --- CodeBuild PR checks ----------------------------------------------------------------------

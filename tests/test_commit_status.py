@@ -192,10 +192,13 @@ class FakeGitHub:
         self.statuses: dict[str, list[dict]] = {}  # sha -> newest first
         self.posts: list[tuple[str, dict]] = []
         self.pulls: dict[str, str] = {}
+        self.merged: dict[str, list[dict]] = {}  # sha -> the pull requests GitHub lists for it
 
     def __call__(self, method, path, body=None):
         if method == "GET" and (m := re.fullmatch(r"/repos/[^/]+/[^/]+/commits/(\w+)/statuses.*", path)):
             return [dict(s) for s in self.statuses.get(m.group(1), [])]
+        if method == "GET" and (m := re.fullmatch(r"/repos/[^/]+/[^/]+/commits/(\w+)/pulls", path)):
+            return self.merged.get(m.group(1), [])
         if method == "GET" and (m := re.fullmatch(r"/repos/[^/]+/[^/]+/pulls/(\d+)", path)):
             return {"head": {"sha": self.pulls[m.group(1)]}}
         if method == "POST" and (m := re.fullmatch(r"/repos/[^/]+/[^/]+/statuses/(\w+)", path)):
@@ -421,6 +424,87 @@ def _deploy(gh, run):
     gh.pipeline.actions[run].append(action("Deploy", "Deploy-app", "Succeeded"))
     h.handler(stage_event("Deploy", "SUCCEEDED", run))
     h.handler(pipeline_event("SUCCEEDED", run))
+
+
+HEAD = "c" * 40
+
+
+@pytest.fixture
+def pr(gh):
+    """SHA is the squash merge of a pull request whose last commit is HEAD."""
+    gh.merged[SHA] = [{"merged_at": "2026-12-28T00:00:00Z", "merge_commit_sha": SHA, "head": {"sha": HEAD}}]
+    return gh
+
+
+def _told(gh):
+    return [(b["context"], b["state"]) for sha, b in gh.posts if sha == HEAD]
+
+
+def test_the_merged_pull_request_hears_of_its_approval_and_deploy(pr):
+    _until_approval(pr, RUN)
+    assert _told(pr) == [("specter/merged/approval", "pending")]
+    pr.pipeline.actions[RUN][-1]["status"] = "Succeeded"
+    h.handler(approval_event("SUCCEEDED"))
+    assert _told(pr)[1:] == [("specter/merged/approval", "success")]
+    h.handler(pipeline_event("SUCCEEDED"))
+    assert _told(pr)[2:] == [("specter/merged/deploy", "success")]
+    h.handler(pipeline_event("SUCCEEDED"))  # delivered twice, told once
+    assert len(_told(pr)) == 3
+
+
+def test_the_merged_pull_request_hears_of_a_rejection(pr):
+    _until_approval(pr, RUN)
+    pr.pipeline.actions[RUN][-1]["status"] = "Failed"
+    h.handler(approval_event("FAILED"))
+    h.handler(pipeline_event("FAILED"))
+    assert pr.state(HEAD) == {"specter/merged/approval": "failure", "specter/merged/deploy": "failure"}
+    assert "approval rejected or expired" in pr.description("specter/merged/deploy", HEAD)
+
+
+@pytest.mark.parametrize("state", ["SUPERSEDED", "STOPPED", "CANCELED"])
+def test_the_merged_pull_request_hears_of_a_run_that_did_not_finish(pr, state):
+    _until_approval(pr, RUN)
+    h.handler(pipeline_event(state))
+    assert pr.state(HEAD) == {"specter/merged/approval": "error", "specter/merged/deploy": "error"}
+
+
+def test_the_merged_pull_request_hears_only_of_the_run_that_counts(pr):
+    """A pipeline that updates itself runs twice on one commit."""
+    h.handler(pipeline_event("STARTED", RUN))
+    h.handler(pipeline_event("STARTED", RUN2))
+    h.handler(pipeline_event("SUPERSEDED", RUN))
+    assert _told(pr) == []
+    _deploy(pr, RUN2)
+    told = _told(pr)
+    assert told[-1] == ("specter/merged/deploy", "success")
+    _until_approval(pr, RUN)
+    h.handler(pipeline_event("FAILED", RUN))
+    assert _told(pr) == told
+
+
+def test_only_the_pull_request_that_made_the_commit_is_told(gh):
+    gh.merged[SHA] = [
+        {"merged_at": None, "merge_commit_sha": SHA, "head": {"sha": HEAD}},  # open, contains it
+        {"merged_at": "2026-12-28T00:00:00Z", "merge_commit_sha": NEWER, "head": {"sha": HEAD}},
+    ]
+    _deploy(gh, RUN)
+    assert _told(gh) == []
+
+
+def test_a_result_the_pull_request_did_not_get_is_sent_on_the_retry(pr, monkeypatch):
+    _until_approval(pr, RUN)
+
+    def limited(method, path, body=None):
+        if method == "POST" and body["context"] == "specter/merged/deploy":
+            raise urllib.error.HTTPError(path, 429, "x", {}, None)
+        return pr(method, path, body)
+
+    monkeypatch.setattr(h, "github", limited)
+    with pytest.raises(urllib.error.HTTPError):
+        h.handler(pipeline_event("SUCCEEDED"))
+    monkeypatch.setattr(h, "github", pr)
+    h.handler(pipeline_event("SUCCEEDED"))
+    assert pr.state(HEAD) == {"specter/merged/approval": "success", "specter/merged/deploy": "success"}
 
 
 def test_a_deployed_commit_stays_deployed_when_its_second_run_is_rejected(gh):

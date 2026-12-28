@@ -898,3 +898,45 @@ def test_the_contract_checks_the_reporter(tpl):
             rule["Properties"]["State"] = "DISABLED"
     with pytest.raises(AssertionError, match="PR checks not reported"):
         assert_commit_statuses(Template.from_json(raw), "demo")
+
+
+# --- the pipeline's own update --------------------------------------------------------------
+
+
+def update_approval(state):
+    event = approval_event(state)
+    event["detail"].update(stage="UpdatePipeline", action="Approve-pipeline-update")
+    return event
+
+
+def test_a_pipeline_update_says_so_and_leaves_the_deploys_approval_open(pr):
+    h.handler(pipeline_event("STARTED"))
+    h.handler(stage_event("UpdatePipeline", "STARTED"))
+    h.handler(update_approval("STARTED"))
+    assert pr.description("specter/pipeline/UpdatePipeline").startswith("Waiting for approval to update the pipeline")
+    assert pr.description("specter/merged/approval", HEAD).startswith("Waiting for approval to update the pipeline")
+    h.handler(update_approval("SUCCEEDED"))
+    assert pr.description("specter/pipeline/UpdatePipeline").startswith("Approved, updating the pipeline")
+    assert pr.state(HEAD) == {"specter/merged/approval": "pending"}  # the deploy is not approved yet
+    h.handler(approval_event("STARTED"))
+    assert pr.description("specter/merged/approval", HEAD).startswith("Waiting for approval [")
+    h.handler(approval_event("SUCCEEDED"))
+    assert pr.state(HEAD) == {"specter/merged/approval": "success"}
+
+
+def test_a_skipped_pipeline_update_is_green(gh):
+    h.handler(stage_event("UpdatePipeline", "SKIPPED"))
+    assert gh.state()["specter/pipeline/UpdatePipeline"] == "success"
+    assert gh.description("specter/pipeline/UpdatePipeline").startswith("Skipped: the pipeline did not change")
+
+
+def test_a_skipped_update_stays_green_when_the_run_later_fails(gh):
+    h.handler(stage_event("UpdatePipeline", "STARTED"))
+    gh.pipeline.actions[RUN] = [
+        action("Source", "Source", "Succeeded"), action("Build", "Synth", "Succeeded"),
+        action("Gates", "Gate-unit", "Failed"),
+    ]
+    h.handler(stage_event("Gates", "FAILED"))
+    h.handler(pipeline_event("FAILED"))
+    assert gh.state()["specter/pipeline/UpdatePipeline"] == "success"
+    assert gh.state()["specter/pipeline"] == "failure"

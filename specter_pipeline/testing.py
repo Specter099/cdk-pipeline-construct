@@ -21,6 +21,7 @@ import copy
 import fnmatch
 import json
 import re
+import shlex
 import weakref
 from collections.abc import Iterable, Mapping, Sequence
 
@@ -47,6 +48,7 @@ from .brief import (
 from .compute import EC2_ARM_IMAGE, EC2_IMAGE, project_prefix
 from .drift import drift_commands
 from .gate import (
+    SNAPSHOT_DIR,
     Assembly,
     DeployStep,
     Gate,
@@ -57,6 +59,7 @@ from .gate import (
     snapshot_commands,
     split_deploy_command,
 )
+from .integrity import ASSEMBLY_SHA256_VAR, check_command, seal_commands
 from .pipeline import artifact_bucket_purpose
 from .runtimes import (
     NODE_LINUX_X64_SHA256,
@@ -68,6 +71,16 @@ from .runtimes import (
     prelude,
     python_prelude,
     terraform_prelude,
+)
+from .self_update import (
+    APPROVE_ACTION,
+    CHANGED_VAR,
+    COMPARE_ACTION,
+    SHA256_VAR,
+    UPDATE_ACTION,
+    UPDATE_STAGE,
+    compare_commands,
+    update_commands,
 )
 from .terraform import (
     APPROVED_PLAN_ENV,
@@ -403,8 +416,8 @@ def assert_lambda_compute(
 def assert_ci_env_on_repo_command_projects(template: Template) -> None:
     """CI=true is set wherever repo commands run (scripts then use the ambient interpreter)."""
     for logical_id, res in projects(template).items():
-        if "SelfMutation" in logical_id or "FileAsset" in logical_id:
-            continue  # CDK-managed: `cdk deploy` of the pipeline stack / asset publishing
+        if "FileAsset" in logical_id:
+            continue  # CDK-managed: asset publishing
         env = {
             v["Name"]: v["Value"]
             for v in res["Properties"]["Environment"].get("EnvironmentVariables", [])
@@ -422,6 +435,112 @@ def assert_stage_order(template: Template, deploy_stage: str = "Deploy") -> None
     assert names == ["Source", "Build", "UpdatePipeline", "Gates", deploy_stage], (
         f"unexpected stage order: {names}"
     )
+
+
+def assert_pipeline_update_approved(template: Template, require_approval: bool = True) -> None:
+    """The pipeline changes itself only after a person approves the change.
+
+    ``Compare-pipeline`` runs after Synth and only the construct's commands; ``UpdatePipeline`` is
+    skipped only when it found no change; its approval comes strictly before ``Update-pipeline``,
+    which deploys only the compared files of the pipeline's own stack; and nothing that runs
+    before an approval may assume the CDK deploy role."""
+    assert not any("SelfMutat" in lid for lid in projects(template)), (
+        "CDK Pipelines' own self-mutation is on: it updates the pipeline before any approval"
+    )
+    build = {a["Name"]: a for a in _stage(template, "Build")["Actions"]}
+    assert COMPARE_ACTION in build, f"no {COMPARE_ACTION} action in Build"
+    compare, synth = build[COMPARE_ACTION], build["Synth"]
+    assert compare["RunOrder"] > synth["RunOrder"], f"{COMPARE_ACTION} does not wait for Synth"
+    artifact = [{"Name": synth["OutputArtifacts"][0]["Name"]}]
+    assert compare["InputArtifacts"] == artifact, f"{COMPARE_ACTION} does not read only Synth's output"
+    namespace = compare.get("Namespace")
+    assert namespace, f"{COMPARE_ACTION} has no variables namespace"
+
+    stage = _stage(template, UPDATE_STAGE)
+    assert stage.get("BeforeEntry") == {
+        "Conditions": [
+            {
+                "Result": "SKIP",
+                "Rules": [
+                    {
+                        "Name": "PipelineChanged",
+                        "RuleTypeId": {
+                            "Category": "Rule", "Owner": "AWS", "Provider": "VariableCheck", "Version": "1"
+                        },
+                        "Configuration": {
+                            "Variable": f"#{{{namespace}.{CHANGED_VAR}}}", "Value": "yes", "Operator": "EQ"
+                        },
+                    }
+                ],
+            }
+        ]
+    }, f"{UPDATE_STAGE} is not skipped exactly when the pipeline is unchanged"
+    actions = {a["Name"]: a for a in stage["Actions"]}
+    expected = {UPDATE_ACTION, *([APPROVE_ACTION] if require_approval else [])}
+    assert set(actions) == expected, f"{UPDATE_STAGE} actions are {sorted(actions)}, expected {sorted(expected)}"
+    update = actions[UPDATE_ACTION]
+    if require_approval:
+        approval = actions[APPROVE_ACTION]
+        assert approval["ActionTypeId"]["Category"] == "Approval", f"{APPROVE_ACTION} is not an approval"
+        assert approval["RunOrder"] < update["RunOrder"], f"{UPDATE_ACTION} does not wait for its approval"
+        assert f"#{{{namespace}.{PLAN_SUMMARY_VAR}}}" in str(approval["Configuration"].get("CustomData")), (
+            f"{APPROVE_ACTION} does not show what would change"
+        )
+    assert update["InputArtifacts"] == artifact, f"{UPDATE_ACTION} does not read only the compared files"
+    assert json.loads(update["Configuration"].get("EnvironmentVariables", "[]")) == [
+        {"name": SHA256_VAR, "type": "PLAINTEXT", "value": f"#{{{namespace}.{SHA256_VAR}}}"}
+    ], f"{UPDATE_ACTION} is not given the hash of the compared files, and only that"
+
+    for step, action in ((COMPARE_ACTION, compare), (UPDATE_ACTION, update)):
+        props = _project_of(template, step)
+        assert projects(template)[action["Configuration"]["ProjectName"]["Ref"]]["Properties"] == props, (
+            f"{step} runs a project that is not the construct's"
+        )
+        variables = props["Environment"].get("EnvironmentVariables", [])
+        assert [(v["Name"], v["Value"]) for v in variables] == [("CI", "true")], (
+            f"{step} has environment variables besides CI=true"
+        )
+        spec = _read_buildspec(props) or {}
+        assert set(spec) <= {"version", "phases", "env"} and set(spec.get("phases", {})) == {"build"}, (
+            f"{step}'s buildspec has more than the construct's build phase"
+        )
+        assert set(spec.get("env", {})) <= {"exported-variables"}, f"{step}'s buildspec sets variables"
+    heads = _ec2_preludes(ec2=False)
+
+    def body(step: str) -> list[str]:
+        cmds = _buildspec_commands(_project_of(template, step)) or []
+        head = max((h for h in heads if cmds[: len(h)] == h), key=len, default=[])
+        return cmds[len(head):]
+
+    cmds = body(COMPARE_ACTION)
+    template_file, stack_name = shlex.split(cmds[0])[4:6] if cmds else ("", "")
+    assert cmds == compare_commands(template_file, stack_name), (
+        f"{COMPARE_ACTION} runs commands other than the construct's"
+    )
+    cmds = body(UPDATE_ACTION)
+    tokens = split_deploy_command(cmds[-1]) if cmds else None
+    versions = [m.group(1) for c in cmds if (m := re.search(r" aws-cdk@(\d+\.\d+\.\d+)$", c))]
+    assert tokens and len(versions) == 1 and cmds == update_commands(tokens[4], versions[0]), (
+        f"{UPDATE_ACTION} runs commands other than the construct's"
+    )
+    compared, deployed = (re.sub(r"\W", "", t) for t in (template_file.partition(".")[0], tokens[4]))
+    assert compared.startswith(deployed), f"{COMPARE_ACTION} compares {template_file}, not {tokens[4]}"
+
+    # the roles Update-pipeline may assume are the ones nothing may assume before an approval
+    update_role = _role_of(template, UPDATE_ACTION)
+    deploy_roles = [
+        _resource_text(r).replace("*", "123456789012")
+        for _, st in _role_policy_statements(template, {update_role})
+        for r in _as_list(st["Resource"])
+        if "-deploy-role-" in _resource_text(r)
+    ]
+    assert deploy_roles, f"{UPDATE_ACTION} may not assume the CDK deploy role"
+    for name in ("Build", "Gates"):
+        for action in _stage(template, name)["Actions"]:
+            role = _role_of(template, action["Name"])
+            assert not _grants(template, role, "sts:AssumeRole", deploy_roles), (
+                f"{action['Name']} may assume the CDK deploy role and runs before any approval"
+            )
 
 
 def _assembly_actions(template: Template) -> list[dict]:
@@ -533,12 +652,23 @@ def _project_of(template: Template, step_name: str) -> dict:
 
 def _assert_construct_deploy(template: Template, action: dict) -> None:
     """The deploy action runs exactly: snapshot the assembly, install the pinned CLI, deploy the
-    snapshot with that CLI by absolute path from an empty directory. Nothing else: no other
-    buildspec key, phase or phase setting, no environment beyond CI=true, the Node Lambda image
-    with a Lambda size or the pinned EC2 image with an EC2 size."""
+    snapshot with that CLI by absolute path from an empty directory, after checking it against the
+    hash the assembly step recorded. Nothing else: no other buildspec key, phase or phase setting,
+    no environment beyond CI=true and that hash, the Node Lambda image with a Lambda size or the
+    pinned EC2 image with an EC2 size."""
     step = action["Name"]
-    assert not action.get("Configuration", {}).get("EnvironmentVariables"), (
-        f"{step} sets action-level environment variables"
+    (producer,) = _assembly_actions(template)
+    sha = [
+        {"name": ASSEMBLY_SHA256_VAR, "type": "PLAINTEXT",
+         "value": f"#{{{producer.get('Namespace')}.{ASSEMBLY_SHA256_VAR}}}"}
+    ]
+    assert json.loads(action.get("Configuration", {}).get("EnvironmentVariables", "[]")) == sha, (
+        f"{step} does not get exactly one action-level variable, the assembly's hash"
+    )
+    built = _step_buildspec(template, producer["Name"])
+    sealed = seal_commands(built["artifacts"]["base-directory"])
+    assert built["phases"]["build"]["commands"][-len(sealed):] == sealed, (
+        f"{producer['Name']} does not end by recording the hash of what it built"
     )
     props = _project_of(template, step)
     env = props["Environment"]
@@ -584,7 +714,8 @@ def _assert_construct_deploy(template: Template, action: dict) -> None:
         heads = [node_tarball_prelude(v, ec2_arch) for v in NODE_LINUX_X64_SHA256]
         node = next((h for h in heads if cmds[: len(h)] == h), [])
         assert node, f"{step} on EC2 does not install the pinned, hash-checked Node first"
-    expected_head = [*node, *snapshot_commands("."), *cdk_cli_install(versions[0])]
+    expected_head = [*node, *snapshot_commands("."), check_command(SNAPSHOT_DIR),
+                     *cdk_cli_install(versions[0])]
     assert cmds[:-1] == expected_head, (
         f"{step} runs commands besides the snapshot, the CLI install and the deploy: {cmds[:-1]}"
     )
@@ -1625,7 +1756,7 @@ _BUCKET_ADMIN = (
 
 
 def assert_no_pipeline_triggers(template: Template) -> None:
-    """A pull-request trigger would run self-mutation from a PR branch before any approval.
+    """A pull-request trigger would run a PR branch's code in the deploying pipeline.
     CloudFormation spells the key 'PullRequest'. The only trigger allowed is the push filter
     ``ignore_paths`` adds: pushes to the pipeline's own branch, never a PR."""
     props = pipeline(template)
@@ -1643,7 +1774,7 @@ def assert_no_pipeline_triggers(template: Template) -> None:
 
 
 def assert_restart_on_update(template: Template) -> None:
-    """Without it an update (self-mutation) fails the running execution."""
+    """Without it an update (Update-pipeline) fails the running execution."""
     assert pipeline(template).get("RestartExecutionOnUpdate") in (True, "true"), (
         "RestartExecutionOnUpdate is not true"
     )
@@ -1731,14 +1862,14 @@ _BACKUP_FORBIDDEN = (
 def assert_source_backup(
     template: Template, repo: str, backup: SourceBackup | None, name: str | None = None
 ) -> None:
-    """Without ``source_backup`` the Build stage is Synth alone. With it, a ``Backup`` action runs
+    """Without ``source_backup`` the Build stage is Synth and the pipeline's comparison. With it, a ``Backup`` action runs
     beside Synth on the source artifact with the commit from the source action's variables, its
     project runs exactly the construct's commands, and its role may only put objects under the
     repo's prefix in a bucket owned by the expected account: no read, list, delete or bucket
     changes."""
     stage = _stage(template, "Build")
     names = sorted(a["Name"] for a in stage["Actions"])
-    expected = sorted(["Synth", *([BACKUP_ACTION] if backup is not None else [])])
+    expected = sorted(["Synth", COMPARE_ACTION, *([BACKUP_ACTION] if backup is not None else [])])
     assert names == expected, f"Build stage actions are {names}, expected {expected}"
     backup_projects = [
         lid for lid, r in projects(template).items()
@@ -1969,9 +2100,8 @@ def assert_gates_have_node(gates: Sequence[Gate], names: Iterable[str]) -> None:
         )
 
 
-#: Wildcard grants CDK Pipelines itself puts on the self-mutation role (it must describe the
-#: pipeline stack it deploys and list the bootstrap bucket). They are the framework's, not ours;
-#: any OTHER wildcard still fails. Measured on a synthesized pipeline: exactly these two.
+#: Wildcard grants CDK Pipelines' own self-mutation needed. The construct no longer uses it, so a
+#: pipeline has none of them; the name stays for repos that pass it as ``allowed_actions``.
 CDK_INTERNAL_WILDCARDS = frozenset({"cloudformation:DescribeStacks", "s3:ListBucket"})
 
 
@@ -1981,8 +2111,7 @@ def assert_no_wildcard_resources(
     """No IAM statement grants on a wildcard resource except for actions that only support it.
 
     A wildcard is '*' anywhere in the Resource list (not only as the sole value) or an ARN whose
-    resource part is '*', and role-inline policies are scanned as well as AWS::IAM::Policy. The
-    two CDK-internal wildcards are honoured only on the self-mutation role."""
+    resource part is '*', and role-inline policies are scanned as well as AWS::IAM::Policy."""
     allow = set(allowed_actions)
     roles = _find_resources(template, "AWS::IAM::Role")
     statements: list[tuple[str, dict]] = []
@@ -2000,10 +2129,7 @@ def assert_no_wildcard_resources(
         if not any(_is_wildcard_resource(r) for r in _as_list(stmt["Resource"])):
             continue
         for action in _as_list(stmt["Action"]):
-            permitted = action in allow or (
-                action in CDK_INTERNAL_WILDCARDS and "SelfMutat" in owner
-            )
-            assert permitted, f"{owner}: wildcard resource for {action}"
+            assert action in allow, f"{owner}: wildcard resource for {action}"
 
 
 def _commit_status_functions(template: Template) -> dict:
@@ -2102,7 +2228,7 @@ def assert_standard_contract(
     """Every invariant a StandardPipeline must satisfy. Repo-specific checks go alongside.
 
     ``source_backup`` as given to the pipeline: with it the Build stage must back up the source
-    (``assert_source_backup``), and without it the Build stage must be Synth alone.
+    (``assert_source_backup``), and without it the Build stage must not.
 
     ``approval_brief`` (and ``brief_model``, when it is not the default) as given to the
     pipeline: each Terraform root then has a ``Brief-<name>`` step, and otherwise none.
@@ -2199,6 +2325,7 @@ def assert_standard_contract(
     )
     assert_ci_env_on_repo_command_projects(template)
     assert_stage_order(template, deploy_stage)
+    assert_pipeline_update_approved(template, require_approval)
     roots = _roots(terraform)
     checked_gates = list(gates)
     for root in roots:
@@ -2270,6 +2397,7 @@ __all__ = [
     "assert_lambda_compute",
     "assert_no_pipeline_triggers",
     "assert_no_wildcard_resources",
+    "assert_pipeline_update_approved",
     "assert_plan_bucket",
     "assert_pr_checks",
     "assert_pr_roles_least_privilege",

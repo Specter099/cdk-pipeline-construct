@@ -34,8 +34,8 @@ def test_default_stays_x86():
 
 def test_arm_puts_every_lambda_project_on_arm_including_cdk_pipelines_own():
     envs = _envs(build(arch=Arch.ARM64))
-    # synth, self-mutation, gates, post-deploy and PR checks
-    assert len(envs) == 9
+    # synth, compare, update, gates, post-deploy and PR checks
+    assert len(envs) == 10
     for step, env in envs.items():
         assert env["Type"] == "ARM_LAMBDA_CONTAINER", step
         assert env["Image"] in ARM_IMAGES, (step, env["Image"])

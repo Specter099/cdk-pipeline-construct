@@ -14,6 +14,11 @@ from datetime import UTC, datetime, timedelta
 #: CodePipeline's own timeout for an approval that sets none.
 DEFAULT_APPROVAL_MINUTES = 7 * 24 * 60
 
+#: The stage whose approval updates the pipeline itself. It puts no commit live.
+UPDATE_STAGE = "UpdatePipeline"
+#: The action that says what such an update would change.
+COMPARE_ACTION = "Compare-pipeline"
+
 _SQUASH_PR = re.compile(r"\(#(\d+)\)\s*$")
 _MERGE_PR = re.compile(r"^Merge pull request #(\d+)\b")
 
@@ -142,7 +147,10 @@ def build_view(
             c = commit(execution_id)
             newer, unknown = newer_than(execution_id, c and c["sha"])
             # what is live behind this approval: with several approval stages, each has its own
-            stage_live = _live(definition, action_executions, commit, stage_name)
+            updates_pipeline = stage_name == UPDATE_STAGE
+            stage_live = _live(
+                definition, action_executions, commit, None if updates_pipeline else stage_name
+            )
             release = (
                 _release(merges, listed, stage_live, c, execution_id, newer, one_branch)
                 if c
@@ -160,7 +168,7 @@ def build_view(
                         {
                             **qc,
                             "execution": queued_id,
-                            "plans": _plans(action_executions, queued_id),
+                            "plans": _plans(action_executions, queued_id, updates_pipeline),
                             "briefs": _briefs(action_executions, queued_id),
                         }
                     )
@@ -171,11 +179,12 @@ def build_view(
                     "queued": queued,
                     # the run that reaches the approval once this one is answered
                     "next": first and {**first, "execution": first_id},
-                    "plans": _plans(action_executions, execution_id),
+                    "plans": _plans(action_executions, execution_id, updates_pipeline),
                     # advice only: Claude's reading of each plan, when the pipeline asks for one
                     "briefs": _briefs(action_executions, execution_id),
                     "stage": stage_name,
                     "action": action["name"],
+                    "updatesPipeline": updates_pipeline,
                     "execution": execution_id,
                     "commit": c,
                     "newer": newer,
@@ -388,11 +397,16 @@ def _path_filtered(definition: Mapping) -> bool:
     return False
 
 
-def _plans(action_executions: Sequence[Mapping], execution_id: str | None) -> list[str]:
-    """What each Terraform plan of this run would change, from its TF_PLAN_SUMMARY variable."""
+def _plans(
+    action_executions: Sequence[Mapping], execution_id: str | None, updates_pipeline: bool = False
+) -> list[str]:
+    """What each Terraform plan of this run would change, from its TF_PLAN_SUMMARY variable; for
+    the approval of a pipeline update, what that update would change (Compare-pipeline's)."""
     found = []
     for a in action_executions:
         if a.get("pipelineExecutionId") != execution_id:
+            continue
+        if (a.get("actionName") == COMPARE_ACTION) != updates_pipeline:
             continue
         summary = ((a.get("output") or {}).get("outputVariables") or {}).get("TF_PLAN_SUMMARY")
         if isinstance(summary, str) and summary:
@@ -471,11 +485,11 @@ def _live(
     """The commit whose deploy most recently succeeded: not merely the latest execution.
 
     A deploy is any action that runs after an approval in the approval's stage. With ``stage``,
-    only deploys behind that stage's approval count.
+    only deploys behind that stage's approval count. An update of the pipeline itself never does.
     """
     after_approval: set[tuple[str, str]] = set()
     for stage_name, approval in approval_actions(definition):
-        if stage is None or stage_name == stage:
+        if stage_name == stage or (stage is None and stage_name != UPDATE_STAGE):
             after_approval |= _behind(definition, stage_name, approval)
     done = [
         a

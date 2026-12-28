@@ -1,7 +1,7 @@
 """Source backup: each pipeline run copies the commit's code to an S3 bucket you name.
 
 The Build stage gets a second action beside Synth, ``Backup``, so a run backs up its code before
-anything else can fail it (a broken synth or self-mutation still leaves a backup). It is a
+anything else can fail it (a broken synth or pipeline update still leaves a backup). It is a
 CodeBuild project on Lambda compute whose commands only the construct writes: it packs the
 source artifact (the files at the commit, as CodePipeline fetched them; no ``.git`` history) into
 a tar.gz and uploads it to

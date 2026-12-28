@@ -113,7 +113,7 @@ def test_catches_a_contract_called_with_a_malformed_repo():
 
 def test_wildcard_resource_check_passes_on_the_unmodified_pipeline_with_only_cdks_own_wildcards():
     """The negative cases (wildcards in any position, inline policies, NotAction, CDK's allowance
-    only on the self-mutation role) are in test_contract_mutations.py."""
+    only when passed as allowed) are in test_contract_mutations.py."""
     c.assert_no_wildcard_resources(_step_build(), allowed_actions=c.CDK_INTERNAL_WILDCARDS)
 
 

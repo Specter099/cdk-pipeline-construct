@@ -2,14 +2,17 @@
 
 Shape (main branch only; PRs are handled by ``PullRequestChecks``)::
 
-    Source (CodeConnections)  ->  Build (synth)  ->  UpdatePipeline (self-mutate)
+    Source (CodeConnections)  ->  Build (synth, compare the pipeline with the live one)
+        ->  UpdatePipeline (only if it changed: manual approval -> update the pipeline)
         ->  Gates (all checks, in parallel)
         ->  <Stage> (manual approval -> deploy the application -> post-deploy steps)
 
 Design rules baked in:
 
-* Every CodeBuild project -- including CDK Pipelines' own synth, self-mutation
-  and asset-publishing projects -- runs on Lambda compute.
+* Every CodeBuild project -- including CDK Pipelines' own synth and asset-publishing
+  projects -- runs on Lambda compute.
+* Nothing a commit says runs with deploy rights before a person approves it: not the application,
+  and not the pipeline's own definition (see ``self_update.py``).
 * The deploy stage can be held closed from the pipeline's own template
   (``deploy_enabled=False`` => ``DisableInboundStageTransitions``), so the very
   first execution, which starts as soon as the pipeline is created, cannot
@@ -28,7 +31,8 @@ Design rules baked in:
 * Build once: the cloud assembly that is deployed is the one the gates inspect. With
   ``application_stage`` that is the Synth output; with ``deploy_step`` an ``Assembly`` step
   builds it at the start of the Gates stage, and the deploy step snapshots it and deploys the
-  snapshot with a command the construct writes (``DeployStep(stacks=[...])``).
+  snapshot with a command the construct writes (``DeployStep(stacks=[...])``), after checking it
+  against the hash recorded when it was built (``integrity.py``).
 * Optional source backup (``source_backup=SourceBackup(...)``): a ``Backup`` action beside Synth
   copies each run's code to ``s3://<bucket>/<prefix><commit>.tar.gz`` (see ``backup.py``).
 """
@@ -74,6 +78,7 @@ from .dead_letters import DeadLetters
 from .drift import TerraformDriftChecks
 from .gate import (
     BASE_ENV,
+    SNAPSHOT_DIR,
     Assembly,
     DeployStep,
     Gate,
@@ -85,6 +90,7 @@ from .gate import (
     snapshot_commands,
     summary_commands,
 )
+from .integrity import ASSEMBLY_SHA256_VAR, check_command, seal_commands
 from .notifications import DEFAULT_TIME_ZONE, PipelineEmails, warn_if_unheard
 from .pull_request import PullRequestChecks
 from .retention import expire_build_logs
@@ -98,6 +104,7 @@ from .runtimes import (
     join,
     prelude,
 )
+from .self_update import ApprovedSelfUpdate
 from .status import DEFAULT_APP_KEY, CommitStatusReporter
 from .terraform import (
     APPROVED_PLAN_ENV,
@@ -487,7 +494,7 @@ class StandardPipeline(Construct):
             pipeline_type=codepipeline.PipelineType.V2,
             artifact_bucket=self.artifact_bucket,
             # CodePipeline otherwise fails the running execution when the pipeline is
-            # updated (self-mutation does exactly that), so a commit that changes the
+            # updated (Update-pipeline does exactly that), so a commit that changes the
             # pipeline would end "failed" at UpdatePipeline and never be deployed.
             restart_execution_on_update=True,
         )
@@ -500,10 +507,11 @@ class StandardPipeline(Construct):
             cli_version=cdk_cli_version,
             code_build_defaults=node_small,
             synth_code_build_defaults=node_small,
-            self_mutation_code_build_defaults=node_small,
             asset_publishing_code_build_defaults=node_small,
             docker_enabled_for_synth=False,
-            docker_enabled_for_self_mutation=False,
+            # CDK's own self-mutation deploys the commit's pipeline before any approval.
+            # ApprovedSelfUpdate (below) replaces it.
+            self_mutation=False,
             use_change_sets=True,
         )
 
@@ -521,12 +529,13 @@ class StandardPipeline(Construct):
                 arch=arch,
                 cdk_cli_version=cdk_cli_version,
                 primary_output_directory=assembly.output_dir,
+                after=seal_commands(assembly.output_dir),
             )
             assembly_inputs = {assembly.output_dir: assemble}
         elif application_stage is not None:
             assembly_inputs = {synth_output_dir: synth}
 
-        # --- gates: all run in parallel after the pipeline updates itself ----
+        # --- gates: all run in parallel after any update of the pipeline -----
         # (gates that read the assembly start once it exists; the rest do not wait)
         gate_steps = [
             _codebuild_step(
@@ -759,11 +768,16 @@ class StandardPipeline(Construct):
                                 ec2_arch=deploy_step.ec2.arch if deploy_step.ec2 else Arch.X86_64,
                             ),
                             snapshot_commands("."),
+                            [check_command(SNAPSHOT_DIR)],
                             cdk_cli_install(cdk_cli_version),
                             [deploy_command(deploy_step.stacks, deploy_step.deploy_args)],
                         ),
-                        # Only CI=true: the step's env could steer the CLI (NODE_OPTIONS ...).
-                        env=dict(BASE_ENV),
+                        # Nothing of the step's own env: it could steer the CLI (NODE_OPTIONS ...).
+                        # The hash is CodePipeline's record of what Assemble built in this run.
+                        env={
+                            **BASE_ENV,
+                            ASSEMBLY_SHA256_VAR: assemble.exported_variable(ASSEMBLY_SHA256_VAR),
+                        },
                         role_policy_statements=[assume_bootstrap],
                         build_environment=_environment(
                             Runtime.NODE, deploy_step.memory_gb, deploy_step.ec2, arch
@@ -799,8 +813,22 @@ class StandardPipeline(Construct):
 
         self.pipeline.build_pipeline()
 
+        # --- the pipeline's own update: compared, and approved when it changes ---
+        self.self_update = ApprovedSelfUpdate(
+            self,
+            "SelfUpdate",
+            pipeline=cp_pipeline,
+            pipeline_name=f"{name}-pipeline",
+            repo=repo,
+            require_approval=require_approval,
+            node_version=node_version,
+            cdk_cli_version=cdk_cli_version,
+            bootstrap_qualifier=bootstrap_qualifier,
+            arch=arch,
+        )
+
         # --- source backup: each run's code to S3, beside Synth --------------
-        # In the Build stage, not the Gates wave, so a commit whose synth or self-mutation fails
+        # In the Build stage, not the Gates wave, so a commit whose synth or pipeline update fails
         # is still backed up. Construct-only commands; the repo's files are only packed.
         self.source_backup: codebuild.PipelineProject | None = None
         if source_backup is not None:

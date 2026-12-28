@@ -1,10 +1,10 @@
 """Pull-request validation: one CodeBuild project per gate, triggered by webhook.
 
 Why this is NOT part of the CDK Pipelines pipeline: a CodePipeline V2 PR
-trigger runs the *whole* pipeline, including the self-mutation step that
-rewrites the pipeline from the checked-out revision. A pull-request branch
-would then be able to rewrite the production pipeline before any approval.
-Plain CodeBuild webhook projects have no self-mutation and no deploy rights,
+trigger runs the *whole* pipeline, including the update of the pipeline itself
+from the checked-out revision. A pull-request branch would then be one approval
+away from rewriting the production pipeline, and its deploys.
+Plain CodeBuild webhook projects have no such stage and no deploy rights,
 and they report a commit status back to the PR, which a CodePipeline PR trigger
 does not: ``specter/<gate>`` from ``CommitStatusReporter`` when the pipeline has
 one, and CodeBuild's own, which it posts for webhook builds even with

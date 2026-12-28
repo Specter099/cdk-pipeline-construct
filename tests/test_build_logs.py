@@ -50,11 +50,12 @@ def everything() -> Template:
 
 def test_every_project_has_its_own_group_that_expires(everything):
     names = list(_groups(everything).values())
-    assert len(names) == len(set(names)) == 15
+    assert len(names) == len(set(names)) == 16
     assert set(names) >= {
         "/aws/codebuild/demo-pipeline/Build/Synth",
         "/aws/codebuild/demo-pipeline/Build/Backup",
-        "/aws/codebuild/demo-pipeline/UpdatePipeline/SelfMutate",
+        "/aws/codebuild/demo-pipeline/Build/Compare-pipeline",
+        "/aws/codebuild/demo-pipeline/UpdatePipeline/Update-pipeline",
         "/aws/codebuild/demo-pipeline/Gates/Gate-unit",
         "/aws/codebuild/demo-pipeline/Deploy/Deploy-main",
         "/aws/codebuild/demo-pr-unit/builds",

@@ -72,9 +72,9 @@ def projects(t: Template) -> dict:
 
 def test_every_codebuild_project_is_lambda_compute(tpl):
     found = projects(tpl)
-    # synth + self-mutate + 3 gates + 1 post + 3 PR checks (no asset-publish
+    # synth + compare + update + 3 gates + 1 post + 3 PR checks (no asset-publish
     # project: the dummy stage has no assets)
-    assert len(found) == 9
+    assert len(found) == 10
     for logical_id, res in found.items():
         env = res["Properties"]["Environment"]
         assert env["Type"] == "LINUX_LAMBDA_CONTAINER", logical_id
@@ -161,7 +161,7 @@ def test_pipeline_is_v2_and_triggers_on_main_push_only(tpl):
     source = props["Stages"][0]["Actions"][0]["Configuration"]
     assert source["BranchName"] == "main"
     assert source["DetectChanges"] in (True, "true")
-    # No pull-request trigger on the pipeline: PRs must never reach self-mutation.
+    # No pull-request trigger on the pipeline: PRs must never reach UpdatePipeline.
     # CloudFormation spells the key "PullRequest"; a lowercase "pull_request"
     # search could never match it. The pipeline must have no triggers at all.
     assert "Triggers" not in props
@@ -212,8 +212,6 @@ def test_synth_bootstraps_node_with_checksum_and_neutralises_pip(tpl):
 
 def test_ci_true_is_set_on_every_project_that_runs_repo_commands(tpl):
     for logical_id, res in projects(tpl).items():
-        if "SelfMutation" in logical_id:
-            continue  # CDK-managed: only runs `cdk deploy` of the pipeline stack
         names = {
             v["Name"]: v["Value"]
             for v in res["Properties"]["Environment"].get("EnvironmentVariables", [])
@@ -552,7 +550,7 @@ def test_pr_project_roles_only_get_logs_and_the_connection_token(tpl):
     }, seen
 
 
-def test_pipeline_restarts_on_update_so_self_mutation_does_not_fail_the_run(tpl):
+def test_pipeline_restarts_on_update_so_updating_itself_does_not_fail_the_run(tpl):
     (pipe,) = tpl.find_resources("AWS::CodePipeline::Pipeline").values()
     assert pipe["Properties"]["RestartExecutionOnUpdate"] in (True, "true")
 
@@ -666,8 +664,13 @@ def _actions(t: Template) -> list[dict]:
     return [a for stage in _pipeline_stages(t) for a in stage["Actions"]]
 
 
+def _approvals(t: Template) -> list[dict]:
+    return [a for a in _actions(t) if a["ActionTypeId"]["Category"] == "Approval"]
+
+
 def _approval(t: Template) -> dict:
-    (approval,) = [a for a in _actions(t) if a["ActionTypeId"]["Category"] == "Approval"]
+    """The deploy's approval."""
+    (approval,) = [a for a in _approvals(t) if a["Name"] != "Approve-pipeline-update"]
     return approval
 
 
@@ -710,12 +713,13 @@ def test_the_approval_names_the_commit_and_links_to_it():
 def test_the_approval_expires_after_48_hours_by_default_and_nothing_else_has_a_timeout():
     t = build()
     assert _approval(t)["TimeoutInMinutes"] == 48 * 60
-    assert [a["Name"] for a in _actions(t) if "TimeoutInMinutes" in a] == [_approval(t)["Name"]]
+    assert [a["Name"] for a in _actions(t) if "TimeoutInMinutes" in a] == [a["Name"] for a in _approvals(t)]
+    assert {a["TimeoutInMinutes"] for a in _approvals(t)} == {48 * 60}
 
 
 def test_the_approval_timeout_can_be_changed():
     t = build(approval_timeout=cdk.Duration.hours(5))
-    assert _approval(t)["TimeoutInMinutes"] == 300
+    assert [a["TimeoutInMinutes"] for a in _approvals(t)] == [300, 300]
 
 
 @pytest.mark.parametrize("minutes", [4, 86401])
@@ -778,7 +782,7 @@ def test_ignore_paths_adds_a_push_trigger_on_the_branch_and_turns_off_change_det
     (push,) = git["Push"]
     assert push["Branches"] == {"Includes": ["main"]}
     assert push["FilePaths"] == {"Excludes": IGNORED}
-    # Still no pull-request trigger: PRs must never reach self-mutation.
+    # Still no pull-request trigger: PRs must never reach UpdatePipeline.
     assert "PullRequest" not in git
 
 

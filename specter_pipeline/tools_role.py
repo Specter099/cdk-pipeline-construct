@@ -9,7 +9,7 @@ that rule into IAM, where CloudTrail records every call under the role's name:
   their logs; CloudFormation stack status and events.
 * **Never**: ``codepipeline:PutApprovalResult``, ``codepipeline:StartPipelineExecution`` and
   everything else. A start may name any commit, not only one on main, and that commit's code runs in
-  Synth, and through UpdatePipeline with deploy rights, before the manual approval. One explicit Deny covers
+  Synth and the gates before any approval. One explicit Deny covers
   every action that is not on the list above, so a policy attached to the role later cannot widen
   it, and the same document is the role's permissions boundary.
 

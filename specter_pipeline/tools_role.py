@@ -7,10 +7,9 @@ that rule into IAM, where CloudTrail records every call under the role's name:
 
 * **Read**: pipeline definitions, state, executions and action executions; CodeBuild builds and
   their logs; CloudFormation stack status and events.
-* **Start a run**: only on pipelines that opt in with the tag ``specter:claude-start = allow``
-  (``StandardPipeline(claude_can_start=True)``). A started run still stops at the pipeline's
-  manual approval.
-* **Never**: ``codepipeline:PutApprovalResult``, and everything else. One explicit Deny covers
+* **Never**: ``codepipeline:PutApprovalResult``, ``codepipeline:StartPipelineExecution`` and
+  everything else. A start may name any commit, not only one on main, and that commit's code runs in
+  Synth, and through UpdatePipeline with deploy rights, before the manual approval. One explicit Deny covers
   every action that is not on the list above, so a policy attached to the role later cannot widen
   it, and the same document is the role's permissions boundary.
 
@@ -30,14 +29,7 @@ import aws_cdk as cdk
 from aws_cdk import aws_iam as iam
 from constructs import Construct
 
-#: A pipeline carries this tag, with :data:`START_TAG_VALUE`, to let the role start its runs.
-START_TAG_KEY = "specter:claude-start"
-START_TAG_VALUE = "allow"
-
 DEFAULT_ROLE_NAME = "claude-pipeline-tools"
-
-#: The one write the role has, and only on a tagged pipeline.
-START_ACTION = "codepipeline:StartPipelineExecution"
 
 #: Reads that take a pipeline ARN.
 PIPELINE_READS = (
@@ -79,7 +71,7 @@ ACCOUNT_LISTS = (
 
 #: Every action the role can ever use. The Deny statement refuses all others.
 ALLOWED_ACTIONS = tuple(
-    sorted({*PIPELINE_READS, *BUILD_READS, *LOG_READS, *STACK_READS, *ACCOUNT_LISTS, START_ACTION})
+    sorted({*PIPELINE_READS, *BUILD_READS, *LOG_READS, *STACK_READS, *ACCOUNT_LISTS})
 )
 
 #: Named in their own Deny so the intent is readable in the console and in CloudTrail denials.
@@ -91,6 +83,7 @@ NEVER_ACTIONS = (
     "codepipeline:PutApprovalResult",
     "codepipeline:RetryStageExecution",
     "codepipeline:RollbackStage",
+    "codepipeline:StartPipelineExecution",
     "codepipeline:TagResource",
     "codepipeline:UntagResource",
     "codepipeline:UpdatePipeline",
@@ -106,7 +99,6 @@ def policy_document(scope: Construct) -> iam.PolicyDocument:
     prefix = f"arn:{stack.partition}"
     account = stack.account
     pipelines = f"{prefix}:codepipeline:*:{account}:*"
-    start_tag = {f"aws:ResourceTag/{START_TAG_KEY}": START_TAG_VALUE}
     return iam.PolicyDocument(
         statements=[
             iam.PolicyStatement(
@@ -129,21 +121,7 @@ def policy_document(scope: Construct) -> iam.PolicyDocument:
             ),
             iam.PolicyStatement(sid="ListAccount", actions=list(ACCOUNT_LISTS), resources=["*"]),
             iam.PolicyStatement(
-                sid="StartOptedInPipelines",
-                actions=[START_ACTION],
-                resources=[pipelines],
-                conditions={"StringEquals": start_tag},
-            ),
-            # StringNotEquals is also true when the pipeline has no such tag.
-            iam.PolicyStatement(
-                sid="NeverStartOtherPipelines",
-                effect=iam.Effect.DENY,
-                actions=[START_ACTION],
-                resources=["*"],
-                conditions={"StringNotEquals": start_tag},
-            ),
-            iam.PolicyStatement(
-                sid="NeverApproveOrChangePipelines",
+                sid="NeverStartApproveOrChangePipelines",
                 effect=iam.Effect.DENY,
                 actions=list(NEVER_ACTIONS),
                 resources=["*"],
@@ -188,7 +166,7 @@ class PipelineToolsRole(Construct):
             self,
             "Policy",
             managed_policy_name=f"{role_name}-policy",
-            description="Read pipelines, builds, logs and stacks. Never approve. Also the boundary.",
+            description="Read pipelines, builds, logs and stacks. Never start or approve. Also the boundary.",
             document=policy_document(self),
         )
         principal: iam.IPrincipal = (

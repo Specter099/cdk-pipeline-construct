@@ -115,7 +115,6 @@ from .terraform import (
     state_policy,
 )
 from .terraform import CHECKOV as TF_CHECKOV
-from .tools_role import START_TAG_KEY, START_TAG_VALUE
 
 #: Pipeline stage name used when deploying through a ``DeployStep`` (with an
 #: ``application_stage`` the stage's own name is used instead).
@@ -240,7 +239,6 @@ class StandardPipeline(Construct):
         email_time_zone: str = DEFAULT_TIME_ZONE,
         approval_brief: bool = False,
         brief_model: str = DEFAULT_BRIEF_MODEL,
-        claude_can_start: bool = False,
         ignore_paths: Sequence[str] = (),
         monthly_budget_usd: float | None = None,
         arch: Arch = Arch.X86_64,
@@ -493,13 +491,6 @@ class StandardPipeline(Construct):
             # pipeline would end "failed" at UpdatePipeline and never be deployed.
             restart_execution_on_update=True,
         )
-        if claude_can_start:
-            # The pipeline-tools role (tools_role.py) may start runs of tagged pipelines only.
-            cdk.Tags.of(cp_pipeline).add(
-                START_TAG_KEY,
-                START_TAG_VALUE,
-                include_resource_types=["AWS::CodePipeline::Pipeline"],
-            )
 
         self.pipeline = pipelines.CodePipeline(
             self,

@@ -166,7 +166,9 @@ class PipelineToolsRole(Construct):
             self,
             "Policy",
             managed_policy_name=f"{role_name}-policy",
-            description="Read pipelines, builds, logs and stacks. Never start or approve. Also the boundary.",
+            # Never reword: IAM cannot change a description, and CloudFormation cannot replace a policy
+            # that has a fixed name, so the deploy fails.
+            description="Read pipelines, builds, logs and stacks. Never approve. Also the boundary.",
             document=policy_document(self),
         )
         principal: iam.IPrincipal = (

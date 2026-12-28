@@ -67,7 +67,7 @@ def contract(t: Template, backup: SourceBackup | None = BACKUP, **kwargs) -> Non
 
 def test_no_backup_unless_asked():
     t = build()
-    assert [a["Name"] for a in stages(t)["Build"]["Actions"]] == ["Synth"]
+    assert [a["Name"] for a in stages(t)["Build"]["Actions"]] == ["Synth", "Compare-pipeline"]
     assert not [
         r for r in t.find_resources("AWS::CodeBuild::Project").values()
         if str(r["Properties"].get("Description", "")).endswith("/Build/Backup")
@@ -80,7 +80,7 @@ def test_no_backup_unless_asked():
 
 def test_backup_runs_beside_synth_on_the_source_artifact(tpl):
     build_stage = {a["Name"]: a for a in stages(tpl)["Build"]["Actions"]}
-    assert set(build_stage) == {"Synth", "Backup"}
+    assert set(build_stage) == {"Synth", "Backup", "Compare-pipeline"}
     backup, synth = build_stage["Backup"], build_stage["Synth"]
     assert backup["RunOrder"] == synth["RunOrder"] == 1
     assert backup["InputArtifacts"] == synth["InputArtifacts"] == [{"Name": "Specter099_demo_Source"}]

@@ -371,3 +371,32 @@ def test_a_plain_revision_summary_is_used_as_the_message(aws):
     sent = aws([], summary="Plain message")
     n.handler(FAILED)
     assert "1a2b3c4  Plain message" in sent.sent[0]["Message"]
+
+
+def test_a_waiting_pipeline_update_says_what_changes_and_that_the_deploy_comes_later(aws):
+    summary = "Pipeline: REMOVES APPROVAL Approve-Deploy; resources: 0 added, 1 changed, 0 removed"
+    sent = aws(
+        [
+            {
+                "stageName": "Build", "actionName": "Compare-pipeline", "status": "Succeeded",
+                "output": {"outputVariables": {"TF_PLAN_SUMMARY": summary, "PIPELINE_CHANGED": "yes"}},
+            },
+            {"stageName": "UpdatePipeline", "actionName": "Approve-pipeline-update", "status": "InProgress"},
+        ]
+    )
+    event = json.loads(json.dumps(WAITING))
+    event["detail"].update(stage="UpdatePipeline", action="Approve-pipeline-update")
+    n.handler(event)
+    (msg,) = sent.sent
+    assert msg["Subject"].startswith("[demo-pipeline] Pipeline update needs approval: 1a2b3c4")
+    assert "waiting for approval to update the pipeline itself. The deploy needs its own" in " ".join(msg["Message"].split())
+    assert summary in " ".join(msg["Message"].split())
+
+
+def test_the_deploys_email_leaves_out_what_the_pipeline_update_changed(aws):
+    sent = aws([{
+        "stageName": "Build", "actionName": "Compare-pipeline", "status": "Succeeded",
+        "output": {"outputVariables": {"TF_PLAN_SUMMARY": "Pipeline: x"}},
+    }])
+    n.handler(WAITING)
+    assert "Pipeline: x" not in sent.sent[0]["Message"]

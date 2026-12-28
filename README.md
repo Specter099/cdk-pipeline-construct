@@ -27,7 +27,8 @@ StandardPipeline(
 ## What it builds
 
 ```
-Source (main) -> Build (synth) -> UpdatePipeline (self-mutate)
+Source (main) -> Build (synth, compare the pipeline with the live one)
+   -> UpdatePipeline (only when it changed: manual approval -> update)
    -> Gates (assembly step, then every check in parallel)
    -> Deploy (manual approval -> deploy -> post-deploy steps)
 ```
@@ -53,12 +54,14 @@ StandardPipeline(
 
 **What is guaranteed.** With an assembly, the deploy is an action only the construct writes:
 * its only input is the assembly artifact, so there is no source checkout and no repo script in it;
+* it checks the files against the hash CodePipeline recorded when they were built, so a later
+  run's code cannot swap them while an approval waits;
 * it copies the assembly to `/tmp/assembly`, and refuses an assembly that contains a `cdk.json`
   (the CLI would run that file's `build` hook before loading the snapshot);
 * it installs the pinned CDK CLI and runs
   `/tmp/nodejs/bin/cdk deploy --app /tmp/assembly <stacks> <deploy_args>` from a fresh empty
   directory, by absolute path so a `PATH` change cannot swap the CLI;
-* its only environment variable is `CI=true`. `DeployStep.env` goes to the `PreDeploy` action, so it
+* its only environment variables are `CI=true` and that hash. `DeployStep.env` goes to the `PreDeploy` action, so it
   cannot steer the CLI (for example with `NODE_OPTIONS`);
 * it may assume the CDK bootstrap roles of the pipeline's own account and region, plus each
   `(account, region)` in `DeployStep(deploy_environments=[...])`, and nothing else;
@@ -103,8 +106,39 @@ there fails unless your own `policy_statements` grant CloudFormation access.
 Pull requests are validated by **`PullRequestChecks`**: one CodeBuild project per
 gate, triggered by a webhook, reporting a commit status per gate (see "Results on GitHub"). This is a
 separate path on purpose. A CodePipeline V2 pull-request trigger runs the whole
-pipeline including self-mutation, which would let a PR branch rewrite the
-production pipeline before any approval.
+pipeline, so a PR branch would run beside production and be one approval away
+from rewriting the pipeline itself.
+
+## The pipeline changes itself only after you approve
+
+CDK Pipelines' own self-mutation deploys whatever a pushed commit says the pipeline is, with
+administrator rights, before any approval. The construct turns it off and does this instead:
+
+1. `Compare-pipeline`, after Synth, compares the new template of the pipeline's stack with the live
+   one. It can read that one stack and nothing else.
+2. No difference: `UpdatePipeline` is skipped. An ordinary commit still has one approval, the deploy's.
+3. A difference: the stage waits at `Approve-pipeline-update`, which says what would change, worst
+   first: an approval that disappears, a step that would run before the approval, when stages are
+   skipped, new permissions, changed role trusts, changed commands, then counts.
+4. After the approval, `Update-pipeline` checks the files against the hash recorded in step 1 and
+   deploys only the pipeline's stack. The run then restarts, and the deploy asks separately.
+
+Good to know:
+
+* **Unsure counts as changed.** If the live template cannot be read, you are asked, and the text says so.
+* **The summary is a pointer, not a review.** It is at most 300 characters. For anything but a plain
+  version bump, open the commit from the approval's link.
+* **Rejecting** leaves the pipeline as it was and stops the run, so the commit does not deploy either.
+  Revert or fix it on `main`; the next run compares again.
+* **An approval is about the run it is in.** If an update is approved while another run compared
+  against the older pipeline, that run may skip or ask once too often. The next run puts it right.
+* **What still runs before an approval:** the repo's own synth and gate commands, without deploy
+  rights. The contract (`assert_pipeline_update_approved`) fails if any of those steps may assume the
+  CDK deploy role.
+* `require_approval=False` removes this approval too.
+
+**Moving from 0.14 or older.** Merging the new version is the last update the old self-mutation makes
+without asking. That run replaces the stage it is in and restarts.
 
 ## Customising per repo (there is no user data)
 
@@ -158,7 +192,7 @@ activation. Then group Cost Explorer by tag `specter:pipeline`, or filter one pi
 
 ### ARM (Graviton) Lambda compute (`arch`)
 
-`StandardPipeline(arch=Arch.ARM64)` runs every Lambda step on ARM: synth, self-mutation, asset
+`StandardPipeline(arch=Arch.ARM64)` runs every Lambda step on ARM: synth, the pipeline update, asset
 publishing, the gates, the deploy, post-deploy steps and every pull-request check. The default is
 `Arch.X86_64`, so nothing changes until a repo opts in.
 
@@ -192,7 +226,7 @@ Every run then copies the commit it fetched to
 `s3://<bucket>/pipeline-source/<owner>/<name>/<commit>.tar.gz`. Off by default.
 
 * **Where.** A `Backup` action in the Build stage, beside Synth: no slower, and a commit whose
-  synth or self-mutation fails is still backed up. No new stage, so the stage order and the
+  synth or pipeline update fails is still backed up. No new stage, so the stage order and the
   per-stage commit statuses do not change.
 * **What.** The source artifact: the files at the commit as CodePipeline fetched them, packed
   with `tar`. CodePipeline's zip has no `.git` history and drops symlinks, so neither is in the
@@ -632,7 +666,7 @@ workflow's, flag for flag and `-c` for `-c`).
 
 * `deploy_enabled=False` writes `DisableInboundStageTransitions` into the pipeline
   template, so the first execution (which starts when the pipeline is created) cannot
-  deploy. Enabling is a code change, re-applied by self-mutation.
+  deploy. Enabling is a code change; it takes effect when you approve that pipeline update.
 * Approval strictly precedes the deploy (explicit step dependencies; a test asserts the
   `RunOrder`).
 * The artifact bucket is named `{repo}-pipeline-{account}-{region}-an`, encrypted,
@@ -741,7 +775,7 @@ with GitHub Actions:
 | Context | What it reports |
 | --- | --- |
 | `specter/pipeline` | the whole execution: pending, then success (every stage, so the deploy and post-deploy steps, succeeded), failure or error |
-| `specter/pipeline/<Stage>` | each stage: Source, Build, UpdatePipeline, Assets, Gates, Deploy. The deploy stage says "Waiting for approval" while it waits |
+| `specter/pipeline/<Stage>` | each stage: Source, Build, UpdatePipeline, Assets, Gates, Deploy. The deploy stage says "Waiting for approval" while it waits, and UpdatePipeline "Waiting for approval to update the pipeline", or "Skipped" when the commit does not change it |
 | `specter/<gate>` | each PR check. CodeBuild's own `AWS CodeBuild <region> (<project>)` status also shows on webhook-triggered builds: AWS posts it even with `reportBuildStatus` off, which the construct sets. Require the `specter/` one; with `commit_statuses=False` CodeBuild's is the only one |
 
 The deploy of a merged pull request also reports to that PR, as statuses of its last commit, so that
@@ -871,7 +905,7 @@ attaching a broader policy to the role later does not widen it, and the same pol
 permissions boundary. `codepipeline:PutApprovalResult` is also denied by name, together with starts,
 retry, rollback, stage transitions, condition overrides, pipeline updates and pipeline tagging.
 Runs start by merging to `main`. The role cannot start one, because a start can name any commit, and
-that commit's code runs in Synth, and through UpdatePipeline with deploy rights, before the approval.
+that commit's code runs in Synth and the gates before any approval.
 The role cannot read secrets, parameters, S3 objects (saved plans,
 state) or any other log group.
 

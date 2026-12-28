@@ -22,7 +22,7 @@ Every status this function leaves pending ends in success, failure or error:
   unless the run was retried (RESUMED).
 * When an execution ends (also when it is superseded, stopped or cancelled), every stage status
   of that run still pending is resolved from what its actions actually did.
-* One commit can have several runs (self-mutation restarts the execution on the same commit, and
+* One commit can have several runs (a pipeline update restarts the execution on the same commit, and
   both can go on). A run that ends without succeeding leaves another run's pending alone.
 * Once a run has deployed the commit, its success stays: another run of that commit that waits, is
   superseded, is rejected at approval or fails before it deploys anything changes nothing that is
@@ -84,10 +84,15 @@ UNFINISHED = {
     "CANCELED": "Cancelled",
 }
 
+#: A skipped UpdatePipeline stage: good news, not an unfinished stage.
+UNCHANGED = "Skipped: the pipeline did not change"
+
 #: How CodePipeline's API names those (GetPipelineExecution).
 RUN_OVER = {"Succeeded", "Failed", "Cancelled", "Stopped", "Superseded"}
 #: The stages before anything deploys: a run that ends in one of them left what is live alone.
-BEFORE_DEPLOY = {"Source", "Build", "UpdatePipeline", "Assets", "Gates"}
+#: The stage that updates the pipeline itself: skipped when the commit does not change it.
+UPDATE_STAGE = "UpdatePipeline"
+BEFORE_DEPLOY = {"Source", "Build", UPDATE_STAGE, "Assets", "Gates"}
 
 _clients: dict[str, Any] = {}
 #: The installation token and when to stop using it (epoch seconds).
@@ -403,6 +408,8 @@ def stage_outcome(actions: list[dict], stage: str, run_state: str) -> tuple[str,
         return FAILURE, failure_summary(mine)
     if run_state == "SUCCEEDED" or (mine and all(a.get("status") == "Succeeded" for a in mine)):
         return SUCCESS, "Succeeded"
+    if stage == UPDATE_STAGE and any(a.get("stageName") not in ("Source", "Build", stage) for a in actions):
+        return SUCCESS, UNCHANGED  # a later stage ran, so this one was skipped
     return ERROR, f"Did not finish: {UNFINISHED.get(run_state, run_state.lower()).lower()}"
 
 
@@ -431,12 +438,20 @@ def merged_pull_request(repo: str, sha: str) -> Commit | None:
     return None
 
 
-def tell_approval(commit: Commit, state: str, url: str, run_id: str) -> None:
-    """Tell the merged PR about its deploy's approval. A rejection comes with the run's end."""
-    outcome = {
-        "STARTED": (PENDING, "Waiting for approval"),
-        "SUCCEEDED": (SUCCESS, "Approved, deploying"),
-    }.get(state)
+def tell_approval(commit: Commit, stage: str, state: str, url: str, run_id: str) -> None:
+    """Tell the merged PR about its deploy's approval. A rejection comes with the run's end.
+    Approving a pipeline update stays pending: the deploy's own approval is still to come."""
+    outcome = (
+        {
+            "STARTED": (PENDING, "Waiting for approval to update the pipeline"),
+            "SUCCEEDED": (PENDING, "Updating the pipeline; the deploy needs its own approval"),
+        }
+        if stage == UPDATE_STAGE
+        else {
+            "STARTED": (PENDING, "Waiting for approval"),
+            "SUCCEEDED": (SUCCESS, "Approved, deploying"),
+        }
+    ).get(state)
     pull = merged_pull_request(commit.repo, commit.sha) if outcome else None
     if pull is not None:
         pull.post(PR_APPROVAL, *outcome, url, run_id)
@@ -492,15 +507,18 @@ def on_pipeline(event: dict) -> None:
         return
 
     if kind == "CodePipeline Action Execution State Change":
-        # Only approvals are routed here: say what the Deploy stage is waiting for.
+        # Only approvals are routed here: say what the stage is waiting for.
         stage, action = detail["stage"], detail["action"]
         if over or deployed:
             return  # late, or the commit is live already
         if state == "STARTED":
-            commit.post(f"{RUN}/{stage}", PENDING, f"Waiting for approval ({action})", url, execution_id)
+            update = stage == UPDATE_STAGE
+            text = "Waiting for approval " + ("to update the pipeline" if update else f"({action})")
+            commit.post(f"{RUN}/{stage}", PENDING, text, url, execution_id)
         elif state == "SUCCEEDED":
-            commit.post(f"{RUN}/{stage}", PENDING, "Approved, deploying", url, execution_id)
-        tell_approval(commit, state, url, execution_id)
+            text = "Approved, updating the pipeline" if stage == UPDATE_STAGE else "Approved, deploying"
+            commit.post(f"{RUN}/{stage}", PENDING, text, url, execution_id)
+        tell_approval(commit, stage, state, url, execution_id)
         return  # a rejection fails the stage, which reports it
 
     if kind == "CodePipeline Stage Execution State Change":
@@ -518,6 +536,8 @@ def on_pipeline(event: dict) -> None:
             )
         elif state == "SUCCEEDED":
             commit.post(context, SUCCESS, "Succeeded", url, execution_id)
+        elif state == "SKIPPED":
+            commit.post(context, SUCCESS, UNCHANGED, url, execution_id)
         elif state == "FAILED":
             summary = failure_summary(actions, detail["stage"])
             commit.post(context, FAILURE, summary, url, execution_id)

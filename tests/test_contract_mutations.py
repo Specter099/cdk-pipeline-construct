@@ -123,14 +123,11 @@ def test_wildcard_check_scans_role_inline_policies():
         c.assert_no_wildcard_resources(mutated(change))
 
 
-def test_cdk_internal_wildcards_are_only_allowed_on_the_self_mutation_role():
-    t = _step_build()
-    c.assert_no_wildcard_resources(t, allowed_actions=c.CDK_INTERNAL_WILDCARDS)  # as built
+def test_cdk_internal_wildcards_are_no_longer_needed_or_allowed():
+    c.assert_no_wildcard_resources(_step_build())  # as built
 
     def change(res):
-        pol = next(
-            r for k, r in res.items() if r["Type"] == "AWS::IAM::Policy" and "SelfMutat" not in str(r["Properties"].get("Roles"))
-        )
+        pol = next(r for r in res.values() if r["Type"] == "AWS::IAM::Policy")
         pol["Properties"]["PolicyDocument"]["Statement"].append(
             {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": "*"}
         )

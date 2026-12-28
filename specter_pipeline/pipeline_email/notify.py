@@ -36,6 +36,8 @@ SHA = re.compile(r"[0-9a-f]{40}")
 MAX_SUBJECT = 100
 #: The variable each Terraform Plan-<root> action exports (see ``terraform.PLAN_SUMMARY_VAR``).
 PLAN_SUMMARY_VAR = "TF_PLAN_SUMMARY"
+#: The stage that updates the pipeline itself, and the action that says what would change.
+UPDATE_STAGE, COMPARE_ACTION = "UpdatePipeline", "Compare-pipeline"
 
 _clients: dict[str, Any] = {}
 
@@ -146,11 +148,11 @@ def failure(actions: list[dict]) -> tuple[str | None, str]:
     return None, "The run failed (no failed action was recorded)"
 
 
-def plan_summaries(actions: list[dict]) -> list[str]:
-    """One line per Terraform root, as the approval shows it."""
+def plan_summaries(actions: list[dict], prefix: str = "Plan-") -> list[str]:
+    """One line per Terraform root (or, by its name, of another action), as the approval shows it."""
     lines = []
     for action in sorted(actions, key=lambda a: a.get("actionName", "")):
-        if not action.get("actionName", "").startswith("Plan-"):
+        if not action.get("actionName", "").startswith(prefix):
             continue
         summary = action.get("output", {}).get("outputVariables", {}).get(PLAN_SUMMARY_VAR)
         if summary:
@@ -228,8 +230,11 @@ def compose(event: dict) -> tuple[str, str] | None:
             ("Stage", stage),
             ("Result", "Waiting for your approval"),
         ]
-        plans = plan_summaries(actions)
-        if plans:
+        update = stage == UPDATE_STAGE
+        plans = plan_summaries(actions, COMPARE_ACTION if update else "Plan-")
+        if plans and update:
+            rows.append(("Change", "\n".join(plans)))
+        elif plans:
             rows.append(("Plan", "\n".join(plans)))
         rows += [("Commit", "\n".join(commit_lines)), ("When", when)]
         if minutes:
@@ -240,9 +245,11 @@ def compose(event: dict) -> tuple[str, str] | None:
             except ValueError:
                 pass
         rows.append(("Run", execution_id[:8]))
-        subject = subject_line(f"[{pipeline}] Approval needed: {short} {message or ''}")
+        what = "Pipeline update needs approval" if update else "Approval needed"
+        subject = subject_line(f"[{pipeline}] {what}: {short} {message or ''}")
         body = [
-            f"{pipeline} is waiting for approval to deploy.",
+            f"{pipeline} is waiting for approval to "
+            + ("update the pipeline itself. The deploy needs its own approval afterwards." if update else "deploy."),
             "",
             *_rows(rows),
             "",

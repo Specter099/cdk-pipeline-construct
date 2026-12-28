@@ -529,3 +529,38 @@ def test_with_several_approval_stages_a_commit_waiting_for_prod_reads_as_waiting
     actions = [deployed("restart", 30), deployed("old", 20, stage="Prod")]
     result = view(definition=definition, state=state, actions=actions)
     assert {r["commit"]["sha"]: r["deployed"] for r in result["history"]} == {fx.NEW: "waiting", fx.OLD: "live"}
+
+
+def pipeline_update_view():
+    """OLD is live; A waits to update the pipeline itself."""
+    definition = fx.definition()
+    stage = json.loads(json.dumps(definition["stages"][1]).replace("Deploy-site", "Update-pipeline")
+                       .replace("Approve-Deploy", "Approve-pipeline-update"))
+    stage["name"] = "UpdatePipeline"
+    definition["stages"].insert(1, stage)
+    state = fx.state(waiting="a")
+    update = state["stageStates"][1]
+    update["stageName"] = "UpdatePipeline"
+    update["inboundExecutions"] = []
+    update["actionStates"][0]["actionName"] = "Approve-pipeline-update"
+    compared = {
+        "pipelineExecutionId": "a", "stageName": "Build", "actionName": "Compare-pipeline", "status": "Succeeded",
+        "lastUpdateTime": fx.at(11), "output": {"outputVariables": {"TF_PLAN_SUMMARY": "Pipeline: new permissions: s3:*"}},
+    }
+    # an older run updated the pipeline after the live deploy: that put no code live
+    actions = [
+        deployed("live", 5), deployed("other", 8, "UpdatePipeline", "Update-pipeline"), compared,
+        {**compared, "actionName": "Plan-app", "output": {"outputVariables": {"TF_PLAN_SUMMARY": "app: 1 to add"}}},
+    ]
+    runs = [WAITING_RUN, fx.execution("other", B, "chore: pin (#52)", 6, status="Failed"), LIVE_RUN]
+    return view(definition=definition, state=state, executions=runs, actions=actions)
+
+
+def test_a_pipeline_update_waits_as_one_and_never_counts_as_live():
+    shown = pipeline_update_view()
+    (waiting,) = shown["waiting"]
+    assert waiting["updatesPipeline"] is True
+    assert waiting["plans"] == ["Pipeline: new permissions: s3:*"]
+    assert shown["live"]["sha"] == waiting["live"]["sha"] == LIVE
+    (deploy,) = view()["waiting"]
+    assert deploy["updatesPipeline"] is False

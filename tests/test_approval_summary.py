@@ -41,7 +41,8 @@ def test_only_the_gate_that_asks_exports_and_its_pull_request_check_does_not():
         for res in contract.projects(tpl).values()
         if "TF_PLAN_SUMMARY" in json.dumps(res["Properties"]["Source"])
     }
-    assert exports == {"Gate-plan"}
+    # Compare-pipeline exports its own, for the approval of a pipeline update
+    assert exports == {"Gate-plan", "Compare-pipeline"}
 
 
 def test_the_summary_is_read_after_the_gates_own_commands():

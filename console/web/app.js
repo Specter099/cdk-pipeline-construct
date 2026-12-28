@@ -60,7 +60,7 @@ function commitLine(c, extra) {
   return extra ? el("div", {}, line, el("div", { class: "mut small sub" }, extra)) : line;
 }
 
-const STATUS = { InProgress: "running", Succeeded: "succeeded", Failed: "failed", Superseded: "superseded", Stopped: "stopped", Stopping: "stopping" };
+const STATUS = { InProgress: "running", Succeeded: "succeeded", Failed: "failed", Superseded: "superseded", Skipped: "skipped", Stopped: "stopped", Stopping: "stopping" };
 const human = (status) => STATUS[status] || (status ? status.toLowerCase() : "not run");
 
 const pill = (value) => el("span", { class: `pill ${value}` }, value);
@@ -261,10 +261,13 @@ function approval(pipeline, w) {
   const mayApprove = canApprove(pipeline, w);
   const key = (name) => [pipeline.name, w.stage, w.execution, name].join("/");
 
+  // this approval changes the pipeline itself; the deploy is asked for separately, afterwards
+  const updates = w.updatesPipeline === true;
+  const verb = updates ? "Update the pipeline with" : "Deploy";
   const ask = r.rollback.length ? `Roll back to ${w.commit.short}?`
-    : r.state === "next" ? `Deploy ${prName(lead)}?`
+    : r.state === "next" ? `${verb} ${prName(lead)}?`
       : r.alive ? `Wait for ${prName(lead)}`
-        : `Deploy ${prName(lead)}${r.again ? " again" : ""}?`;
+        : `${verb} ${prName(lead)}${r.again && !updates ? " again" : ""}?`;
   const why = r.rollback.length ? null : reason(w, r, mayApprove);
 
   const changes = r.rollback.length
@@ -290,7 +293,9 @@ function approval(pipeline, w) {
       el("span", { class: "eyebrow" }, `${pipeline.name} · ${w.stage}`),
       el("span", { class: "mut small" }, `waiting ${ago(w.since)}`)),
     el("h3", { class: "ask" }, ask),
-    why && el("p", { class: "why" }, why),
+    updates && el("div", { class: "explain warn" }, el("strong", {}, "This changes the pipeline itself, "),
+      "with administrator rights. Nothing is deployed yet: the deploy comes up for its own approval afterwards."),
+    !updates && why && el("p", { class: "why" }, why),
     ...notes(w, r, live).map(([kind, bold, text]) => el("div", { class: `explain ${kind}` }, el("strong", {}, bold), text)),
     prRows([lead], r),
     older.length > 0 && fold(key("included"), `Also included (${older.length})`, prRows(older, r)),
@@ -320,9 +325,9 @@ function approval(pipeline, w) {
     card.append(hideWhileDeciding[0], slot);
   } else {
     const recommended = el("div", { class: "choices" },
-      r.state === "next" ? button("ApproveLatest", "approve big", `Deploy ${prName(lead)}`)
+      r.state === "next" ? button("ApproveLatest", "approve big", `${verb} ${prName(lead)}`)
         : r.alive ? button("Wait", "approve big", `Close ${ref(w.commit)}'s run, wait for ${ref(lead)}`)
-          : button("Approved", "approve big", `Deploy ${prName(lead)}${r.again ? " again" : ""}`));
+          : button("Approved", "approve big", `${verb} ${prName(lead)}${r.again && !updates ? " again" : ""}`));
     const only = r.alive && button("Approved", "ghost",
       `${upTo.length > 1 ? "Deploy only up to" : "Deploy only"} ${prName(w.commit)} ${r.state === "next" ? "first" : "now"}`);
     const mine = r.alive && live && compareUrl(w.commit, live);
@@ -358,6 +363,7 @@ function panel(pipeline, w, decision, r, live, close) {
   const { latest, rest, upTo } = r;
   // the server asks for the typed commit whenever newer runs exist; a rollback asks for it too
   const typed = decision === "Approved" && (w.newer.length > 0 || w.newerUnknown || r.rollback.length > 0);
+  const updates = w.updatesPipeline === true;
   const comment = el("textarea", { id: "comment", maxlength: "300", placeholder: decision === "Rejected" ? "Optional reason" : "Optional note" });
   const confirm = typed
     ? el("input", { id: "confirm", autocomplete: "off", autocapitalize: "off", spellcheck: "false", placeholder: w.commit.short })
@@ -372,16 +378,19 @@ function panel(pipeline, w, decision, r, live, close) {
   const after = r.next ? ` Next at the approval: ${r.next.short} (${prName(r.next)}).`
     : r.state === "running" ? ` ${latest.short} comes up once its checks pass; approve it then.` : "";
   const label = {
-    ApproveLatest: `Yes, deploy ${latest && latest.short}`,
-    Approved: r.rollback.length ? `Yes, roll back to ${w.commit.short}` : `Yes, deploy ${w.commit.short}`,
+    ApproveLatest: `Yes, ${updates ? "update with" : "deploy"} ${latest && latest.short}`,
+    Approved: updates ? `Yes, update the pipeline` : r.rollback.length ? `Yes, roll back to ${w.commit.short}` : `Yes, deploy ${w.commit.short}`,
     Wait: `Yes, close ${w.commit.short}'s run`,
     Rejected: `Yes, reject ${w.commit.short}`,
   }[decision];
   const question = {
     ApproveLatest: latest &&
-      `Deploy ${latest.short} to ${pipeline.name}? ${shipsText(r.ships)} The separate run for ${w.commit.short} ` +
-      `is closed as folded into this deploy. ${email}`,
-    Approved: r.rollback.length
+      (updates ? `Update ${pipeline.name} itself with ${latest.short}? Nothing is deployed yet.`
+        : `Deploy ${latest.short} to ${pipeline.name}? ${shipsText(r.ships)}`) +
+      ` The separate run for ${w.commit.short} is closed as folded into this ${updates ? "update" : "deploy"}. ${email}`,
+    Approved: updates
+      ? `Update ${pipeline.name} itself with ${w.commit.short}? Nothing is deployed yet: the deploy asks for its own approval.`
+      : r.rollback.length
       ? `Roll ${pipeline.name} back to ${w.commit.short}? It takes ${names(r.rollback)} off live.`
       : rest.length && r.alive
         ? `Deploy ${w.commit.short} first? ${shipsText(upTo)} ${names(rest)} then ${plural(rest, "waits", "wait")} for ${r.second}.`
@@ -409,8 +418,9 @@ function panel(pipeline, w, decision, r, live, close) {
     if (result.ok) {
       close();
       toast(result.decision === "Skipped" ? result.message : {
-        ApproveLatest: `Approved ${latest && latest.short}. Deploying ${count(r.ships)} now.`,
-        Approved: r.rollback.length ? `Approved the rollback to ${w.commit.short}.` : `Approved ${w.commit.short}. Deploying now.`,
+        ApproveLatest: updates ? `Approved ${latest && latest.short}. Updating the pipeline now.`
+          : `Approved ${latest && latest.short}. Deploying ${count(r.ships)} now.`,
+        Approved: updates ? `Approved ${w.commit.short}. Updating the pipeline now.` : r.rollback.length ? `Approved the rollback to ${w.commit.short}.` : `Approved ${w.commit.short}. Deploying now.`,
         Wait: `Closed the run for ${w.commit.short}.` +
           (r.next ? ` ${r.next.short} is next at the approval.` : latest ? ` Approve ${latest.short} once its checks pass.` : ""),
         Rejected: `Rejected ${w.commit.short}.`,

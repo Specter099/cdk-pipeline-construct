@@ -296,7 +296,8 @@ def is_approval(action: dict | None) -> bool:
 def plan_summaries(actions: list[dict]) -> list[str]:
     lines = []
     for action in sorted(actions, key=lambda a: a.get("actionName", "")):
-        if not action.get("actionName", "").startswith("Plan-"):
+        # Compare-pipeline: what an update of the pipeline itself would change.
+        if not action.get("actionName", "").startswith(("Plan-", "Compare-pipeline")):
             continue
         summary = action.get("output", {}).get("outputVariables", {}).get(PLAN_SUMMARY_VAR)
         if summary:

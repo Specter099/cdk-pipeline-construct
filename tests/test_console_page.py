@@ -20,6 +20,7 @@ from test_console_api import (
     deployed,
     four_merges,
     fx,
+    pipeline_update_view,
     view,
 )
 
@@ -173,3 +174,11 @@ def test_a_pipeline_this_console_cannot_approve_says_what_to_do_in_the_aws_conso
     shown = card(four_merges(), approvable=())
     assert shown["buttons"] == [] and folds(shown) == ["Also included (3)"]
     assert "In the AWS console, reject the older run, then approve PR #54 when it comes up." in shown["shown"]
+
+
+def test_a_pipeline_update_never_says_it_deploys(card):
+    shown = card(pipeline_update_view())
+    text = json.dumps(shown)
+    assert "Update the pipeline with" in text and "This changes the pipeline itself" in text
+    assert "new permissions: s3:*" in text
+    assert not [b for b in shown["buttons"] if b["label"].startswith("Deploy")]

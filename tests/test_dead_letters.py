@@ -18,7 +18,7 @@ TOPIC_ARN = f"arn:aws:sns:{TEST_REGION}:{TEST_ACCOUNT}:alerts"
 
 @pytest.fixture(scope="module")
 def tpl() -> Template:
-    return build()
+    return build(shared_dead_letters=False)
 
 
 def _of(t: Template, kind: str) -> dict[str, dict]:
@@ -110,12 +110,8 @@ def test_the_account_stacks_have_one_too_and_tell_a_topic_if_given(stack):
     assert alarm["AlarmActions"] == [TOPIC_ARN]
 
 
-def _shared(**kwargs) -> Template:
-    return build(shared_dead_letters=True, **kwargs)
-
-
-def test_a_pipeline_can_use_the_accounts_queue_and_alarm():
-    t = _shared()
+def test_a_pipeline_uses_the_accounts_queue_and_alarm_by_default():
+    t = build()
     assert not _of(t, "AWS::SQS::Queue") and not _of(t, "AWS::CloudWatch::Alarm")
     targets = [x for r in _of(t, "AWS::Events::Rule").values() for x in r["Targets"] if "DeadLetterConfig" in x]
     configs = _of(t, "AWS::Lambda::EventInvokeConfig").values()

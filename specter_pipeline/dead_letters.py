@@ -9,8 +9,9 @@ With this, the event goes to a queue instead and is kept for 14 days. The messag
 (``responsePayload``). An event EventBridge could not deliver at all lands there too, as it is. One
 alarm watches the queue, so several functions can share it.
 
-Each alarm costs $0.10 a month. With ``shared=True`` a pipeline has no queue or alarm of its own and
-uses the account's (``SharedDeadLettersStack``, deployed once per account and region, first).
+Each alarm costs $0.10 a month, so pipelines share the account's one queue and alarm by default
+(``shared=True`` here). Those must exist first, once per account and region: in
+``SharedDeadLettersStack``, or in any stack that makes a queue with ``SHARED_QUEUE_NAME``.
 """
 
 from __future__ import annotations
@@ -119,8 +120,8 @@ class DeadLetters(Construct):
 
 
 class SharedDeadLettersStack(cdk.Stack):
-    """The one queue and alarm for every pipeline with ``shared_dead_letters=True``. Deploy it once
-    per account and region, before the first of them. A message names the function it came from, so
+    """The one queue and alarm for every pipeline that shares them, which is the default. Deploy it
+    once per account and region, before the first of them. A message names the function it came from, so
     it still says which pipeline it is about."""
 
     def __init__(

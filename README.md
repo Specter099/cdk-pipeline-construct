@@ -159,7 +159,7 @@ Lambda compute has no instance, so there is no EC2 user data. The per-repo hooks
 | Repo name longer than 23 characters | `StandardPipeline(name="short-name")`: AWS resource names (and the cost tag) use it; GitHub still sees the real repo |
 | Go on Lambda compute | `Gate(go=True)`, and on `Assembly`, `DeployStep`, `PostDeployStep` (see "Runtimes") |
 | Several small checks in one billed action | `Gate(group="quick-checks")` (below) |
-| One dead-letter alarm for all pipelines | `StandardPipeline(shared_dead_letters=True)` (see "Results on GitHub") |
+| A dead-letter queue and alarm of its own | `StandardPipeline(shared_dead_letters=False)` (see "Results on GitHub") |
 | x86 instead of the half-price ARM default | `StandardPipeline(arch=Arch.X86_64)` (below) |
 | Back up each run's code to S3 | `StandardPipeline(source_backup=SourceBackup(bucket="..."))` (below) |
 | Back up the Git history too | `SourceBackup(..., history_schedule="cron(17 3 * * ? *)")` (below) |
@@ -200,7 +200,7 @@ activation. Then group Cost Explorer by tag `specter:pipeline`, or filter one pi
 | ARM Lambda compute | on | Half the price of x86 per GB-second |
 | Small preset checks share one action | on with `python_cdk_gates()` | CodePipeline bills each action at least one minute ($0.002) |
 | Lambda instead of EC2 | on | Billed per second, not per started minute. Use `ec2=` only for Docker or steps over 15 minutes |
-| Shared dead-letter alarm | off: `shared_dead_letters=True` | Saves $0.10 a month per pipeline, needs the shared stack first |
+| Shared dead-letter alarm | on | Saves $0.10 a month per pipeline. The account needs the shared queue first (see "Results on GitHub") |
 | Cost alert | off: `monthly_budget_usd=5` | Emails the pipeline's topic when its cost climbs |
 
 A repo's pipeline also runs on every merge, so batch dependency updates (Dependabot `interval:
@@ -874,23 +874,28 @@ name, not a custom one), and the CodeConnections app's token cannot be obtained 
 
 **When GitHub does not answer.** An expired token is renewed and the request sent again. On a rate
 limit or a server error the function fails and Lambda runs it again after one and two more minutes.
-An event that still fails is kept for 14 days in the pipeline's dead-letter queue (`DeadLetters`),
-and an alarm on that queue alerts the notification topic. The email function shares the queue. Each
+An event that still fails is kept for 14 days in a dead-letter queue (`DeadLetters`), and an alarm
+on that queue sends an email. The email function uses the same queue. Each
 message holds the event (`requestPayload`), the function (`requestContext.functionArn`) and the
 error (`responsePayload`); invoke that function with that event to post the result after all. The
 alarm costs $0.10 a month.
 
-**One alarm for every pipeline.** With `shared_dead_letters=True` a pipeline makes no queue or alarm
-and sends its failed events to the account's queue, `specter-pipeline-dead-letters`. The message
-names the function, and so the pipeline. Deploy the shared stack first, once per account and region
-(a pipeline that opts in before it exists fails to deploy or drops its failed events):
+**One alarm for every pipeline.** By default a pipeline makes no queue or alarm of its own and sends
+its failed events to the account's queue, `specter-pipeline-dead-letters`. The message names the
+function, and so the pipeline. The queue must exist first, once per account and region (without it a
+pipeline fails to deploy or drops its failed events). Deploy the shared stack, unless another stack in
+the account already makes that queue:
 
 ```bash
 cdk -a "python3 shared_alarm/app.py" deploy -c notification_emails=<address>
 ```
 
-Then confirm the subscription email. Opting in deletes the pipeline's own queue, with any events still
-in it, so look there first. The alarm email comes from the shared topic, not the pipeline's.
+Then confirm the subscription email. The alarm email comes from the shared topic, not the pipeline's.
+In an account without the shared queue, or for an alarm on the pipeline's own topic, set
+`shared_dead_letters=False`.
+
+**Moving from 0.17 or older.** The update deletes the pipeline's own queue, with any events still in
+it, and its alarm. Look in the queue before you approve the update.
 
 ## Approvals and notifications
 

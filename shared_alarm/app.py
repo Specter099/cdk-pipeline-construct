@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """CDK app for the dead-letter queue and alarm that pipelines share. Deploy once per account and
-region, before the first pipeline with shared_dead_letters=True, from the repository root:
+region, before the first pipeline, from the repository root:
 
 cdk -a "python3 shared_alarm/app.py" deploy -c notification_emails=<address>[,<address>]
 

@@ -259,7 +259,7 @@ class StandardPipeline(Construct):
         arch: Arch = Arch.ARM64,
         source_backup: SourceBackup | None = None,
         name: str | None = None,
-        shared_dead_letters: bool = False,
+        shared_dead_letters: bool = True,
     ) -> None:
         super().__init__(scope, construct_id)
         if not isinstance(arch, Arch):

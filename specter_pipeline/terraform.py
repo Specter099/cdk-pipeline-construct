@@ -17,8 +17,8 @@ Shape, mirroring the CDK build-once design:
   (``tfplan.digest.json``, see ``brief``), without ``.terraform``. Plan can read
   state and hold the lock; it cannot write state.
 * ``Gate-tf-plan-check-<name>`` (Gates stage, no other AWS access): fetches the plan JSON by the
-  hash Plan exported. Fails on any delete or replace unless ``allow_destroy=True``; runs Checkov's
-  plan checks.
+  hash Plan exported. Fails on any delete or replace that ``allow_destroy`` does not permit (an
+  address it lists, or everything with ``True``); runs Checkov's plan checks.
 * ``Deploy-<name>`` (Deploy stage, after approval, EC2): construct-only. Its only input is the
   plan artifact. It fetches the saved plan by the approved hash, re-initialises against the
   committed lock file and runs exactly ``terraform apply tfplan``; Terraform refuses a saved plan
@@ -32,6 +32,7 @@ from the reviewed main branch, as the CDK app's does.
 from __future__ import annotations
 
 import dataclasses
+import json
 import posixpath
 import re
 import shlex
@@ -136,7 +137,10 @@ class TerraformRoot:
     plan_policy_statements: Sequence[iam.PolicyStatement] = ()
     apply_policy_statements: Sequence[iam.PolicyStatement] = ()
     var_files: Sequence[str] = ()
-    allow_destroy: bool = False
+    #: Which deletes and replaces the plan check lets through to the approval. ``False``: none.
+    #: A list of resource addresses, exactly as the plan check prints them: those and no others.
+    #: ``True``: any, in every later run too, so prefer the list.
+    allow_destroy: bool | Sequence[str] = False
     env: Mapping[str, str] = dataclasses.field(default_factory=dict)
     #: Credentials for non-AWS providers (GitHub, Equinix, ...): environment variable name ->
     #: Secrets Manager secret ARN (complete, with its random suffix; CodeBuild's
@@ -191,7 +195,21 @@ class TerraformRoot:
             if not isinstance(getattr(self, field), Ec2):
                 raise TypeError(f"terraform root {self.name!r}: {field} must be an Ec2(...)")
         if not isinstance(self.allow_destroy, bool):
-            raise TypeError(f"terraform root {self.name!r}: allow_destroy must be True or False")
+            if isinstance(self.allow_destroy, str) or not isinstance(self.allow_destroy, Sequence):
+                raise TypeError(
+                    f"terraform root {self.name!r}: allow_destroy must be True, False or a list of "
+                    "resource addresses"
+                )
+            object.__setattr__(self, "allow_destroy", tuple(self.allow_destroy))
+            for address in self.allow_destroy:
+                if not isinstance(address, str):
+                    raise TypeError(f"terraform root {self.name!r}: allow_destroy lists addresses, got {address!r}")
+                # Matched exactly, so a pattern would only look as if it permitted something.
+                if not address or address != address.strip() or "*" in address or not address.isprintable():
+                    raise ValueError(
+                        f"terraform root {self.name!r}: allow_destroy takes exact resource addresses, "
+                        f"not {address!r}"
+                    )
 
     @property
     def state_key(self) -> str:
@@ -386,35 +404,41 @@ def apply_commands(root: TerraformRoot) -> list[str]:
     ]
 
 
-#: Reads the plan JSON; prints a summary; fails on deletes/replaces unless allowed.
+#: Reads the plan JSON; prints a summary; fails on deletes/replaces unless allowed: argv[2] is
+#: JSON, true (any), false (none) or the list of addresses that may go.
 _DESTROY_CHECK = r"""
 import json, sys
 plan = json.load(open(sys.argv[1]))
-allow = sys.argv[2] == "allow"
+allow = json.loads(sys.argv[2])
 if "format_version" not in plan or not isinstance(plan.get("resource_changes", []), list):
     print("not a Terraform plan JSON")
     sys.exit(1)
-counts, destroys, forgets = {}, [], []
+counts, destroys, refused, forgets = {}, [], [], []
 for rc in plan.get("resource_changes", []):
     actions = rc.get("change", {}).get("actions", [])
     key = "replace" if set(actions) >= {"delete", "create"} else "+".join(actions)
     counts[key] = counts.get(key, 0) + 1
     if "delete" in actions:
-        destroys.append(f"{key}: {rc.get('address')}")
+        ok = allow is True or (isinstance(allow, list) and rc.get("address") in allow)
+        destroys.append(f"{key}: {rc.get('address')}" + (" (allowed)" if ok else ""))
+        if not ok:
+            refused.append(rc.get("address"))
     if "forget" in actions:
         forgets.append(f"FORGET (removed from state, left running): {rc.get('address')}")
 print("plan summary:", ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "no changes")
 for d in destroys + forgets:
     print("  " + d)
-if destroys and not allow:
-    print(f"{len(destroys)} resource(s) would be deleted or replaced; set allow_destroy=True to permit")
+if refused:
+    print(f"{len(refused)} resource(s) would be deleted or replaced without permission; if that is "
+          "intended, list exactly these addresses in allow_destroy")
     sys.exit(1)
 """.strip()
 
 
 def plan_check_commands(root: TerraformRoot, plan_dir: str) -> list[str]:
     plan_json = shlex.quote(posixpath.join(plan_dir, PLAN_JSON))
-    allow = "allow" if root.allow_destroy else "deny"
+    allowed = root.allow_destroy if isinstance(root.allow_destroy, bool) else list(root.allow_destroy)
+    allow = shlex.quote(json.dumps(allowed))
     return [
         # The plan JSON this execution's Plan made, fetched by the hash Plan exported.
         _require_hash(CHECK_PLAN_ENV, "this execution's plan"),

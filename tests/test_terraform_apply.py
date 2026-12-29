@@ -68,6 +68,8 @@ def test_root_path_is_validated(path):
 
 
 @pytest.mark.parametrize("kw,err", [({"name": "a b"}, ValueError), ({"allow_destroy": "yes"}, TypeError),
+                                    ({"allow_destroy": [1]}, TypeError), ({"allow_destroy": ["a.*"]}, ValueError),
+                                    ({"allow_destroy": [""]}, ValueError),
                                     ({"plan_ec2": "small"}, TypeError), ({"var_files": "x.tfvars"}, TypeError),
                                     ({"var_files": ["../secrets.tfvars"]}, ValueError)])
 def test_root_settings_are_validated(kw, err):
@@ -125,12 +127,30 @@ def _check(fixture, allow, tmp_path):
         ("replace.json", True, True, "replace=1"),
         ("delete.json", False, False, "delete: terraform_data.b"),
         ("delete.json", True, True, "delete=1"),
+        ("delete.json", [], False, "delete: terraform_data.b"),
+        ("replace.json", ["terraform_data.a"], True, "replace: terraform_data.a (allowed)"),
+        ("replace.json", ["terraform_data"], False, "1 resource(s) would be deleted"),
+        # delete.json replaces a and deletes b
+        ("delete.json", ["terraform_data.b"], False, "replace: terraform_data.a\n  delete: terraform_data.b (allowed)\n1 "),
+        ("delete.json", ["terraform_data.a", "terraform_data.b"], True, "delete: terraform_data.b (allowed)"),
     ],
 )
 def test_destroy_check_on_real_plans(tmp_path, fixture, allow, ok, says):
     r = _check(fixture, allow, tmp_path)
     assert (r.returncode == 0) is ok, r.stdout + r.stderr
     assert says in r.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_allowed_addresses_survive_the_shell(tmp_path):
+    """Addresses of for_each instances carry quotes and brackets; a near miss is refused."""
+    address = """module.repos["it's-a-repo"].github_repository_environment.this["production:main"]"""
+    plan = {"format_version": "1.2", "resource_changes": [{"address": address, "change": {"actions": ["delete"]}}]}
+    (tmp_path / "tfplan.json").write_text(json.dumps(plan))
+    for allowed, code in ((address, 0), (address.replace(":main", ""), 1)):
+        cmd = _destroy_check(TerraformRoot(".", allow_destroy=[allowed]))
+        r = subprocess.run(["bash", "-c", cmd], check=False, cwd=tmp_path, capture_output=True, text=True)
+        assert r.returncode == code, r.stdout + r.stderr
 
 
 # --- the pipeline ------------------------------------------------------------------------------

@@ -458,10 +458,19 @@ Deploy: Approve -> Deploy-main (EC2: terraform apply tfplan) -> post-deploy step
   output artifact is the checkout plus the text rendering only (see "Secrets in the plan").
 * `Gate-tf-plan-check-<name>` fetches the plan JSON by the hash Plan exported and reads only that,
   with no access to the state bucket. It fails on
-  any delete or replace unless `allow_destroy=True`, prints `forget` entries (from `removed`
+  any delete or replace that `allow_destroy` does not permit, prints `forget` entries (from `removed`
   blocks) prominently, and runs Checkov's plan checks hardened as in the static gate. Reviewed
   inline `#checkov:skip=` comments apply here too: the checkout travels with the plan, and Checkov
   reads them from it (`--repo-root-for-plan-enrichment`).
+
+  To let an intended delete through, list its exact address, as the failed check printed it:
+
+  ```python
+  TerraformRoot("infra", allow_destroy=['module.repos["old"].github_actions_variable.this["X"]'])
+  ```
+
+  Every other delete is still refused, and the listed ones still wait for the approval. Take the
+  addresses out once they are applied. `allow_destroy=True` permits any delete in every later run.
 * `Deploy-<name>` belongs to the construct. Its only input is the plan artifact. It fetches the
   saved plan by the approved hash, re-initialises against the committed lock file and runs exactly
   `terraform apply tfplan`. Only this role can write state.

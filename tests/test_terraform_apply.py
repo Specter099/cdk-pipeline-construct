@@ -151,7 +151,7 @@ def test_plan_and_apply_run_on_ec2_and_the_check_on_lambda(tpl):
         env = project(tpl, step)["Environment"]
         assert (env["Type"], env["Image"]) == ("LINUX_CONTAINER", EC2_IMAGE.image_id)
         assert project(tpl, step)["TimeoutInMinutes"] == minutes
-    assert project(tpl, "Gate-tf-plan-check-main")["Environment"]["Type"] == "LINUX_LAMBDA_CONTAINER"
+    assert project(tpl, "Gate-tf-plan-check-main")["Environment"]["Type"] == "ARM_LAMBDA_CONTAINER"
 
 
 def test_state_bucket(tpl):

@@ -100,7 +100,7 @@ def test_backup_project_runs_only_the_construct_commands_on_small_lambda(tpl):
     props = backup_project(tpl)
     spec = json.loads(props["Source"]["BuildSpec"])
     assert spec == {"version": "0.2", "phases": {"build": {"commands": backup_commands()}}}
-    assert props["Environment"]["Type"] == "LINUX_LAMBDA_CONTAINER"
+    assert props["Environment"]["Type"] == "ARM_LAMBDA_CONTAINER"
     assert props["Environment"]["ComputeType"] == "BUILD_LAMBDA_1GB"
     assert props["Environment"]["Image"].endswith("lambda-standard:python3.12")
     assert props["Description"] == "Pipeline step demo-pipeline/Build/Backup"
@@ -449,7 +449,7 @@ def test_history_backup_clones_the_branch_in_full_through_the_connection(htpl):
     assert "GitCloneDepth" not in props["Source"], "no depth means CodeBuild clones every commit"
     assert props["SourceVersion"] == "main"
     assert props["Triggers"] == {"Webhook": False}
-    assert props["Environment"]["Type"] == "LINUX_LAMBDA_CONTAINER"
+    assert props["Environment"]["Type"] == "ARM_LAMBDA_CONTAINER"
     assert json.loads(props["Source"]["BuildSpec"])["phases"]["build"]["commands"] == history_commands()
 
 

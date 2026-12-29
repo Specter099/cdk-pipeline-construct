@@ -54,6 +54,11 @@ class Arch(enum.Enum):
         """HashiCorp's name for it in release file names."""
         return "arm64" if self is Arch.ARM64 else "amd64"
 
+    @property
+    def go(self) -> str:
+        """Go's name for it in release file names."""
+        return "arm64" if self is Arch.ARM64 else "amd64"
+
 
 class Runtime(enum.Enum):
     """Which toolchain a step needs."""
@@ -211,6 +216,42 @@ def terraform_prelude(version: str = DEFAULT_TERRAFORM_VERSION, arch: str = "amd
     ]
 
 
+#: Go for steps with ``go=True``. The go command may still switch to a newer toolchain that a
+#: go.mod asks for (GOTOOLCHAIN=auto); it checks that download against Go's checksum database.
+DEFAULT_GO_VERSION = "1.27.5"
+
+#: SHA-256 of ``go<version>.linux-<arch>.tar.gz``, copied from https://go.dev/dl/ and committed
+#: here for the same reason as Node's. Add a version in a reviewed change.
+GO_LINUX_SHA256 = {
+    "1.27.5": {
+        "amd64": "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91",
+        "arm64": "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb",
+    },
+}
+
+_GO_ROOT = "/tmp/goroot"
+
+
+def go_prelude(arch: Arch = Arch.X86_64, version: str = DEFAULT_GO_VERSION) -> list[str]:
+    """Fetch a pinned Go into /tmp, verify it against a committed hash, put it on PATH.
+
+    GOPATH and GOCACHE are set because their defaults follow HOME, which is /tmp on Lambda."""
+    try:
+        sha256 = GO_LINUX_SHA256[version][arch.go]
+    except KeyError:
+        raise ValueError(
+            f"no committed SHA-256 for Go {version!r} ({arch.go}); add it to "
+            f"GO_LINUX_SHA256 (known: {sorted(GO_LINUX_SHA256)})"
+        ) from None
+    return [
+        f"curl -fsSL --proto '=https' --retry 3 -o /tmp/go.tgz https://go.dev/dl/go{version}.linux-{arch.go}.tar.gz",
+        f'echo "{sha256}  /tmp/go.tgz" | sha256sum -c -',
+        f"mkdir -p {_GO_ROOT} && tar -xzf /tmp/go.tgz -C {_GO_ROOT} --strip-components=1 --no-same-owner",
+        f"export PATH={_GO_ROOT}/bin:$PATH GOPATH=/tmp/gopath GOCACHE=/tmp/gocache",
+        "go version",
+    ]
+
+
 def cdk_cli_install(version: str = DEFAULT_CDK_CLI_VERSION) -> list[str]:
     """Install the pinned CDK CLI under /tmp so it works without root.
 
@@ -233,15 +274,22 @@ def prelude(
     ec2: bool = False,
     arch: Arch = Arch.X86_64,
     ec2_arch: Arch = Arch.X86_64,
+    go: bool = False,
 ) -> list[str]:
     """Commands that make ``runtime`` ready, run before a step's own commands.
 
     On EC2 the standard image's own Node and Python are not used: Node is the same pinned,
     hash-checked tarball as on Lambda (also for ``Runtime.NODE``), and the venv is built from
     ``python3.12``. So a step gets the same toolchain on both computes. ``arch`` picks the
-    binaries for a Lambda step and ``ec2_arch`` for an EC2 step (x86 unless its ``Ec2`` is ARM)."""
+    binaries for a Lambda step and ``ec2_arch`` for an EC2 step (x86 unless its ``Ec2`` is ARM).
+    ``go`` adds the pinned Go, last."""
     if ec2:
         arch = ec2_arch
+    if go:
+        base = prelude(
+            runtime, node_version, terraform_version, ec2=ec2, arch=arch, ec2_arch=ec2_arch
+        )
+        return [*base, *go_prelude(arch)]
     if runtime is Runtime.PYTHON:
         return python_prelude(ec2=ec2)
     if runtime is Runtime.NODE:

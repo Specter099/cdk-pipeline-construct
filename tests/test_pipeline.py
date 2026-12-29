@@ -77,7 +77,7 @@ def test_every_codebuild_project_is_lambda_compute(tpl):
     assert len(found) == 10
     for logical_id, res in found.items():
         env = res["Properties"]["Environment"]
-        assert env["Type"] == "LINUX_LAMBDA_CONTAINER", logical_id
+        assert env["Type"] == "ARM_LAMBDA_CONTAINER", logical_id
         assert env["ComputeType"].startswith("BUILD_LAMBDA_"), logical_id
         assert not env.get("PrivilegedMode"), logical_id
 
@@ -453,7 +453,7 @@ def test_deploy_step_role_can_only_assume_cdk_bootstrap_roles():
 
 def test_deploy_step_mode_still_all_lambda_compute():
     for logical_id, res in projects(_step_build()).items():
-        assert res["Properties"]["Environment"]["Type"] == "LINUX_LAMBDA_CONTAINER", (
+        assert res["Properties"]["Environment"]["Type"] == "ARM_LAMBDA_CONTAINER", (
             logical_id
         )
 

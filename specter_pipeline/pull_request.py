@@ -64,7 +64,8 @@ class PullRequestChecks(Construct):
         assembly_env: Mapping[str, str] | None = None,
         assembly_memory_gb: int = 4,
         assembly_ec2: Ec2 | None = None,
-        arch: Arch = Arch.X86_64,
+        assembly_go: bool = False,
+        arch: Arch = Arch.ARM64,
         report_build_status: bool = True,
     ) -> None:
         super().__init__(scope, construct_id)
@@ -144,7 +145,14 @@ class PullRequestChecks(Construct):
                         "phases": {
                             "build": {
                                 "commands": join(
-                                    prelude(runtime, node_version, terraform_version, ec2=ec2 is not None, arch=arch),
+                                    prelude(
+                                        runtime,
+                                        node_version,
+                                        terraform_version,
+                                        ec2=ec2 is not None,
+                                        arch=arch,
+                                        go=gate.go or (gate.uses_assembly and assembly_go),
+                                    ),
                                     pre,
                                     gate.install,
                                     gate.commands,

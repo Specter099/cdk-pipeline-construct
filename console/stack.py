@@ -274,7 +274,8 @@ class PipelineConsoleStack(cdk.Stack):
             supported_identity_providers=[cognito.UserPoolClientIdentityProvider.COGNITO],
             access_token_validity=cdk.Duration.minutes(config.access_token_minutes),
             id_token_validity=cdk.Duration.minutes(config.access_token_minutes),
-            refresh_token_validity=cdk.Duration.hours(1),  # never stored by the page
+            # the page keeps it to stay signed in; approving goes by the time of the sign-in itself
+            refresh_token_validity=cdk.Duration.hours(config.sign_in_hours),
             prevent_user_existence_errors=True,
         )
         # managed login (v2) shows nothing for a client without a branding record

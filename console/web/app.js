@@ -1,5 +1,5 @@
 // The console page. Everything from the API is rendered as text, never as HTML.
-import { accessToken, forgetToken, signIn, signedInRecently } from "./auth.js";
+import { accessToken, forgetSignIn, forgetToken, signIn, signedInRecently } from "./auth.js";
 
 const main = document.getElementById("main");
 const banner = document.getElementById("banner");
@@ -597,7 +597,7 @@ async function refresh() {
       cache: "no-store",
     });
     if (response.status === 401) {
-      forgetToken();
+      forgetSignIn();
       await signIn(config); // the pool's session usually makes this silent
       return;
     }

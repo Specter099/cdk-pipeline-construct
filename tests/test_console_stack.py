@@ -73,6 +73,17 @@ def test_the_shared_pool_is_never_modified(tpl):
     )
 
 
+def test_a_browser_stays_signed_in_for_a_day_but_its_access_token_is_short():
+    def validity(**changes):
+        (client,) = synth(**changes).find_resources("AWS::Cognito::UserPoolClient").values()
+        p = client["Properties"]
+        assert p["TokenValidityUnits"] == {"AccessToken": "minutes", "IdToken": "minutes", "RefreshToken": "minutes"}
+        return p["AccessTokenValidity"], p["RefreshTokenValidity"]
+
+    assert validity() == (15, 24 * 60)
+    assert validity(sign_in_hours=8) == (15, 8 * 60)
+
+
 def test_the_client_allows_passkey_sign_in(tpl):
     (client,) = tpl.find_resources("AWS::Cognito::UserPoolClient").values()
     assert "ALLOW_USER_AUTH" in client["Properties"]["ExplicitAuthFlows"]

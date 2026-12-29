@@ -52,6 +52,7 @@ def test_a_missing_file_says_what_to_copy(tmp_path):
         (('domain_name = ""', 'domain_name = "x.example.com"'), "go together"),
         (('mcp_domain_name = ""', 'mcp_domain_name = "mcp.example.com"'), "needs the three"),
         (("access_token_minutes = 15", "access_token_minutes = 600"), "5 to 60"),
+        (("sign_in_hours = 24", "sign_in_hours = 25"), "1 to 24"),
         (("log_retention_days = 30", "log_retention_days = 31"), "one of"),
         (("throttle_rate = 5", 'throttle_rate = "5"'), "of type int"),
         (("approvable_pipelines = []", 'approvable_pipelines = "demo"'), "must be a list"),

@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "console" / "lambda
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import console_fixtures as fx
-from pipeline_console_api import approve
+from pipeline_console_api import approve, handler
 
 ORIGIN = "https://pipelines.example.com"
 
@@ -264,7 +264,7 @@ def test_without_the_group_nothing_is_read_or_recorded():
     [("pat", "pat"), ("a b/c", "a-b-c"), ("x", "x-"), ("é" * 80, "-" * 64)],
 )
 def test_source_identity_is_made_safe_for_sts(raw, expected):
-    assert approve.identity({"username": raw}) == expected
+    assert handler.identity({"username": raw}) == expected
 
 
 # --- approve latest: skip the older run, approve the newest -----------------------------------

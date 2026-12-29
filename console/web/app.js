@@ -448,18 +448,26 @@ function panel(pipeline, w, decision, r, live, close) {
   );
 }
 
+// What a request needs to be let in, or null after starting a redirect to sign in. With the sign-in
+// off, the browser sends the device's certificate by itself.
+async function credentials() {
+  if (config.signIn === false) return {};
+  const token = await accessToken(config);
+  return token && { authorization: `Bearer ${token}` };
+}
+
 // "Wait" is a rejection of the waiting run: the server knows only Approved, Rejected and ApproveLatest.
 async function decide(pipeline, w, decision, comment, confirm, latest) {
   try {
-    const token = await accessToken(config);
-    if (!token) return { ok: false, error: "Signing in…" };
+    const headers = await credentials();
+    if (!headers) return { ok: false, error: "Signing in…" };
     const reason = comment.trim() || {
       Wait: latest && `folded into ${latest.short}`,
       Rejected: latest ? `rejected in the console; newest is ${latest.short}` : "rejected in the console",
     }[decision] || "";
     const response = await fetch("/api/approve", {
       method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      headers: { ...headers, "content-type": "application/json" },
       cache: "no-store",
       body: JSON.stringify({
         pipeline: pipeline.name,
@@ -476,7 +484,7 @@ async function decide(pipeline, w, decision, comment, confirm, latest) {
     });
     const data = await response.json().catch(() => ({}));
     if (response.ok) return { ok: true, ...data };
-    if (data.code === "sign-in-again" || response.status === 401) {
+    if (config.signIn !== false && (data.code === "sign-in-again" || response.status === 401)) {
       if (signedInRecently()) {
         return { ok: false, error: "Your sign-in is still too old. Sign out of the sign-in page, then try again." };
       }
@@ -589,14 +597,14 @@ async function refresh() {
   if (deciding) return;
   const mine = ++generation;
   try {
-    const token = await accessToken(config);
-    if (!token) return;
+    const headers = await credentials();
+    if (!headers) return;
     const name = location.hash.startsWith("#pipeline/") ? decodeURIComponent(location.hash.slice("#pipeline/".length)) : null;
     const response = await fetch(name ? `/api/pipelines/${encodeURIComponent(name)}` : "/api/overview", {
-      headers: { authorization: `Bearer ${token}` },
+      headers,
       cache: "no-store",
     });
-    if (response.status === 401) {
+    if (response.status === 401 && config.signIn !== false) {
       forgetSignIn();
       await signIn(config); // the pool's session usually makes this silent
       return;
@@ -620,6 +628,7 @@ async function refresh() {
 
 async function start() {
   config = await (await fetch("config.json", { cache: "no-store" })).json();
+  if (config.signIn === false) forgetSignIn(); // left over from when this console had one
   addEventListener("hashchange", () => {
     deciding = false;
     main.replaceChildren(el("div", { class: "loading" }, el("span", { class: "spinner" }), "Loading…"));

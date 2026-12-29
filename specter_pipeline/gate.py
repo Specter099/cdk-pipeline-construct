@@ -51,6 +51,9 @@ class _Step:
     #: Run on EC2 compute instead of Lambda (see ``compute.Ec2``). Keyword-only, so it does not
     #: shift the positional order of any step's fields.
     ec2: Ec2 | None = dataclasses.field(default=None, kw_only=True)
+    #: Also put the pinned, hash-checked Go on PATH (see ``runtimes.go_prelude``), on any runtime,
+    #: so Go steps run on Lambda compute, whose images have no Go. Keyword-only.
+    go: bool = dataclasses.field(default=False, kw_only=True)
 
     _kind: ClassVar[str] = "step"
 
@@ -68,6 +71,8 @@ class _Step:
             raise ValueError(f"{self._kind} {self.name!r} has no commands")
         if self.ec2 is not None and not isinstance(self.ec2, Ec2):
             raise TypeError(f"{self._kind} {self.name!r}: ec2 must be an Ec2(...) or None")
+        if not isinstance(self.go, bool):
+            raise TypeError(f"{self._kind} {self.name!r}: go must be True or False")
         if self.ec2 is None:
             compute_type(self.memory_gb)  # validates; on EC2 the size sets memory instead
 
@@ -97,11 +102,18 @@ class Gate(_Step):
     sees (cut to 300 characters): what the deploy will change, written by the gate's commands,
     as a Terraform root's plan summary already is. The pipeline fails if it is missing or empty.
     The path is read from the directory the gate's commands end in.
+
+    ``group`` names one pipeline action that several small gates share. CodePipeline bills each
+    action for at least a minute, so four ten-second checks cost four minutes apart and one
+    together. Each gate still runs in a subshell of its own, all of them run even when one fails,
+    and the action fails if any did, naming which. Pull requests are not affected: every gate
+    keeps its own check and status there.
     """
 
     pull_request: bool | None = None
     uses_assembly: bool = False
     approval_summary_file: str | None = None
+    group: str | None = dataclasses.field(default=None, kw_only=True)
 
     _kind: ClassVar[str] = "gate"
 
@@ -128,12 +140,77 @@ class Gate(_Step):
                 f"gate {self.name!r} has its own IAM permissions and cannot run on pull requests: "
                 "that path executes the PR head's code"
             )
+        if self.group is not None:
+            validate_name("gate group", self.group)
+            if self.ec2 is not None or self.policy_statements or self.approval_summary_file:
+                raise ValueError(
+                    f"gate {self.name!r}: a gate with ec2, policy_statements or "
+                    "approval_summary_file runs on its own and cannot join a group"
+                )
+            for key in self.env:
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                    raise ValueError(f"gate {self.name!r}: invalid environment variable name {key!r}")
 
     @property
     def runs_on_pull_requests(self) -> bool:
         if self.pull_request is None:
             return not self.policy_statements
         return self.pull_request
+
+
+#: Collects the names of a group's failed gates while the others still run.
+_GROUP_FAILED = "SPECTER_FAILED_GATES"
+
+
+def _grouped_commands(gate: Gate) -> str:
+    """One gate of a group as one shell command that never fails itself, but records a failure.
+
+    The checks follow each command one by one, as CodeBuild itself does. ``set -e`` would not do:
+    it ignores a failure on the left of ``&&``."""
+    lines = [f"echo {shlex.quote(f'=== {gate.name}')}", "("]
+    lines += [f"export {key}={shlex.quote(value)}" for key, value in gate.env.items()]
+    for command in [*gate.install, *gate.commands]:
+        lines += [command, "rc=$?; [ $rc -eq 0 ] || exit $rc"]
+    lines += [")", f'[ $? -eq 0 ] || {_GROUP_FAILED}="${_GROUP_FAILED} {gate.name}"']
+    return "\n".join(lines)
+
+
+def pipeline_gates(gates: Sequence[Gate]) -> list[Gate]:
+    """The gates as the pipeline runs them: each ``group`` becomes one gate named after it, where
+    its first member was. Gates of a group need the same runtime; the action gets the largest
+    memory any of them asks for."""
+    groups: dict[str, list[Gate]] = {}
+    for gate in gates:
+        if gate.group is not None:
+            groups.setdefault(gate.group, []).append(gate)
+    alone = {gate.name for gate in gates if gate.group is None}
+    merged: list[Gate] = []
+    for gate in gates:
+        if gate.group is None:
+            merged.append(gate)
+            continue
+        members = groups[gate.group]
+        if gate is not members[0]:
+            continue
+        if gate.group in alone:
+            raise ValueError(f"gate group {gate.group!r} has the name of a gate outside it")
+        if len({member.runtime for member in members}) > 1:
+            raise ValueError(f"gate group {gate.group!r}: its gates need the same runtime")
+        merged.append(
+            Gate(
+                gate.group,
+                [
+                    f"{_GROUP_FAILED}=",
+                    *(_grouped_commands(member) for member in members),
+                    f'test -z "${_GROUP_FAILED}" || {{ echo "failed:${_GROUP_FAILED}"; exit 1; }}',
+                ],
+                gate.runtime,
+                memory_gb=max(member.memory_gb for member in members),
+                uses_assembly=any(member.uses_assembly for member in members),
+                go=any(member.go for member in members),
+            )
+        )
+    return merged
 
 
 #: What the console shows of one summary, and short enough that several fit in an approval.

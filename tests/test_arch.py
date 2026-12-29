@@ -1,4 +1,4 @@
-"""StandardPipeline(arch=Arch.ARM64): every Lambda step on ARM (half the price), EC2 steps on x86."""
+"""StandardPipeline(arch=Arch.ARM64): every Lambda step on ARM (half the price, the default), EC2 steps on x86."""
 
 import pytest
 from test_assembly import ASM_GATES, asm_build
@@ -26,10 +26,19 @@ def _envs(t):
     return {c._project_step_name(r["Properties"]): r["Properties"]["Environment"] for r in c.projects(t).values()}
 
 
-def test_default_stays_x86():
+def test_the_default_is_arm():
     for step, env in _envs(build()).items():
+        assert env["Type"] == "ARM_LAMBDA_CONTAINER", step
+        assert env["Image"] in ARM_IMAGES, step
+
+
+def test_a_pipeline_can_stay_on_x86():
+    t = build(arch=Arch.X86_64)
+    for step, env in _envs(t).items():
         assert env["Type"] == "LINUX_LAMBDA_CONTAINER", step
         assert "x86_64" in env["Image"], step
+    c.assert_standard_contract(t, post_deploy=[POST], repo=REPO, gates=GATES, deploy_stage="Prod",
+                               node_gates=["synth-check", "lint"])
 
 
 def test_arm_puts_every_lambda_project_on_arm_including_cdk_pipelines_own():

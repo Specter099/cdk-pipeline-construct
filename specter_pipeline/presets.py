@@ -133,6 +133,7 @@ def python_cdk_gates(
     test_memory_gb: int = 2,
     assembly: bool = False,
     assembly_dir: str = "cdk.out",
+    group: str | None = "quick-checks",
 ) -> list[Gate]:
     """The shared review checks as pipeline gates.
 
@@ -140,6 +141,10 @@ def python_cdk_gates(
     assembly from ``assembly_dir`` (default ``cdk.out``, right for both deploy modes) instead of
     synthesizing. On a ``deploy_step`` pipeline that is ``cdk.out``;
     with ``application_stage`` the stage's templates are in ``cdk.out/assembly-<StageName>``.
+
+    ``group``: lint, sast, dependency-audit and, with ``assembly=True``, cdk-synth take seconds
+    each, so in the pipeline they share one action (see ``Gate.group``). None keeps them apart.
+    Pull requests always run them apart.
 
     ``env`` is added to the steps that run CDK or the tests (for example
     ``JSII_SILENCE_WARNING_UNTESTED_NODE_VERSION``). The Access Analyzer gate has its own IAM
@@ -159,12 +164,14 @@ def python_cdk_gates(
             ],
             Runtime.PYTHON,
             install=[ruff_install(dev_requirements)],
+            group=group,
         ),
         Gate(
             "sast",
             [f"bandit -r . -ll --exclude {','.join(bandit_excludes)}"],
             Runtime.PYTHON,
             install=[f"pip install {BANDIT}"],
+            group=group,
         ),
     ]
     if tests:
@@ -186,6 +193,7 @@ def python_cdk_gates(
             [f"pip-audit -r {runtime_requirements}"],
             Runtime.PYTHON,
             install=[f"pip install {PIP_AUDIT}"],
+            group=group,
         )
     )
     if assembly:
@@ -199,6 +207,7 @@ def python_cdk_gates(
                 Runtime.PYTHON,
                 env=extra,
                 uses_assembly=True,
+                group=group,
             )
         )
     else:

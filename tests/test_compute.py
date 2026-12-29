@@ -82,7 +82,7 @@ def test_an_ec2_gate_runs_on_ec2_in_the_pipeline_and_on_pull_requests():
         assert not p["Environment"].get("PrivilegedMode")
     # everything else is untouched
     for step in ("Gate-unit", "demo-pr-unit"):
-        assert project(t, step)["Environment"]["Type"] == "LINUX_LAMBDA_CONTAINER"
+        assert project(t, step)["Environment"]["Type"] == "ARM_LAMBDA_CONTAINER"
         assert "TimeoutInMinutes" not in project(t, step)
 
 

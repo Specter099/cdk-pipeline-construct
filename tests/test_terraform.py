@@ -172,7 +172,7 @@ def test_the_pr_check_installs_the_pinned_terraform(tpl):
 
     (proj,) = [r for r in c.pr_projects(tpl, "demo").values() if r["Properties"]["Name"] == "demo-pr-tf-validate"]
     cmds = json.loads(proj["Properties"]["Source"]["BuildSpec"])["phases"]["build"]["commands"]
-    sha = TERRAFORM_LINUX_SHA256[DEFAULT_TERRAFORM_VERSION]["amd64"]
+    sha = TERRAFORM_LINUX_SHA256[DEFAULT_TERRAFORM_VERSION]["arm64"]
     assert f'echo "{sha}  /tmp/terraform.zip" | sha256sum -c -' in cmds
     assert cmds.index("terraform version") < cmds.index(
         "terraform -chdir=. validate -no-color"
@@ -298,8 +298,8 @@ def test_post_deploy_steps_get_the_pipeline_terraform_version(monkeypatch):
     post = PostDeployStep("tf-out", ["terraform version"], Runtime.TERRAFORM)
     t = tf_build(terraform_gates(), post_deploy=[post], terraform_version="9.9.9")
     cmds = c.step_commands(t, "Post-tf-out")
-    assert any("/terraform/9.9.9/terraform_9.9.9_linux_amd64.zip" in x for x in cmds)
-    assert f'echo "{"9" * 64}  /tmp/terraform.zip" | sha256sum -c -' in cmds
+    assert any("/terraform/9.9.9/terraform_9.9.9_linux_arm64.zip" in x for x in cmds)
+    assert f'echo "{"8" * 64}  /tmp/terraform.zip" | sha256sum -c -' in cmds
 
 
 def test_a_lambda_terraform_gate_with_its_download_swapped_fails_the_contract():
@@ -409,7 +409,7 @@ def test_a_lock_entry_for_a_registry_with_a_port_is_accepted(tmp_path):
 def test_gates_and_pr_checks_get_a_non_default_terraform_version(monkeypatch):
     monkeypatch.setitem(TERRAFORM_LINUX_SHA256, "9.9.9", {"amd64": "9" * 64, "arm64": "8" * 64})
     t = tf_build(terraform_gates(), terraform_version="9.9.9")
-    want = f'echo "{"9" * 64}  /tmp/terraform.zip" | sha256sum -c -'
+    want = f'echo "{"8" * 64}  /tmp/terraform.zip" | sha256sum -c -'
     for gate in ("tf-fmt", "tf-validate"):  # tf-checkov is Python only: it installs no Terraform
         assert want in c.step_commands(t, f"Gate-{gate}"), gate
     prs = {r["Properties"]["Name"]: r for r in c.pr_projects(t, "demo").values()}

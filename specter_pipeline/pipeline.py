@@ -87,6 +87,7 @@ from .gate import (
     deploy_command,
     mentions_cdk_cli,
     names_path,
+    pipeline_gates,
     snapshot_commands,
     summary_commands,
 )
@@ -192,7 +193,14 @@ def _codebuild_step(
         additional_inputs=additional_inputs or None,
         primary_output_directory=primary_output_directory,
         commands=join(
-            prelude(spec.runtime, node_version, terraform_version, ec2=spec.ec2 is not None, arch=arch),
+            prelude(
+                spec.runtime,
+                node_version,
+                terraform_version,
+                ec2=spec.ec2 is not None,
+                arch=arch,
+                go=spec.go,
+            ),
             cdk_cli_install(cdk_cli_version) if cdk_cli_version else (),
             spec.install,
             spec.commands,
@@ -248,9 +256,10 @@ class StandardPipeline(Construct):
         brief_model: str = DEFAULT_BRIEF_MODEL,
         ignore_paths: Sequence[str] = (),
         monthly_budget_usd: float | None = None,
-        arch: Arch = Arch.X86_64,
+        arch: Arch = Arch.ARM64,
         source_backup: SourceBackup | None = None,
         name: str | None = None,
+        shared_dead_letters: bool = False,
     ) -> None:
         super().__init__(scope, construct_id)
         if not isinstance(arch, Arch):
@@ -304,6 +313,7 @@ class StandardPipeline(Construct):
             raise ValueError("at least one gate is required")
         if len({g.name for g in gates}) != len(gates):
             raise ValueError("gate names must be unique")
+        run_gates = pipeline_gates(gates)  # each group of small gates is one action
         if len({p.name for p in post_deploy}) != len(post_deploy):
             raise ValueError("post-deploy step names must be unique")
 
@@ -390,7 +400,7 @@ class StandardPipeline(Construct):
             application_stage.stage_name if application_stage else DEPLOY_WAVE
         )
         for root in roots:
-            if any(g.name == f"tf-plan-check-{root.name}" for g in gates):
+            if any(g.name == f"tf-plan-check-{root.name}" for g in [*gates, *run_gates]):
                 raise ValueError(f"gate name tf-plan-check-{root.name} is the construct's")
 
         # --- artifact bucket (explicit, account-namespaced name) -------------
@@ -552,13 +562,13 @@ class StandardPipeline(Construct):
                     else ()
                 ),
             )
-            for gate in gates
+            for gate in run_gates
         ]
         # What each such gate says the deploy will change, for the approval. The console reads the
         # same variable from the action.
         gate_summaries = [
             step.exported_variable(PLAN_SUMMARY_VAR)
-            for gate, step in zip(gates, gate_steps, strict=True)
+            for gate, step in zip(run_gates, gate_steps, strict=True)
             if gate.approval_summary_file
         ]
         plans: dict[str, pipelines.CodeBuildStep] = {}
@@ -959,7 +969,11 @@ class StandardPipeline(Construct):
         self.dead_letters: DeadLetters | None = None
         if readable_emails or commit_statuses:
             self.dead_letters = DeadLetters(
-                self, "DeadLetters", subject=f"{name}-pipeline", topic=self.notification_topic
+                self,
+                "DeadLetters",
+                subject=f"{name}-pipeline",
+                topic=self.notification_topic,
+                shared=shared_dead_letters,
             )
 
         # Not the approval action's own SNS option either way: its message carries the approval
@@ -1047,6 +1061,7 @@ class StandardPipeline(Construct):
                 assembly_env=(assembly.env if assembly else dict(synth_env or {})),
                 assembly_memory_gb=assembly.memory_gb if assembly else synth_memory_gb,
                 assembly_ec2=assembly.ec2 if assembly else None,
+                assembly_go=assembly.go if assembly else False,
             )
 
         # --- results on GitHub: every stage, the whole deploy, each PR check --

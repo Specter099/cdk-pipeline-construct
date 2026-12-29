@@ -56,6 +56,7 @@ from .gate import (
     mentions_cdk_cli,
     names_path,
     owns_deploy_flag,
+    pipeline_gates,
     snapshot_commands,
     split_deploy_command,
 )
@@ -291,10 +292,15 @@ def _buildspec_commands(props: dict) -> list[str] | None:
 
 
 def _ec2_preludes(
-    runtimes: Iterable[Runtime] = tuple(Runtime), *, ec2: bool = True, ec2_arch: Arch = Arch.X86_64
+    runtimes: Iterable[Runtime] = tuple(Runtime),
+    *,
+    ec2: bool = True,
+    ec2_arch: Arch = Arch.X86_64,
+    go: Iterable[bool] = (False,),
 ) -> list[list[str]]:
     return [
-        prelude(rt, v, tf, ec2=ec2, arch=arch, ec2_arch=ec2_arch)
+        prelude(rt, v, tf, ec2=ec2, arch=arch, ec2_arch=ec2_arch, go=with_go)
+        for with_go in go
         for rt in runtimes
         for v in NODE_LINUX_X64_SHA256
         for tf in TERRAFORM_LINUX_SHA256
@@ -310,21 +316,25 @@ _LAMBDA_TYPES = ("LINUX_LAMBDA_CONTAINER", "ARM_LAMBDA_CONTAINER")
 
 #: Toolchain set-up that must only appear in a prelude, never after it. (A step's own venv for
 #: its tools is fine; selecting another interpreter or fetching another runtime is not.)
-_TOOLCHAIN_MARKERS = ("PYENV_VERSION", "/tmp/node.tgz", "/tmp/terraform.zip")
+_TOOLCHAIN_MARKERS = ("PYENV_VERSION", "/tmp/node.tgz", "/tmp/terraform.zip", "/tmp/go.tgz")
 
 
 def _assert_ec2_toolchain(
-    step: str, cmds: list[str], runtime: Runtime | None, arch: Arch = Arch.X86_64
+    step: str,
+    cmds: list[str],
+    runtime: Runtime | None,
+    arch: Arch = Arch.X86_64,
+    go: bool = False,
 ) -> None:
     """Known runtime: exactly that runtime's EC2 prelude first. Unknown: the longest matching
     prelude first, and no toolchain set-up after it (so half of a two-runtime prelude cannot
     pass as a one-runtime one with the rest done by hand)."""
     if runtime is not None:
-        assert any(cmds[: len(p)] == p for p in _ec2_preludes([runtime], ec2_arch=arch)), (
+        assert any(cmds[: len(p)] == p for p in _ec2_preludes([runtime], ec2_arch=arch, go=(go,))), (
             f"{step} on EC2 does not start with the pinned {runtime.name} toolchain set-up: {cmds[:3]}"
         )
         return
-    matches = [p for p in _ec2_preludes(ec2_arch=arch) if cmds[: len(p)] == p]
+    matches = [p for p in _ec2_preludes(ec2_arch=arch, go=(False, True)) if cmds[: len(p)] == p]
     assert matches, f"{step} on EC2 does not start with the pinned toolchain set-up: {cmds[:3]}"
     rest = cmds[max(len(p) for p in matches):]
     stray = [c for c in rest if any(m in c for m in _TOOLCHAIN_MARKERS)]
@@ -338,6 +348,7 @@ def assert_lambda_compute(
     pr_prefix: str | None = None,
     docker_steps: Iterable[str] = (),
     arm_ec2_steps: Iterable[str] = (),
+    go_steps: Iterable[str] = (),
 ) -> None:
     """Every CodeBuild project, including CDK Pipelines' own, runs on Lambda compute, except the
     steps named in ``ec2_steps`` (pipeline step names such as ``Gate-tf-plan`` or PR-check
@@ -347,11 +358,15 @@ def assert_lambda_compute(
 
     ``docker_steps`` (EC2 steps that must be privileged, with a Docker daemon) and
     ``arm_ec2_steps`` (EC2 steps that must be on the pinned ARM image) are the exceptions to x86 and
-    unprivileged; only the construct-only deploy action of a Docker deploy is either."""
+    unprivileged; only the construct-only deploy action of a Docker deploy is either.
+
+    ``go_steps`` (steps with ``go=True``) must also set up the pinned Go, when their runtime is
+    in ``runtimes``."""
     found = projects(template)
     assert found, "no CodeBuild projects in the template"
     docker = set(docker_steps)
     arm = set(arm_ec2_steps)
+    with_go = set(go_steps)
     declared = set(ec2_steps) | docker | arm
     seen: list[str] = []
     for logical_id, res in found.items():
@@ -388,7 +403,11 @@ def assert_lambda_compute(
                 cmds = _buildspec_commands(props)
                 assert cmds is not None, f"{step}: cannot read its buildspec commands"
                 _assert_ec2_toolchain(
-                    step, cmds, (runtimes or {}).get(step), Arch.ARM64 if on_arm else Arch.X86_64
+                    step,
+                    cmds,
+                    (runtimes or {}).get(step),
+                    Arch.ARM64 if on_arm else Arch.X86_64,
+                    step in with_go,
                 )
             continue
         assert env["Type"] in _LAMBDA_TYPES, (
@@ -404,7 +423,8 @@ def assert_lambda_compute(
         if runtime is not None and _construct_generated(props, pr_prefix):
             cmds = _buildspec_commands(props)
             assert cmds is not None, f"{step}: cannot read its buildspec commands"
-            assert any(cmds[: len(p)] == p for p in _ec2_preludes([runtime], ec2=False)), (
+            preludes = _ec2_preludes([runtime], ec2=False, go=(step in with_go,))
+            assert any(cmds[: len(p)] == p for p in preludes), (
                 f"{step} on Lambda does not start with the pinned {runtime.name} toolchain set-up: {cmds[:3]}"
             )
     missing = declared - set(seen)
@@ -555,7 +575,8 @@ def assert_gates_present(
     """Exactly these gates (plus at most one assembly step, exactly the Terraform ``plans``
     named, e.g. ``Plan-main``, and exactly the approval ``briefs`` named, e.g. ``Brief-main``),
     in parallel: every gate that does not read the assembly shares one RunOrder, and so does
-    every gate that does."""
+    every gate that does. Gates of one ``group`` are one action, which runs each of them."""
+    units = pipeline_gates(gates)
     actions = _stage(template, "Gates")["Actions"]
     expected_briefs = set(briefs)
     brief_steps = {a["Name"] for a in actions if a["Name"].startswith("Brief-")}
@@ -574,7 +595,7 @@ def assert_gates_present(
     by_name = {
         a["Name"]: a for a in actions if a not in producers and a["Name"] not in expected_plans
     }
-    expected = {f"Gate-{g.name}": g for g in gates}
+    expected = {f"Gate-{g.name}": g for g in units}
     assert set(by_name) == set(expected), (
         f"gates differ: missing={sorted(set(expected) - set(by_name))} "
         f"extra={sorted(set(by_name) - set(expected))}"
@@ -584,6 +605,12 @@ def assert_gates_present(
             by_name[n]["RunOrder"] for n, g in expected.items() if g.uses_assembly is reads
         }
         assert len(orders) <= 1, "gates should run in parallel"
+    for unit in units:
+        if unit not in gates:
+            ran = step_commands(template, f"Gate-{unit.name}")
+            assert ran[-len(unit.commands) :] == unit.commands, (
+                f"Gate-{unit.name} does not run exactly the gates of its group"
+            )
 
 
 def assert_deploy_closed(template: Template, deploy_stage: str = "Deploy") -> None:
@@ -740,6 +767,7 @@ def assert_builds_once(
     install and deploy; any ``PreDeploy-`` action runs before it and never uses the CDK CLI.
     ``application_stage`` pipelines: those gates read the Synth output, which is what the
     stage's CloudFormation actions deploy."""
+    gates = pipeline_gates(gates)
     actions = {a["Name"]: a for a in _stage(template, "Gates")["Actions"]}
     producers = _assembly_actions(template)
     deploy_actions = _stage(template, deploy_stage)["Actions"]
@@ -2254,8 +2282,15 @@ def assert_standard_contract(
         runtimes[assembly.name] = Runtime.PYTHON_NODE
     if assembly_on_ec2:
         expected_ec2.add(assembly.name)
-    for g in gates:
+    assembly_go = assembly is not None and assembly.go
+    go_steps = {assembly.name} if assembly_go else set()
+    for g in pipeline_gates(gates):
         runtimes[f"Gate-{g.name}"] = g.runtime
+        if g.go:
+            go_steps.add(f"Gate-{g.name}")
+    for g in gates:
+        if g.go or (g.uses_assembly and assembly_go):
+            go_steps.add(f"{projects_named}-pr-{g.name}")
         # a uses_assembly gate's PR check synthesizes first, on Python+Node
         runtimes[f"{projects_named}-pr-{g.name}"] = Runtime.PYTHON_NODE if g.uses_assembly else g.runtime
         if g.ec2 is not None:
@@ -2285,6 +2320,8 @@ def assert_standard_contract(
     )
     for step in post_deploy:
         runtimes[f"Post-{step.name}"] = step.runtime
+        if step.go:
+            go_steps.add(f"Post-{step.name}")
         if step.ec2 is not None:
             expected_ec2.add(f"Post-{step.name}")
     if deploy_step is not None:
@@ -2294,6 +2331,10 @@ def assert_standard_contract(
             Runtime.NODE if builds_from_assembly else deploy_step.runtime
         )
         runtimes[f"PreDeploy-{deploy_step.name}"] = deploy_step.runtime
+        if deploy_step.go:
+            go_steps.add(f"PreDeploy-{deploy_step.name}")
+            if not builds_from_assembly:
+                go_steps.add(f"Deploy-{deploy_step.name}")
     for root in _roots(terraform):
         if drift:
             expected_ec2.add(f"{projects_named}-drift-{root.name}")
@@ -2322,6 +2363,7 @@ def assert_standard_contract(
         pr_prefix=name,
         docker_steps=docker_steps,
         arm_ec2_steps=arm_ec2_steps,
+        go_steps=go_steps,
     )
     assert_ci_env_on_repo_command_projects(template)
     assert_stage_order(template, deploy_stage)

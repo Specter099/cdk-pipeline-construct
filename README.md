@@ -157,7 +157,10 @@ Lambda compute has no instance, so there is no EC2 user data. The per-repo hooks
 | Skip runs for docs-only pushes | `StandardPipeline(ignore_paths=["docs/**", "**/*.md"])` (below) |
 | Track what the pipeline costs | always tagged `specter:pipeline=<repo name>`; `monthly_budget_usd=5` adds a budget (below) |
 | Repo name longer than 23 characters | `StandardPipeline(name="short-name")`: AWS resource names (and the cost tag) use it; GitHub still sees the real repo |
-| Half-price Lambda steps (ARM) | `StandardPipeline(arch=Arch.ARM64)` (below) |
+| Go on Lambda compute | `Gate(go=True)`, and on `Assembly`, `DeployStep`, `PostDeployStep` (see "Runtimes") |
+| Several small checks in one billed action | `Gate(group="quick-checks")` (below) |
+| One dead-letter alarm for all pipelines | `StandardPipeline(shared_dead_letters=True)` (see "Results on GitHub") |
+| x86 instead of the half-price ARM default | `StandardPipeline(arch=Arch.X86_64)` (below) |
 | Back up each run's code to S3 | `StandardPipeline(source_backup=SourceBackup(bucket="..."))` (below) |
 | Back up the Git history too | `SourceBackup(..., history_schedule="cron(17 3 * * ? *)")` (below) |
 
@@ -190,11 +193,36 @@ a tag-filtered budget reads $0 and stays silent, and costs are never back-filled
 activation. Then group Cost Explorer by tag `specter:pipeline`, or filter one pipeline with
 `TagKeyValue user:specter:pipeline$<repo>`.
 
+### What makes a pipeline cheap, by default and by choice
+
+| Setting | Default | Why |
+|---|---|---|
+| ARM Lambda compute | on | Half the price of x86 per GB-second |
+| Small preset checks share one action | on with `python_cdk_gates()` | CodePipeline bills each action at least one minute ($0.002) |
+| Lambda instead of EC2 | on | Billed per second, not per started minute. Use `ec2=` only for Docker or steps over 15 minutes |
+| Shared dead-letter alarm | off: `shared_dead_letters=True` | Saves $0.10 a month per pipeline, needs the shared stack first |
+| Cost alert | off: `monthly_budget_usd=5` | Emails the pipeline's topic when its cost climbs |
+
+A repo's pipeline also runs on every merge, so batch dependency updates (Dependabot `interval:
+monthly` with `groups`). Dependabot security updates ignore the interval and still open at once.
+
+### Several small gates in one action (`Gate(group=...)`)
+
+Gates with the same `group` run as one pipeline action, `Gate-<group>`. Each gate still runs in a
+subshell of its own (its directory and environment do not reach the next), every one of them runs
+even when an earlier one fails, and the action fails if any did, ending its log with
+`failed: <gates>`. They need the same runtime, and a gate with `ec2`, `policy_statements` or
+`approval_summary_file` cannot join. If one of them reads the assembly, the whole group waits for it.
+Pull requests are not affected: each gate keeps its own check and status there.
+
+`python_cdk_gates()` groups `lint`, `sast`, `dependency-audit` and, with `assembly=True`,
+`cdk-synth` as `quick-checks`. `group=None` keeps them apart.
+
 ### ARM (Graviton) Lambda compute (`arch`)
 
-`StandardPipeline(arch=Arch.ARM64)` runs every Lambda step on ARM: synth, the pipeline update, asset
-publishing, the gates, the deploy, post-deploy steps and every pull-request check. The default is
-`Arch.X86_64`, so nothing changes until a repo opts in.
+Every Lambda step runs on ARM: synth, the pipeline update, asset publishing, the gates, the deploy,
+post-deploy steps and every pull-request check. Up to v0.15.0 the default was x86. A repo that
+passes no `arch=` moves to ARM when it takes v0.16.0; `arch=Arch.X86_64` keeps it on x86.
 
 * **Cost.** In us-east-1 ARM Lambda compute is $0.00001 per GB-second against $0.00002 for x86
   (AWS price list, December 2026): the same build at the same memory costs half.
@@ -207,12 +235,12 @@ publishing, the gates, the deploy, post-deploy steps and every pull-request chec
   and toolchain set-up are only proven on x86.
 * **What to check first.** Your own `install` must work on arm64: a Python package with native
   code and no `aarch64` wheel builds from source (or fails), and a downloaded binary must be the
-  arm64 build. Four repos have run on ARM since December 2026; still, try a new repo with a
+  arm64 build. Several repos have run on ARM since December 2026; still, try a new repo with a
   full run and a PR check first.
 
 ```python
 from specter_pipeline import Arch, StandardPipeline
-StandardPipeline(self, "Pipeline", ..., arch=Arch.ARM64)
+StandardPipeline(self, "Pipeline", ..., arch=Arch.X86_64)  # only if something cannot run on ARM
 ```
 
 ### Back up the code to S3 (`source_backup`)
@@ -305,6 +333,14 @@ uploads
 | `PYTHON` | `python3.12` | Python 3.12, git, AWS CLI. No Node. A `/tmp/venv` is created and the image's pip config is neutralised (it breaks build isolation). |
 | `NODE` | `nodejs22` | Node 22.22, npm. Python is 3.9, so don't use it for Python checks. |
 | `PYTHON_NODE` | `python3.12` + Node tarball | Pinned Node downloaded to `/tmp`, SHA-256 verified. Use for `cdk synth` / `cdk deploy` of a Python app. |
+
+**Go.** `go=True` on any step adds Go to its runtime: a pinned release from go.dev, checked against a
+SHA-256 committed in `GO_LINUX_SHA256` before it is unpacked, for the step's own architecture. The
+Lambda images have no Go, so without this a Go step needs EC2. `GOPATH` and `GOCACHE` are under
+`/tmp`. If a `go.mod` asks for a newer Go, the go command fetches it and checks it against Go's
+checksum database. Lambda allows 15 minutes and 10 GB of memory, and a build sees all of its
+`memory_gb` as CPU, so start with 4 or more. The PR check of a `uses_assembly` gate also gets Go
+when the assembly has it, because it builds the assembly itself.
 
 ## Deploying an application: stage vs `DeployStep`
 
@@ -834,6 +870,18 @@ and an alarm on that queue alerts the notification topic. The email function sha
 message holds the event (`requestPayload`), the function (`requestContext.functionArn`) and the
 error (`responsePayload`); invoke that function with that event to post the result after all. The
 alarm costs $0.10 a month.
+
+**One alarm for every pipeline.** With `shared_dead_letters=True` a pipeline makes no queue or alarm
+and sends its failed events to the account's queue, `specter-pipeline-dead-letters`. The message
+names the function, and so the pipeline. Deploy the shared stack first, once per account and region
+(a pipeline that opts in before it exists fails to deploy or drops its failed events):
+
+```bash
+cdk -a "python3 shared_alarm/app.py" deploy -c notification_emails=<address>
+```
+
+Then confirm the subscription email. Opting in deletes the pipeline's own queue, with any events still
+in it, so look there first. The alarm email comes from the shared topic, not the pipeline's.
 
 ## Approvals and notifications
 

@@ -10,7 +10,8 @@ from test_pipeline import CONN, ENV, TEST_ACCOUNT, TEST_REGION, build
 
 from ci.ci_stack import LibraryCiStack
 from claude_events.stack import PipelineEventsToClaudeStack
-from specter_pipeline import CommitStatusReporter, DeadLetters
+from specter_pipeline import CommitStatusReporter, DeadLetters, SharedDeadLettersStack
+from specter_pipeline.dead_letters import SHARED_QUEUE_NAME
 
 TOPIC_ARN = f"arn:aws:sns:{TEST_REGION}:{TEST_ACCOUNT}:alerts"
 
@@ -107,3 +108,51 @@ def test_the_account_stacks_have_one_too_and_tell_a_topic_if_given(stack):
     t = _stack_template(cls, alarm_topic_arn=TOPIC_ARN, **kwargs)
     (alarm,) = _of(t, "AWS::CloudWatch::Alarm").values()
     assert alarm["AlarmActions"] == [TOPIC_ARN]
+
+
+def _shared(**kwargs) -> Template:
+    return build(shared_dead_letters=True, **kwargs)
+
+
+def test_a_pipeline_can_use_the_accounts_queue_and_alarm():
+    t = _shared()
+    assert not _of(t, "AWS::SQS::Queue") and not _of(t, "AWS::CloudWatch::Alarm")
+    targets = [x for r in _of(t, "AWS::Events::Rule").values() for x in r["Targets"] if "DeadLetterConfig" in x]
+    configs = _of(t, "AWS::Lambda::EventInvokeConfig").values()
+    assert targets and len(configs) == 2  # commit statuses and emails
+    arns = [x["DeadLetterConfig"]["Arn"] for x in targets]
+    arns += [x["DestinationConfig"]["OnFailure"]["Destination"] for x in configs]
+    for arn in arns:
+        assert f":sqs:{TEST_REGION}:{TEST_ACCOUNT}:{SHARED_QUEUE_NAME}" in json.dumps(arn)
+    sends = [
+        s
+        for p in _of(t, "AWS::IAM::Policy").values()
+        for s in p["PolicyDocument"]["Statement"]
+        if "sqs:SendMessage" in s["Action"]
+    ]
+    assert len(sends) == 2, "each function's role may send to the queue"
+    assert all(SHARED_QUEUE_NAME in json.dumps(s["Resource"]) for s in sends)
+
+
+def test_the_shared_stack_has_the_queue_the_pipelines_name_and_an_alarm_someone_hears():
+    t = _stack_template(SharedDeadLettersStack, notification_emails=["a@example.com"])
+    ((queue_id, queue),) = _of(t, "AWS::SQS::Queue").items()
+    assert queue["QueueName"] == SHARED_QUEUE_NAME
+    assert queue["MessageRetentionPeriod"] == 14 * 86400
+    (topic,) = t.find_resources("AWS::SNS::Topic")
+    (alarm,) = _of(t, "AWS::CloudWatch::Alarm").values()
+    assert alarm["AlarmActions"] == [{"Ref": topic}]
+    (sub,) = _of(t, "AWS::SNS::Subscription").values()
+    assert (sub["Protocol"], sub["Endpoint"]) == ("email", "a@example.com")
+    (policy,) = _of(t, "AWS::SQS::QueuePolicy").values()
+    (rules,) = [s for s in policy["PolicyDocument"]["Statement"] if s.get("Sid") == "RulesSend"]
+    assert rules["Principal"] == {"Service": "events.amazonaws.com"}
+    assert rules["Action"] == "sqs:SendMessage"
+    assert rules["Resource"] == {"Fn::GetAtt": [queue_id, "Arn"]}
+    assert f":events:{TEST_REGION}:{TEST_ACCOUNT}:rule/*" in json.dumps(rules["Condition"])
+
+
+@pytest.mark.parametrize("emails", [[], [""], "a@example.com"])
+def test_the_shared_alarm_needs_someone_to_tell(emails):
+    with pytest.raises(ValueError, match="notification_emails"):
+        SharedDeadLettersStack(cdk.App(), "S", env=ENV, notification_emails=emails)

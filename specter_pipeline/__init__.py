@@ -1,7 +1,7 @@
 from .backup import SourceBackup
 from .compute import Ec2
 from .connection import GitHubConnectionStack
-from .dead_letters import DeadLetters
+from .dead_letters import DeadLetters, SharedDeadLettersStack
 from .gate import Assembly, DeployStep, Gate, PostDeployStep
 from .notifications import PipelineEmails
 from .pipeline import StandardPipeline, artifact_bucket_purpose
@@ -27,6 +27,7 @@ __all__ = [
     "PostDeployStep",
     "PullRequestChecks",
     "Runtime",
+    "SharedDeadLettersStack",
     "SourceBackup",
     "StandardPipeline",
     "TerraformRoot",

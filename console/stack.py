@@ -219,7 +219,9 @@ class PipelineConsoleStack(cdk.Stack):
             http_version=cloudfront.HttpVersion.HTTP2,
             default_behavior=cloudfront.BehaviorOptions(
                 origin=site_origin,
-                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                viewer_protocol_policy=(
+                    certs.protocol if certs else cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS
+                ),
                 response_headers_policy=headers,
                 **(certs.site_options() if certs else {}),
             ),

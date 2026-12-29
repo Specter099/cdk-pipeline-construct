@@ -151,6 +151,8 @@ def test_a_connection_without_a_certificate_is_dropped_only_when_there_is_no_sig
         return dist["Properties"]["DistributionConfig"]["ViewerMtlsConfig"]["Mode"]
 
     assert (mode(built[False]), mode(built[True])) == ("required", "optional")
+    # plain HTTP cannot carry a certificate: with no sign-in, nothing answers on it, not even a redirect
+    assert {b["ViewerProtocolPolicy"] for b in behaviors(built[False]).values()} == {"https-only"}
 
 
 def test_every_path_still_has_the_gate(built):

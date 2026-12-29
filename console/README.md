@@ -153,7 +153,12 @@ working on your devices, before you deploy it.
   and both functions check the list again. Approving still works only from the console's own page, so
   another site open on your device cannot do it for you.
 - **The API's own address** has no authorizer then, so the functions themselves refuse (403) every
-  request that skips CloudFront.
+  request that skips CloudFront. Those requests now start the function before they are refused, so a
+  stranger can use up the API's rate limit (`throttle_rate`) and slow the console for you.
+- **What it rests on**: CloudFront telling the truth about the certificate. Before relying on it, check
+  on the deployed console that a request without a certificate is refused when it types the
+  `CloudFront-Viewer-Cert-*` headers itself, also when it connects under another of your
+  distributions' names and asks for the console in the `Host` header.
 - **Who approved**: the audit table, CloudTrail and the approval's summary name the device, as
   `device-` and the first 12 digits of its fingerprint, instead of a user.
 - **Undo**: `sign_in = true` and deploy. The app client and the group stay in the pool meanwhile;

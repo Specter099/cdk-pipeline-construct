@@ -143,6 +143,12 @@ class ClientCertificates(Construct):
             raise ValueError("no approved certificate: requiring one would lock everyone out")
         self.required = required
         self._tls_mode = "required" if required_by_tls else "optional"
+        # AWS asks for HTTPS only on every behavior of a distribution with mutual TLS
+        self.protocol = (
+            cloudfront.ViewerProtocolPolicy.HTTPS_ONLY
+            if required_by_tls
+            else cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS
+        )
 
         stack = cdk.Stack.of(self)
         bundle = s3_assets.Asset(self, "CaBundle", path=ca_file)
@@ -228,7 +234,7 @@ class ClientCertificates(Construct):
         distribution.add_behavior(
             CERT_CHECK_PATH,
             origin,
-            viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+            viewer_protocol_policy=self.protocol,
             cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
             origin_request_policy=self._headers,
             response_headers_policy=response_headers,

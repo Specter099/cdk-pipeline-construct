@@ -25,6 +25,7 @@ class Settings:
     hosted_zone_id: str = ""
     mcp_domain_name: str = ""
     access_token_minutes: int = 15
+    sign_in_hours: int = 24
     throttle_rate: int = 5
     throttle_burst: int = 10
     log_retention_days: int = 30
@@ -74,6 +75,8 @@ class Settings:
                 raise ValueError("mcp_domain_name must be inside hosted_zone_name")
         if not 5 <= self.access_token_minutes <= 60:
             raise ValueError("access_token_minutes must be 5 to 60")
+        if not 1 <= self.sign_in_hours <= 24:
+            raise ValueError("sign_in_hours must be 1 to 24")
         if self.log_retention_days not in LOG_RETENTION_DAYS:
             raise ValueError(f"log_retention_days must be one of {LOG_RETENTION_DAYS}")
         for name in ("throttle_rate", "throttle_burst", "poll_seconds", "stale_seconds"):

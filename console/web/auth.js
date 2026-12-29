@@ -1,5 +1,8 @@
-// Authorization code flow with PKCE. The access token lives in memory only.
+// Authorization code flow with PKCE. The access token lives in memory only. The refresh token is kept
+// in localStorage, so a reload or a new tab stays signed in until it expires (sign_in_hours).
 let token = null;
+let renewAt = 0;
+const REFRESH_TOKEN = "refreshToken";
 const redirectUri = `${location.origin}/`;
 
 const base64url = (bytes) =>
@@ -26,37 +29,61 @@ export async function signIn(config, { fresh = false } = {}) {
   location.assign(`https://${config.authDomain}/oauth2/authorize?${query}`);
 }
 
+const requestTokens = (config, fields) =>
+  fetch(`https://${config.authDomain}/oauth2/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: config.clientId, ...fields }),
+  });
+
+async function keep(response) {
+  const data = await response.json();
+  token = data.access_token;
+  renewAt = Date.now() + (data.expires_in - 60) * 1000; // a minute early, so no request carries an expired one
+  // a renewal returns no new refresh token: the hours count from the sign-in
+  if (data.refresh_token) localStorage.setItem(REFRESH_TOKEN, data.refresh_token);
+  return token;
+}
+
 // Returns the access token, or null after starting a redirect to sign in.
 export async function accessToken(config) {
-  if (token) return token;
+  if (token && Date.now() < renewAt) return token;
   const params = new URLSearchParams(location.search);
   const saved = JSON.parse(sessionStorage.getItem("pkce") || "null");
   if (params.has("code") && saved && params.get("state") === saved.state) {
     sessionStorage.removeItem("pkce");
     history.replaceState(null, "", `/${saved.hash}`);
-    const response = await fetch(`https://${config.authDomain}/oauth2/token`, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
-        client_id: config.clientId,
-        code: params.get("code"),
-        redirect_uri: redirectUri,
-        code_verifier: saved.verifier,
-      }),
+    const response = await requestTokens(config, {
+      grant_type: "authorization_code",
+      code: params.get("code"),
+      redirect_uri: redirectUri,
+      code_verifier: saved.verifier,
     });
     if (!response.ok) throw new Error("Sign-in failed. Reload to try again.");
-    token = (await response.json()).access_token;
     if (saved.fresh) sessionStorage.setItem("freshSignIn", String(Date.now()));
-    return token;
+    return keep(response);
   }
   if (params.has("error")) throw new Error("Sign-in was refused. Reload to try again.");
+  const refreshToken = localStorage.getItem(REFRESH_TOKEN);
+  if (refreshToken) {
+    const response = await requestTokens(config, { grant_type: "refresh_token", refresh_token: refreshToken });
+    if (response.ok) return keep(response);
+    // only a 400 means the sign-in is over; anything else may pass, and the page tries again
+    if (response.status !== 400) throw new Error(`Could not renew your sign-in (${response.status}).`);
+  }
+  forgetSignIn();
   await signIn(config);
   return null;
 }
 
 export function forgetToken() {
   token = null;
+}
+
+// The API refused a token that should be valid: start over instead of renewing it.
+export function forgetSignIn() {
+  forgetToken();
+  localStorage.removeItem(REFRESH_TOKEN);
 }
 
 // True right after a sign-in that was asked to be fresh: stops a loop if the sign-in page did not

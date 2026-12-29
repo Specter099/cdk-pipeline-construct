@@ -83,7 +83,18 @@ Approving goes through a separate function and role, never the read API:
   decided), and its outcome. An `attempting` record without an outcome means the outcome's own write
   failed or the function was cut off: the function's log and CloudTrail say what happened.
 - Approving needs a sign-in at most `fresh_sign_in_minutes` old; otherwise the page sends you
-  through the passkey prompt again.
+  through the passkey prompt again. Staying signed in does not count: the server goes by the time you
+  signed in, not by when the page last renewed its token.
+
+## Staying signed in
+
+A browser stays signed in for `sign_in_hours` (24 by default) after each passkey sign-in, also after a
+reload or in a new tab. The page keeps Cognito's refresh token in the browser's local storage and
+renews its access token (`access_token_minutes`) with it, in memory.
+
+To end it early on every device, run `aws cognito-idp admin-user-global-sign-out --user-pool-id <pool id>
+--username <you>`. An open page can go on reading until its access token runs out. It signs you out of
+the pool's other apps too.
 
 ## Only your own devices
 

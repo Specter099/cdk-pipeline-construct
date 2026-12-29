@@ -107,8 +107,24 @@ deploy after each step:
   browser is refused; open it in Safari.
 - **Not affected**: the MCP server (its own host name, and it reads CodePipeline directly), the
   approval emails and the pipelines' links to the console.
-- **Not covered**: the API also answers on its own `execute-api` address, which skips CloudFront. It
-  still needs a sign-in there. The Cognito sign-in page stays public.
+- **Not covered**: the Cognito sign-in page stays public.
+
+### The API's own address
+
+The API also answers on its own `execute-api` address, which skips CloudFront and the certificate
+check; a sign-in is still needed there. `origin_check` closes it: CloudFront adds a secret header to
+what it sends the API, and the API looks for it. Two deploys, because the API updates before
+CloudFront does:
+
+1. **`origin_check = "log"`**. Then use the console, and look for `origin check` in the logs of the
+   Read and Approve functions. There should be none for your own visits. A call straight to the
+   `execute-api` address with a valid sign-in should log one; without a sign-in, API Gateway answers
+   401 before the function runs, so nothing is logged.
+2. **`origin_check = "enforce"`**. A request without the header now gets a 403, even with a sign-in.
+
+If the console starts refusing you, set it back to `"log"` and deploy. To replace the secret, do the
+same, rename `OriginSecret` in `stack.py`, deploy, and then enforce again; editing its value in AWS
+does not reach CloudFront.
 
 ## Approval emails
 

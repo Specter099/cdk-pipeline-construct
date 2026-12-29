@@ -43,6 +43,11 @@ client_ca_file = ""                 # e.g. "client-ca.pem" (git-ignored)
 approved_certificates = []          # 64 lowercase hex digits each, without colons
 # 3. Refuse every other device. Only after /cert-check says "approved" on each of yours.
 require_client_certificate = false
+# 4. The API also answers on its own AWS address, which skips CloudFront and the certificate check.
+#    "log": CloudFront sends the API a secret header, and a request without it is only logged.
+#    "enforce": it is refused. Never go from "" to "enforce" in one deploy: the API updates before
+#    CloudFront, so it would refuse you too. The secret costs about $0.40 a month.
+origin_check = ""
 
 # --- tuning ------------------------------------------------------------------
 access_token_minutes = 15           # 5 to 60

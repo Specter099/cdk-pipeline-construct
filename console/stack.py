@@ -31,6 +31,7 @@ from aws_cdk import aws_route53 as route53
 from aws_cdk import aws_route53_targets as targets
 from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_s3_deployment as s3deploy
+from aws_cdk import aws_secretsmanager as secretsmanager
 from aws_cdk import aws_sns as sns
 from aws_cdk import aws_sns_subscriptions as subscriptions
 from constructs import Construct
@@ -55,6 +56,10 @@ CHECK_ACTIONS = [
     "codepipeline:GetPipelineState",
     "codepipeline:ListPipelineExecutions",
 ]
+
+
+#: What CloudFront adds to API requests; lambda/pipeline_console_api/origin.py checks it.
+ORIGIN_HEADER = "X-Origin-Verify"
 
 
 def _retention(days: int) -> logs.RetentionDays:
@@ -119,6 +124,20 @@ class PipelineConsoleStack(cdk.Stack):
                 ],
             )
         )
+
+        self._origin_secret = (
+            secretsmanager.Secret(
+                self,
+                "OriginSecret",
+                description="Header CloudFront sends the pipeline console's API",
+                generate_secret_string=secretsmanager.SecretStringGenerator(
+                    password_length=48, exclude_punctuation=True
+                ),
+            )
+            if config.origin_check
+            else None
+        )
+        self._check_origin(config, function)
 
         api = apigw.HttpApi(self, "Api", create_default_stage=False)
         apigw.HttpStage(
@@ -203,7 +222,14 @@ class PipelineConsoleStack(cdk.Stack):
             additional_behaviors={
                 "/api/*": cloudfront.BehaviorOptions(
                     origin=origins.HttpOrigin(
-                        f"{api.api_id}.execute-api.{self.region}.{self.url_suffix}"
+                        f"{api.api_id}.execute-api.{self.region}.{self.url_suffix}",
+                        # replaces the same header from a viewer. The template holds a reference;
+                        # CloudFormation looks up the value
+                        custom_headers=(
+                            {ORIGIN_HEADER: self._origin_secret.secret_value.unsafe_unwrap()}
+                            if self._origin_secret
+                            else None
+                        ),
                     ),
                     viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
                     # CloudFront answers any other method with its own 403 before the API sees
@@ -315,6 +341,18 @@ class PipelineConsoleStack(cdk.Stack):
         cdk.CfnOutput(self, "Url", value=url)
         cdk.CfnOutput(self, "ClientId", value=client.user_pool_client_id)
 
+    def _check_origin(self, config: Settings, function: lambda_.Function) -> None:
+        """Let the function tell whether a request came through CloudFront."""
+        if self._origin_secret is None:
+            return
+        function.add_environment("ORIGIN_CHECK", config.origin_check)
+        function.add_environment("ORIGIN_SECRET_ARN", self._origin_secret.secret_arn)
+        function.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["secretsmanager:GetSecretValue"], resources=[self._origin_secret.secret_arn]
+            )
+        )
+
     # --- approving ------------------------------------------------------------
     def _approving(self, config: Settings, api, authorizer, client, url: str) -> None:
         names = config.approvable_pipelines
@@ -355,6 +393,7 @@ class PipelineConsoleStack(cdk.Stack):
                 resources=[self.format_arn(service="codepipeline", resource=n) for n in pipelines],
             )
         )
+        self._check_origin(config, function)
         # write only: no read, update or delete of past records
         function.add_to_role_policy(
             iam.PolicyStatement(actions=["dynamodb:PutItem"], resources=[audit.table_arn])

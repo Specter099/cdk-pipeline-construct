@@ -14,7 +14,8 @@ Authorization uses the shared CodeConnections connection through the project
 source's ``Auth`` block (type ``CODECONNECTIONS``).
 
 Security: these projects execute the code of the PR head. Their role is
-deliberately limited to CloudWatch Logs and the connection token. Keep the
+deliberately limited to CloudWatch Logs and the connection token, plus, for a gate that asks for
+it, calls that touch nothing in the account (``gate.PR_SAFE_ACTIONS``). Keep the
 repository private (or restrict who can open PRs) -- do not attach deploy
 permissions here.
 
@@ -35,7 +36,7 @@ from aws_cdk import aws_iam as iam
 from constructs import Construct
 
 from .compute import Ec2, build_environment, build_timeout, project_prefix
-from .gate import BASE_ENV, Gate
+from .gate import BASE_ENV, Gate, pr_safe
 from .retention import expire_build_logs
 from .runtimes import (
     DEFAULT_NODE_VERSION,
@@ -207,6 +208,12 @@ class PullRequestChecks(Construct):
                 ],
             )
             cfn_project.node.add_dependency(grant)
+            # Only PR_SAFE_ACTIONS: Gate refuses pull_request=True with anything else, and this
+            # refuses a gate handed here directly.
+            for statement in gate.policy_statements:
+                if not pr_safe(statement):
+                    raise ValueError(f"gate {gate.name!r}: its permissions may not go on a PR check")
+                project.add_to_role_policy(statement)
             projects[gate.name] = project
 
         self.projects = projects

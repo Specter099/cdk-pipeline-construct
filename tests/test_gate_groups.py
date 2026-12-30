@@ -11,7 +11,8 @@ from test_pipeline import POST, _step_build, build
 from specter_pipeline import Ec2, Gate, Runtime
 from specter_pipeline import testing as c
 from specter_pipeline.gate import pipeline_gates
-from specter_pipeline.presets import python_cdk_gates
+from specter_pipeline.presets import python_cdk_gates, terraform_gates
+from specter_pipeline.runtimes import UV, pip_install
 
 REPO = "Specter099/demo"
 
@@ -104,11 +105,57 @@ def test_a_gate_with_its_own_compute_or_permissions_cannot_join(kwargs):
 
 
 def test_groups_that_make_no_sense_are_refused():
-    with pytest.raises(ValueError, match="same runtime"):
-        pipeline_gates([Gate("a", ["x"], group="g"), Gate("b", ["x"], Runtime.NODE, group="g")])
+    with pytest.raises(ValueError, match="no runtime has the tools"):
+        pipeline_gates([Gate("a", ["x"], Runtime.TERRAFORM, group="g"), Gate("b", ["x"], Runtime.NODE, group="g")])
     with pytest.raises(ValueError, match="name of a gate outside it"):
         pipeline_gates([Gate("a", ["x"], group="g"), Gate("g", ["x"])])
     with pytest.raises(ValueError):
         Gate("a", ["x"], group="Not Valid!")
     with pytest.raises(ValueError, match="environment variable name"):
         Gate("a", ["x"], env={"A-B": "1"}, group="g")
+
+
+@pytest.mark.parametrize(
+    ("runtimes", "expected"),
+    [
+        ([Runtime.PYTHON, Runtime.PYTHON], Runtime.PYTHON),
+        ([Runtime.NODE, Runtime.NODE], Runtime.NODE),
+        ([Runtime.PYTHON, Runtime.NODE], Runtime.PYTHON_NODE),
+        ([Runtime.PYTHON, Runtime.PYTHON_NODE], Runtime.PYTHON_NODE),
+        ([Runtime.TERRAFORM, Runtime.PYTHON], Runtime.TERRAFORM),
+    ],
+)
+def test_a_group_runs_on_a_runtime_with_every_members_tools(runtimes, expected):
+    gates = [Gate(f"g{i}", ["true"], runtime, group="g") for i, runtime in enumerate(runtimes)]
+    (merged,) = pipeline_gates(gates)
+    assert merged.runtime is expected
+
+
+def test_the_preset_can_put_the_tests_first_in_the_group():
+    gates = python_cdk_gates(assembly=True, group_tests=True)
+    assert [g.name for g in pipeline_gates(gates)] == ["quick-checks", "access-analyzer"]
+    assert gates[0].name == "tests"
+    t = asm_build(gates=gates)
+    c.assert_gates_present(t, gates)
+    names = {r["Properties"]["Name"] for r in c.pr_projects(t, "demo").values()}
+    assert names == {f"demo-pr-{g.name}" for g in gates if g.name != "access-analyzer"}
+
+
+def test_the_terraform_preset_runs_format_and_validate_in_one_action():
+    assert [g.name for g in pipeline_gates(terraform_gates())] == ["tf-static", "tf-checkov"]
+    assert pipeline_gates(terraform_gates(group=None)) == terraform_gates(group=None)
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="needs sh")
+@pytest.mark.parametrize(("uv", "pip_runs"), [("exit 0", False), ("exit 2", True)])
+def test_pip_installs_when_uv_cannot(tmp_path, uv, pip_runs):
+    for name, body in (("uv", uv), ("pip", 'echo "$@" >> pip.log')):
+        tool = tmp_path / name
+        tool.write_text(f"#!/bin/sh\n{body}\n")
+        tool.chmod(0o755)
+    script = "\n".join(["set -e", *pip_install("-r a.txt", "-r b.txt")])
+    r = subprocess.run(["sh", "-c", script], check=False, cwd=tmp_path, capture_output=True, text=True,
+                       env={"PATH": f"{tmp_path}:/usr/bin:/bin"}, timeout=30)
+    assert r.returncode == 0, r.stderr
+    calls = (tmp_path / "pip.log").read_text().splitlines()
+    assert calls == [f"install {UV}", *(["install -r a.txt", "install -r b.txt"] if pip_runs else [])]

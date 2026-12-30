@@ -123,7 +123,9 @@ class Gate(_Step):
     action for at least a minute, so four ten-second checks cost four minutes apart and one
     together. Each gate still runs in a subshell of its own, all of them run even when one fails,
     and the action fails if any did, naming which. Pull requests are not affected: every gate
-    keeps its own check and status there.
+    keeps its own check and status there. The group runs on the smallest runtime that has every
+    member's tools (Python and Node checks share Python+Node). Its gates run in the order given and
+    share one venv, so put the one with the most dependencies, usually the tests, first.
     """
 
     pull_request: bool | None = None
@@ -191,9 +193,30 @@ def _grouped_commands(gate: Gate) -> str:
     return "\n".join(lines)
 
 
+#: The runtimes whose tools each runtime has.
+_HAS_TOOLS_OF = {
+    Runtime.PYTHON: {Runtime.PYTHON},
+    Runtime.NODE: {Runtime.NODE},
+    Runtime.TERRAFORM: {Runtime.TERRAFORM, Runtime.PYTHON},
+    Runtime.PYTHON_NODE: {Runtime.PYTHON_NODE, Runtime.PYTHON, Runtime.NODE},
+}
+
+
+def _group_runtime(group: str, members: Sequence[Gate]) -> Runtime:
+    """The smallest runtime with the tools of every member."""
+    needed = {member.runtime for member in members}
+    for runtime, tools in _HAS_TOOLS_OF.items():
+        if needed <= tools:
+            return runtime
+    raise ValueError(
+        f"gate group {group!r}: no runtime has the tools of all of "
+        f"{sorted(runtime.value for runtime in needed)}"
+    )
+
+
 def pipeline_gates(gates: Sequence[Gate]) -> list[Gate]:
     """The gates as the pipeline runs them: each ``group`` becomes one gate named after it, where
-    its first member was. Gates of a group need the same runtime; the action gets the largest
+    its first member was. The action gets a runtime with every member's tools, and the largest
     memory any of them asks for."""
     groups: dict[str, list[Gate]] = {}
     for gate in gates:
@@ -210,8 +233,6 @@ def pipeline_gates(gates: Sequence[Gate]) -> list[Gate]:
             continue
         if gate.group in alone:
             raise ValueError(f"gate group {gate.group!r} has the name of a gate outside it")
-        if len({member.runtime for member in members}) > 1:
-            raise ValueError(f"gate group {gate.group!r}: its gates need the same runtime")
         merged.append(
             Gate(
                 gate.group,
@@ -220,7 +241,7 @@ def pipeline_gates(gates: Sequence[Gate]) -> list[Gate]:
                     *(_grouped_commands(member) for member in members),
                     f'test -z "${_GROUP_FAILED}" || {{ echo "failed:${_GROUP_FAILED}"; exit 1; }}',
                 ],
-                gate.runtime,
+                _group_runtime(gate.group, members),
                 memory_gb=max(member.memory_gb for member in members),
                 uses_assembly=any(member.uses_assembly for member in members),
                 go=any(member.go for member in members),

@@ -539,7 +539,7 @@ def _sub_bucket_write(res):
 
 
 def _other_role_writes(res):
-    _role_policy(res, "Gate-tf-validate").append(
+    _role_policy(res, "Gate-tf-static").append(
         {"Effect": "Allow", "Action": "s3:PutObject", "Resource": _state_key_resource(res)})
 
 
@@ -554,7 +554,7 @@ def _action_env(step, stage):
     "change,message",
     [
         (_sub_bucket_write, "Plan-main can write"),  # an unrecognised intrinsic fails closed
-        (_other_role_writes, "Gate-tf-validate can write"),
+        (_other_role_writes, "Gate-tf-static can write"),
         (_action_env("Plan-main", "Gates"), "action-level environment"),
         (_action_env("Deploy-main", "Deploy"), "must get exactly TF_APPROVED_PLAN_SHA256"),
         (lambda r: _stage_actions(r, "Gates")["Plan-main"].__setitem__("InputArtifacts", [{"Name": "Synth_Output"}]), "not the source checkout"),
@@ -1388,16 +1388,16 @@ def test_who_can_reach_the_saved_plan(tpl):
     plan, apply, check = (policies_of(tpl, s) for s in ("Plan-main", "Deploy-main", "Gate-tf-plan-check-main"))
     assert "TerraformPlans" in plan and "TerraformPlans" in apply and "TerraformPlans" in check
     assert "TerraformState" not in check
-    for step in ("Gate-tf-fmt", "Gate-tf-validate", "Gate-tf-checkov"):
+    for step in ("Gate-tf-static", "Gate-tf-checkov"):
         assert "TerraformPlans" not in policies_of(tpl, step)
 
 
 @pytest.mark.parametrize(
     "change,message",
     [
-        (lambda r: _role_policy(r, "Gate-tf-validate").append(
+        (lambda r: _role_policy(r, "Gate-tf-static").append(
             {"Effect": "Allow", "Action": "s3:GetObject", "Resource": _plan_object(r)}),
-         "Gate-tf-validate can read main's saved plan"),
+         "Gate-tf-static can read main's saved plan"),
         (lambda r: _role_policy(r, "Deploy-main").append(
             {"Effect": "Allow", "Action": "s3:PutObject", "Resource": _plan_object(r)}),
          "Deploy-main can write main's saved plan"),

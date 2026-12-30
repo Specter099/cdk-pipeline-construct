@@ -70,6 +70,7 @@ from .runtimes import (
     Runtime,
     cdk_cli_install,
     node_tarball_prelude,
+    pip_install,
     prelude,
     python_prelude,
     terraform_prelude,
@@ -1404,7 +1405,7 @@ def assert_applies_plan(
     exact(plan_name, [[*p, *plan_commands(root)] for p in tf_preludes],
           artifacts={"base-directory": ".", "files": "**/*"}, extra={**plan_extra, "env": plan_env})
     exact(deploy_name, [[*p, *apply_commands(root)] for p in tf_preludes], extra=secrets_buildspec(root))
-    exact(check_name, [[*python_prelude(), f"pip install {TF_CHECKOV}",
+    exact(check_name, [[*python_prelude(), *pip_install(TF_CHECKOV),
                         *plan_check_commands(root, root.path)]])
 
     # Environment: the root's env plus the state and plan buckets, nothing else.

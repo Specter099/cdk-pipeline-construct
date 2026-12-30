@@ -14,6 +14,7 @@ from specter_pipeline import Gate, Runtime
 from specter_pipeline import presets as p
 from specter_pipeline import testing as c
 from specter_pipeline.presets import python_cdk_gates
+from specter_pipeline.runtimes import pip_install
 
 NAMES = ["lint", "sast", "tests", "dependency-audit", "cdk-synth", "access-analyzer"]
 
@@ -62,7 +63,7 @@ def test_bandit_excludes_and_requirement_paths_are_configurable():
     assert g["sast"].commands == ["bandit -r . -ll --exclude ./x"]
     assert g["dependency-audit"].commands == ["pip-audit -r infra/req.txt"]
     assert "pip install -r infra/dev.txt" in g["lint"].install[0]
-    assert "pip install -r infra/req.txt" in g["cdk-synth"].install
+    assert pip_install("-r infra/req.txt") == g["cdk-synth"].install[:2]
 
 
 def test_env_reaches_the_steps_that_run_cdk_or_tests():

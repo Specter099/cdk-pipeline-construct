@@ -158,6 +158,8 @@ def build_view(
             )
             first_id = next_in_line(stage, listed)
             first = commit(first_id)
+            plans = _plans(action_executions, execution_id, updates_pipeline)
+            briefs = _briefs(action_executions, execution_id)
             since = latest.get("lastStatusChange")
             minutes = action.get("timeoutInMinutes") or DEFAULT_APPROVAL_MINUTES
             queued = []
@@ -179,9 +181,11 @@ def build_view(
                     "queued": queued,
                     # the run that reaches the approval once this one is answered
                     "next": first and {**first, "execution": first_id},
-                    "plans": _plans(action_executions, execution_id, updates_pipeline),
+                    "plans": plans,
                     # advice only: Claude's reading of each plan, when the pipeline asks for one
-                    "briefs": _briefs(action_executions, execution_id),
+                    "briefs": briefs,
+                    # approvals with the same key may be answered together; None is always answered alone
+                    "groupKey": _group_key(stage_name, action, c, release, plans, briefs, bool(newer or unknown or first)),
                     "stage": stage_name,
                     "action": action["name"],
                     "updatesPipeline": updates_pipeline,
@@ -239,6 +243,36 @@ def build_view(
         # pushes that change only filtered paths start no run, so they are missing from lists
         "pathFilters": _path_filtered(definition),
     }
+
+
+_NO_CHANGES = re.compile(r"^[^:]+: no changes \(plan [0-9a-f]+\)$")
+
+
+def _group_key(
+    stage: str, action: Mapping, commit: dict | None, release: dict, plans: Sequence[str],
+    briefs: Sequence[dict], others: bool,
+) -> str | None:
+    """What this approval shares with the same change waiting in other pipelines, or None.
+
+    Only a deploy that ships exactly one commit, whose place is known, with nothing newer behind it,
+    can be grouped. Whatever deserves its own look keeps its own card: a change to a pipeline, a
+    rollback, a second PR in the same deploy, a run started by hand, and any Terraform plan that is
+    missing or changes something. The key is the stage and the commit's title without its PR number,
+    so it says that the titles match, not that the contents do.
+    """
+    if commit is None or stage == UPDATE_STAGE or others or release["includedUnknown"]:
+        return None
+    if release["rollback"] or release["reruns"] or len(release["included"]) != 1:
+        return None
+    if release["included"][0].get("alreadyLive"):
+        return None
+    expects_plan = "TF_PLAN_SUMMARY" in json.dumps(action.get("configuration") or {})
+    if (expects_plan and not plans) or not all(_NO_CHANGES.match(p) for p in plans):
+        return None
+    if any(b["risk"] in ("medium", "high") for b in briefs):
+        return None
+    title = _SQUASH_PR.sub("", commit["title"]).strip()
+    return f"{stage}: {title}" if title else None
 
 
 #: runs that may be of any older commit: started by hand (with or without a source override), by a

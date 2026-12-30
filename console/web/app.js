@@ -449,15 +449,23 @@ function panel(pipeline, w, decision, r, live, close) {
   );
 }
 
+// What a request needs to be let in, or null after starting a redirect to sign in. With the sign-in
+// off, the browser sends the device's certificate by itself.
+async function credentials() {
+  if (config.signIn === false) return {};
+  const token = await accessToken(config);
+  return token && { authorization: `Bearer ${token}` };
+}
+
 // Sends one decision. An old sign-in comes back as the code "sign-in-again"; what to do about it is
-// the caller's choice.
+// the caller's choice. With the sign-in off that code never comes back: there is nothing to renew.
 async function send(pipeline, w, decision, { comment = "", confirm = "", latest = null } = {}) {
   try {
-    const token = await accessToken(config);
-    if (!token) return { ok: false, code: "signing-in", error: "Signing in…" };
+    const headers = await credentials();
+    if (!headers) return { ok: false, code: "signing-in", error: "Signing in…" };
     const response = await fetch("/api/approve", {
       method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      headers: { ...headers, "content-type": "application/json" },
       cache: "no-store",
       body: JSON.stringify({
         pipeline: pipeline.name,
@@ -474,7 +482,8 @@ async function send(pipeline, w, decision, { comment = "", confirm = "", latest 
     });
     const data = await response.json().catch(() => ({}));
     if (response.ok) return { ok: true, ...data };
-    const code = response.status === 401 ? "sign-in-again" : data.code;
+    const old = data.code === "sign-in-again" || response.status === 401;
+    const code = !old ? data.code : config.signIn === false ? "refused" : "sign-in-again";
     return { ok: false, code, error: data.error || `Request failed (${response.status})` };
   } catch {
     return { ok: false, error: "Network error. Nothing may have been decided: refresh and look again." };
@@ -754,9 +763,9 @@ function showStale() {
   }
 }
 
-async function read(path, token) {
-  const response = await fetch(path, { headers: { authorization: `Bearer ${token}` }, cache: "no-store" });
-  return { response, data: response.status === 401 ? null : await response.json() };
+async function read(path, headers) {
+  const response = await fetch(path, { headers, cache: "no-store" });
+  return { response, data: response.status === 401 && config.signIn !== false ? null : await response.json() };
 }
 
 async function refresh() {
@@ -764,11 +773,11 @@ async function refresh() {
   if (deciding) return;
   const mine = ++generation;
   try {
-    const token = await accessToken(config);
-    if (!token) return;
+    const headers = await credentials();
+    if (!headers) return;
     const name = location.hash.startsWith("#pipeline/") ? decodeURIComponent(location.hash.slice("#pipeline/".length)) : null;
-    const { response, data } = await read(name ? `/api/pipelines/${encodeURIComponent(name)}` : "/api/overview", token);
-    if (response.status === 401) {
+    const { response, data } = await read(name ? `/api/pipelines/${encodeURIComponent(name)}` : "/api/overview", headers);
+    if (response.status === 401 && config.signIn !== false) {
       forgetSignIn();
       await signIn(config); // the pool's session usually makes this silent
       return;
@@ -782,7 +791,7 @@ async function refresh() {
     banner.hidden = true;
     document.body.classList.remove("stale");
     if (loadBatch()) {
-      const all = name ? await read("/api/overview", token) : { response, data };
+      const all = name ? await read("/api/overview", headers) : { response, data };
       if (all.response.ok && (await advance(all.data)) && !name && mine === generation && !deciding) {
         main.replaceChildren(...inbox(all.data));
       }
@@ -797,6 +806,7 @@ async function refresh() {
 
 async function start() {
   config = await (await fetch("config.json", { cache: "no-store" })).json();
+  if (config.signIn === false) forgetSignIn(); // left over from when this console had one
   addEventListener("hashchange", () => {
     deciding = false;
     main.replaceChildren(el("div", { class: "loading" }, el("span", { class: "spinner" }), "Loading…"));

@@ -27,6 +27,8 @@ class Element {
 const input = JSON.parse(readFileSync(0, "utf8"));
 const byId = {};
 const posts = [];
+const authorized = []; // requests that carried a sign-in token
+let tokenRequests = 0;
 const frames = input.frames || [[input.view]]; // what the overview answers: the next one after each {poll}
 let frame = 0;
 let left = false; // the page went to the sign-in page
@@ -45,7 +47,9 @@ Object.assign(globalThis, {
   setTimeout: (run) => { poll = run; },
   fetch: async (url, options = {}) => {
     const reply = (data) => ({ ok: true, status: 200, json: async () => data });
-    if (url === "config.json") return reply({ region: "us-east-1", authDomain: "auth.test", pollSeconds: 30, staleSeconds: 90, ...input.config });
+    if (url === "config.json") return reply({ region: "us-east-1", authDomain: "auth.test", pollSeconds: 30, staleSeconds: 90, signIn: input.signIn ?? true, ...input.config });
+    if (options.headers?.authorization) authorized.push(url);
+    if (url.endsWith("/oauth2/token")) tokenRequests += 1;
     if (url.endsWith("/oauth2/token")) return reply({ access_token: "t", expires_in: 900, refresh_token: "r" });
     if (url === "/api/approve") {
       posts.push(JSON.parse(options.body));
@@ -125,7 +129,7 @@ if (input.frames) {
     cards: cards.map((n) => clean(text(n))),
     buttons: everywhere("button").map((n) => n.textContent),
     page: clean(text(byId.main)),
-    posts, left,
+    posts, left, authorized, tokenRequests,
   }));
   process.exit(0);
 }
@@ -135,5 +139,5 @@ console.log(JSON.stringify({
   everything: clean(text(card(), true)),
   folds: all("details").filter(([n]) => n.className === "fold").map(([n]) => ({ label: n.children[0].textContent, open: n.open, text: clean(text(n, true)) })),
   buttons: all("button").map(([n, folded]) => ({ label: n.textContent, recommended: n.className.includes("big"), folded })),
-  posts,
+  posts, authorized, tokenRequests,
 }));

@@ -131,8 +131,8 @@ def page(tmp_path):
         shutil.copy(script, tmp_path)
     (tmp_path / "package.json").write_text('{"type": "module"}')
 
-    def run(frames, script=(), replies=None, approvable=("*",)):
-        given = {"frames": frames, "script": list(script), "replies": replies or {}, "config": {"approvable": list(approvable)}}
+    def run(frames, script=(), replies=None, approvable=("*",), sign_in=True):
+        given = {"frames": frames, "signIn": sign_in, "script": list(script), "replies": replies or {}, "config": {"approvable": list(approvable)}}
         done = subprocess.run(["node", str(HERE / "console_page.mjs"), str(tmp_path)],
                               input=json.dumps(given, default=str), capture_output=True, text=True, timeout=60, check=False)
         assert done.returncode == 0, done.stderr
@@ -242,6 +242,20 @@ def test_a_sign_in_too_old_for_the_others_pauses_until_the_passkey_is_used_again
     assert "your sign-in is too old to approve the others" in shown["page"] and not shown["left"]
     again = page([frame, after(frame, one="Succeeded")], [*START, POLL, {"press": "Confirm and approve the others"}], replies=old)
     assert again["left"]
+
+
+def test_with_the_sign_in_off_a_group_is_approved_without_a_token(page):
+    frame = waiting()
+    shown = page([frame, after(frame, one="Succeeded")], [*START, POLL], sign_in=False)
+    assert [name for name, *_ in sent(shown)] == list(NAMES)
+    assert shown["authorized"] == [] and shown["tokenRequests"] == 0 and not shown["left"]
+
+
+def test_with_the_sign_in_off_a_refusal_stops_the_group_and_never_asks_to_sign_in(page):
+    frame = waiting()
+    old = {"two-pipeline": [{"status": 401, "code": "sign-in-again", "error": "Not allowed."}]}
+    shown = page([frame, after(frame, one="Succeeded")], [*START, POLL], replies=old, sign_in=False)
+    assert "Stopped: two-pipeline: Not allowed." in shown["page"] and not shown["left"]
 
 
 def test_an_unticked_pipeline_is_not_approved_and_another_can_go_first(page):

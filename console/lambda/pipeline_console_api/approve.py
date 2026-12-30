@@ -22,14 +22,13 @@ import uuid
 from datetime import UTC, datetime
 
 from . import model
-from .handler import allowed, response
+from .handler import caller, response, signed_in_claims
 from .origin import through_cloudfront_only
 
 log = logging.getLogger(__name__)
 
 _NAME = re.compile(r"^[A-Za-z0-9.@_-]{1,100}$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
-_IDENTITY = re.compile(r"[^\w+=,.@-]", re.ASCII)
 DECISIONS = ("Approved", "Rejected", "ApproveLatest")
 #: how long "approve latest" waits for the newest run to reach the approval after skipping the old
 LATEST_WAIT_SECONDS = 16
@@ -156,13 +155,6 @@ def fresh_token(client, request: dict) -> tuple[str, dict]:
             409, "confirm", f"This is not the newest commit. Type {commit['short']} to approve it anyway."
         )
     return latest["token"], commit
-
-
-def identity(claims: dict) -> str:
-    """Who is deciding, in the characters STS allows for a source identity (2 to 64)."""
-    raw = str(claims.get("username") or claims.get("sub") or "unknown")
-    safe = _IDENTITY.sub("-", raw)[:64]
-    return safe if len(safe) >= 2 else safe.ljust(2, "-")
 
 
 def decide(request: dict, token: str, commit: dict, who: str, role_arn: str, sts, make_client) -> str:
@@ -308,10 +300,9 @@ def handler(event: dict, context: object, clients: dict | None = None) -> dict:
     sts = clients.get("sts") or _aws("sts")
     make_client = clients.get("approver") or _codepipeline_with
 
-    claims = event.get("requestContext", {}).get("authorizer", {}).get("jwt", {}).get("claims", {})
-    if not allowed(claims, os.environ["CLIENT_ID"], os.environ["APPROVERS_GROUP"]):
-        return response(403, {"error": "your account is not allowed to use this console"})
-    who = identity(claims)
+    who, why_not = caller(event)
+    if who is None:
+        return response(403, {"error": why_not})
     headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
     request = None
     attempt = str(uuid.uuid4())
@@ -339,7 +330,8 @@ def handler(event: dict, context: object, clients: dict | None = None) -> dict:
             )
 
     try:
-        # bearer token, not a cookie, but check the origin as well: writes come from the page only
+        # writes come from the page only. With the sign-in off this is what stops another site: the
+        # browser sends the device certificate with any site's request, unlike a bearer token
         if headers.get("origin") != os.environ["ORIGIN"]:
             raise Refused(403, "origin", "Requests must come from the console page.")
         if not headers.get("content-type", "").startswith("application/json"):
@@ -348,9 +340,11 @@ def handler(event: dict, context: object, clients: dict | None = None) -> dict:
         request = parse(event.get("body"))
         if "*" not in approvable and request["pipeline"] not in approvable:
             raise Refused(403, "not-approvable", "This console may not approve that pipeline.")
-        signed_in = int(claims.get("auth_time", 0) or 0)
-        if time.time() - signed_in > int(os.environ["FRESH_SIGN_IN_SECONDS"]):
-            raise Refused(401, "sign-in-again", "Sign in again to confirm it is you.")
+        claims = signed_in_claims(event)
+        if claims is not None:  # no sign-in, no age to check: the device is enough
+            signed_in = int(claims.get("auth_time", 0) or 0)
+            if time.time() - signed_in > int(os.environ["FRESH_SIGN_IN_SECONDS"]):
+                raise Refused(401, "sign-in-again", "Sign in again to confirm it is you.")
         role_arn = os.environ["APPROVER_ROLE_ARN"]
         if request["decision"] == "ApproveLatest":
             result = approve_latest(

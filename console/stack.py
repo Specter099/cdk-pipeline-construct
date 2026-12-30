@@ -7,6 +7,9 @@ nothing but answer those pipelines' approvals; it writes every attempt to an aud
 Sign-in reuses an existing Cognito user pool: this stack adds only its own app client, that
 client's managed-login branding and one group. It never changes the pool's settings. Everything
 specific to an account comes from a git-ignored settings file, because this repository is public.
+
+With ``sign_in = false`` nobody signs in: the approved device certificate, checked at CloudFront and
+again in both functions, is the only way in.
 """
 
 from __future__ import annotations
@@ -175,7 +178,7 @@ class PipelineConsoleStack(cdk.Stack):
                 content_security_policy=cloudfront.ResponseHeadersContentSecurityPolicy(
                     content_security_policy=(
                         "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
-                        f"connect-src 'self' https://{auth_domain}; base-uri 'none'; "
+                        f"connect-src 'self'{f' https://{auth_domain}' if config.sign_in else ''}; base-uri 'none'; "
                         "form-action 'none'; frame-ancestors 'none'"
                     ),
                     override=True,
@@ -199,6 +202,7 @@ class PipelineConsoleStack(cdk.Stack):
                 ca_file=config.client_ca_file,
                 approved=config.approved_certificates,
                 required=config.require_client_certificate,
+                required_by_tls=not config.sign_in,
             )
             if config.client_ca_file
             else None
@@ -215,7 +219,9 @@ class PipelineConsoleStack(cdk.Stack):
             http_version=cloudfront.HttpVersion.HTTP2,
             default_behavior=cloudfront.BehaviorOptions(
                 origin=site_origin,
-                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                viewer_protocol_policy=(
+                    certs.protocol if certs else cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS
+                ),
                 response_headers_policy=headers,
                 **(certs.site_options() if certs else {}),
             ),
@@ -258,6 +264,8 @@ class PipelineConsoleStack(cdk.Stack):
         url = f"https://{domain_name or distribution.distribution_domain_name}/"
 
         # --- sign-in: the existing pool, this app's own client ----------------
+        # kept with sign_in off, when its tokens open nothing: removing the group would lose its
+        # members, and turning the sign-in back on would mean adding them again
         pool = cognito.UserPool.from_user_pool_id(self, "Pool", user_pool_id)
         client = pool.add_client(
             "Client",
@@ -294,10 +302,14 @@ class PipelineConsoleStack(cdk.Stack):
             description="May use the pipeline console",
         )
 
-        authorizer = authorizers.HttpJwtAuthorizer(
-            "Jwt",
-            f"https://cognito-idp.{self.region}.{self.url_suffix}/{user_pool_id}",
-            jwt_audience=[client.user_pool_client_id],
+        authorizer = (
+            authorizers.HttpJwtAuthorizer(
+                "Jwt",
+                f"https://cognito-idp.{self.region}.{self.url_suffix}/{user_pool_id}",
+                jwt_audience=[client.user_pool_client_id],
+            )
+            if config.sign_in
+            else None
         )
         integration = integrations.HttpLambdaIntegration("ReadIntegration", function)
         for path in ("/api/overview", "/api/pipelines/{name}"):
@@ -310,6 +322,7 @@ class PipelineConsoleStack(cdk.Stack):
         function.add_environment("CLIENT_ID", client.user_pool_client_id)
         function.add_environment("APPROVERS_GROUP", approvers_group)
         function.add_environment("CACHE_SECONDS", str(config.cache_seconds))
+        self._devices_instead_of_sign_in(config, function)
 
         if config.approvable_pipelines:
             self._approving(config, api, authorizer, client, url)
@@ -332,6 +345,7 @@ class PipelineConsoleStack(cdk.Stack):
                         "staleSeconds": config.stale_seconds,
                         "approvable": list(config.approvable_pipelines),
                         "freshSignInMinutes": config.fresh_sign_in_minutes,
+                        "signIn": config.sign_in,
                     },
                 ),
             ],
@@ -353,6 +367,13 @@ class PipelineConsoleStack(cdk.Stack):
                 actions=["secretsmanager:GetSecretValue"], resources=[self._origin_secret.secret_arn]
             )
         )
+
+    @staticmethod
+    def _devices_instead_of_sign_in(config: Settings, function: lambda_.Function) -> None:
+        if config.sign_in:
+            return
+        function.add_environment("SIGN_IN", "off")
+        function.add_environment("APPROVED_DEVICES", ",".join(sorted(set(config.approved_certificates))))
 
     # --- approving ------------------------------------------------------------
     def _approving(self, config: Settings, api, authorizer, client, url: str) -> None:
@@ -440,6 +461,7 @@ class PipelineConsoleStack(cdk.Stack):
         function.add_environment("AUDIT_TABLE", audit.table_name)
         function.add_environment("ORIGIN", url.rstrip("/"))
         function.add_environment("FRESH_SIGN_IN_SECONDS", str(config.fresh_sign_in_minutes * 60))
+        self._devices_instead_of_sign_in(config, function)
         api.add_routes(
             path="/api/approve",
             methods=[apigw.HttpMethod.POST],

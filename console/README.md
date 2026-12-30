@@ -84,6 +84,7 @@ Nothing about approving is loosened. The page sends one ordinary approval per pi
 checks each one again, refuses any that changed, and writes each to the audit table, with
 `group of N` in its summary. The sign-in must still be fresh for every approval: if the first run
 takes longer than `fresh_sign_in_minutes`, the group pauses until you use your passkey again.
+With `sign_in = false` there is no sign-in to age, so it never pauses for one.
 
 The group lives in the open tab. Close the tab or stop the group and nothing more is approved; after
 30 minutes an unfinished group stops by itself. **Show separate cards** brings back the usual cards.
@@ -115,6 +116,8 @@ Approving goes through a separate function and role, never the read API:
 
 ## Staying signed in
 
+This section and the point above do not apply with `sign_in = false`.
+
 A browser stays signed in for `sign_in_hours` (24 by default) after each passkey sign-in, also after a
 reload or in a new tab. The page keeps Cognito's refresh token in the browser's local storage and
 renews its access token (`access_token_minutes`) with it, in memory.
@@ -126,9 +129,9 @@ the pool's other apps too.
 ## Only your own devices
 
 Optional: CloudFront can ask each browser for a certificate from your own certificate authority
-(mutual TLS) and refuse every device that is not on your list. The sign-in stays on behind it. It
-needs CloudFront's pay-as-you-go or Premium plan. Three settings, turned on in this order, with a
-deploy after each step:
+(mutual TLS) and refuse every device that is not on your list. The sign-in stays on behind it, unless
+you [turn it off](#no-sign-in-the-device-is-enough). It needs CloudFront's pay-as-you-go or Premium
+plan. Three settings, turned on in this order, with a deploy after each step:
 
 1. **`client_ca_file`**: the authority's public certificate, never its key. `/cert-check` then says
    what each device sent. Nobody is refused.
@@ -163,6 +166,31 @@ CloudFront does:
 If the console starts refusing you, set it back to `"log"` and deploy. To replace the secret, do the
 same, rename `OriginSecret` in `stack.py`, deploy, and then enforce again; editing its value in AWS
 does not reach CloudFront.
+
+### No sign-in: the device is enough
+
+`sign_in = false` removes the sign-in, for reading and for approving. The settings refuse it unless
+`require_client_certificate = true` and `origin_check = "enforce"`. Have both live, and the console
+working on your devices, before you deploy it.
+
+- **What is given up**: whoever holds an approved device unlocked, or a copy of its certificate and
+  key, can approve deploys. `fresh_sign_in_minutes` no longer applies. Remove a lost device from
+  `approved_certificates` and deploy.
+- **What checks the device**: CloudFront drops the connection of a browser without a valid certificate
+  (so it sees a browser error, on `/cert-check` too), refuses certificates that are not on the list,
+  and both functions check the list again. Approving still works only from the console's own page, so
+  another site open on your device cannot do it for you.
+- **The API's own address** has no authorizer then, so the functions themselves refuse (403) every
+  request that skips CloudFront. Those requests now start the function before they are refused, so a
+  stranger can use up the API's rate limit (`throttle_rate`) and slow the console for you.
+- **What it rests on**: CloudFront telling the truth about the certificate. Before relying on it, check
+  on the deployed console that a request without a certificate is refused when it types the
+  `CloudFront-Viewer-Cert-*` headers itself, also when it connects under another of your
+  distributions' names and asks for the console in the `Host` header.
+- **Who approved**: the audit table, CloudTrail and the approval's summary name the device, as
+  `device-` and the first 12 digits of its fingerprint, instead of a user.
+- **Undo**: `sign_in = true` and deploy. The app client and the group stay in the pool meanwhile;
+  their tokens open nothing.
 
 ## Approval emails
 

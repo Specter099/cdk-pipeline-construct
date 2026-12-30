@@ -49,6 +49,9 @@ require_client_certificate = false
 #    "enforce": it is refused. Never go from "" to "enforce" in one deploy: the API updates before
 #    CloudFront, so it would refuse you too. The secret costs about $0.40 a month.
 origin_check = ""
+# 5. false: no sign-in at all, for reading and for approving. An approved device is then the only
+#    check: whoever holds one unlocked can approve deploys. Needs 3 and 4 ("enforce") live first.
+sign_in = true
 
 # --- tuning ------------------------------------------------------------------
 access_token_minutes = 15           # 5 to 60; the page renews it until sign_in_hours is over

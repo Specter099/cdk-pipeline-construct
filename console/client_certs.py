@@ -6,7 +6,8 @@ tells the device what arrived and whether it is on the approved list. With
 list, on every path except ``/cert-check``.
 
 The TLS mode stays ``optional`` even then: ``required`` would drop the connection of a device
-without a certificate, with a browser error and no page that says why.
+without a certificate, with a browser error and no page that says why. ``required_by_tls`` picks
+``required`` anyway, for a console without a sign-in: a second lock that does not depend on headers.
 
 aws-cdk-lib has only L1 support for viewer mTLS, hence the property override.
 """
@@ -135,11 +136,19 @@ class ClientCertificates(Construct):
         ca_file: str,
         approved: Sequence[str],
         required: bool,
+        required_by_tls: bool = False,
     ) -> None:
         super().__init__(scope, construct_id)
         if required and not approved:
             raise ValueError("no approved certificate: requiring one would lock everyone out")
         self.required = required
+        self._tls_mode = "required" if required_by_tls else "optional"
+        # AWS asks for HTTPS only on every behavior of a distribution with mutual TLS
+        self.protocol = (
+            cloudfront.ViewerProtocolPolicy.HTTPS_ONLY
+            if required_by_tls
+            else cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS
+        )
 
         stack = cdk.Stack.of(self)
         bundle = s3_assets.Asset(self, "CaBundle", path=ca_file)
@@ -225,7 +234,7 @@ class ClientCertificates(Construct):
         distribution.add_behavior(
             CERT_CHECK_PATH,
             origin,
-            viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+            viewer_protocol_policy=self.protocol,
             cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
             origin_request_policy=self._headers,
             response_headers_policy=response_headers,
@@ -236,7 +245,7 @@ class ClientCertificates(Construct):
         cfn.add_property_override(
             "DistributionConfig.ViewerMtlsConfig",
             {
-                "Mode": "optional",
+                "Mode": self._tls_mode,
                 "TrustStoreConfig": {
                     "TrustStoreId": self._trust_store.attr_id,
                     # lets a browser offer only the matching certificate

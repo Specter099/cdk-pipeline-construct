@@ -1,4 +1,5 @@
-"""Read-only HTTP API behind CloudFront and a Cognito JWT authorizer. It never changes anything.
+"""Read-only HTTP API behind CloudFront and a Cognito JWT authorizer, or, with the sign-in off, behind
+CloudFront's device certificate check. It never changes anything.
 
 Approving and rejecting live in approve.py, a separate function with its own role.
 """
@@ -13,11 +14,13 @@ import time
 from datetime import UTC, datetime
 
 from . import model
+from .devices import device
 from .origin import through_cloudfront_only
 
 log = logging.getLogger(__name__)
 
 _NAME = re.compile(r"^[A-Za-z0-9.@_-]{1,100}$")
+_IDENTITY = re.compile(r"[^\w+=,.@-]", re.ASCII)
 _cache: dict[str, tuple[float, int, dict]] = {}
 _client = None
 
@@ -44,6 +47,36 @@ def allowed(claims: dict, client_id: str, group: str) -> bool:
         and claims.get("client_id") == client_id
         and group in groups
     )
+
+
+def identity(claims: dict) -> str:
+    """Who is asking, in the characters STS allows for a source identity (2 to 64)."""
+    raw = str(claims.get("username") or claims.get("sub") or "unknown")
+    safe = _IDENTITY.sub("-", raw)[:64]
+    return safe if len(safe) >= 2 else safe.ljust(2, "-")
+
+
+def signed_in_claims(event: dict) -> dict | None:
+    """The sign-in's claims, already checked by API Gateway. None when the sign-in is off."""
+    if os.environ.get("SIGN_IN") == "off":
+        return None
+    return event.get("requestContext", {}).get("authorizer", {}).get("jwt", {}).get("claims", {})
+
+
+def caller(event: dict) -> tuple[str | None, str]:
+    """Who may go on: the signed-in user, or the approved device when the sign-in is off.
+
+    (None, why) refuses the request.
+    """
+    claims = signed_in_claims(event)
+    if claims is None:
+        who = device(event)
+        if who is None:  # CloudFront should have refused it already
+            log.warning("no approved device behind a request that came through CloudFront")
+        return who, "this device is not approved for this console"
+    if allowed(claims, os.environ["CLIENT_ID"], os.environ["APPROVERS_GROUP"]):
+        return identity(claims), ""
+    return None, "your account is not allowed to use this console"
 
 
 def pipeline_view(client, name: str) -> dict:
@@ -105,9 +138,9 @@ def route(client, path: str) -> tuple[int, dict]:
 
 @through_cloudfront_only
 def handler(event: dict, context: object, client=None) -> dict:
-    claims = event.get("requestContext", {}).get("authorizer", {}).get("jwt", {}).get("claims", {})
-    if not allowed(claims, os.environ["CLIENT_ID"], os.environ["APPROVERS_GROUP"]):
-        return response(403, {"error": "your account is not allowed to use this console"})
+    who, why_not = caller(event)
+    if who is None:
+        return response(403, {"error": why_not})
     path = event.get("rawPath", "")
     cached = _cache.get(path)
     if cached and time.monotonic() - cached[0] < int(os.environ["CACHE_SECONDS"]):

@@ -111,7 +111,7 @@ def test_the_function_carries_the_read_api_and_not_the_approving_one(assets):
     files = {str(p.relative_to(function)) for p in function.rglob("*") if p.is_file()}
     assert files == {
         "run.sh", "server.py", "server.toml",
-        *(f"pipeline_console_api/{n}.py" for n in ("__init__", "handler", "model", "origin")),
+        *(f"pipeline_console_api/{n}.py" for n in ("__init__", "devices", "handler", "model", "origin")),
     }
 
 

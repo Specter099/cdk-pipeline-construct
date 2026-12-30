@@ -39,6 +39,7 @@ class Settings:
     approved_certificates: tuple[str, ...] = ()
     require_client_certificate: bool = False
     origin_check: str = ""
+    sign_in: bool = True
 
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
@@ -110,6 +111,13 @@ class Settings:
             )
         if self.origin_check not in ("", "log", "enforce"):
             raise ValueError('origin_check must be "", "log" or "enforce"')
+        if not self.sign_in and not (
+            self.require_client_certificate and self.origin_check == "enforce"
+        ):
+            raise ValueError(
+                "sign_in = false needs require_client_certificate = true and "
+                'origin_check = "enforce", or anyone could get in'
+            )
 
 
 def _check_ca_file(path: Path) -> None:

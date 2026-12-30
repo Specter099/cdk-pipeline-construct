@@ -140,6 +140,31 @@ Good to know:
 **Moving from 0.14 or older.** Merging the new version is the last update the old self-mutation makes
 without asking. That run replaces the stage it is in and restarts.
 
+## Create a pipeline without a laptop
+
+A person deploys each pipeline's stack once; after that it updates itself behind an approval.
+`scripts/from-cloudshell.sh` does that first deploy from [AWS CloudShell](https://docs.aws.amazon.com/cloudshell/latest/userguide/vm-specs.html),
+also in the AWS Console app on a phone. Open CloudShell in the pipeline's account, us-east-1, and paste:
+
+```bash
+rm -rf /tmp/pipelines && git clone -q --depth 1 https://github.com/Specter099/cdk-pipeline-construct /tmp/pipelines && /tmp/pipelines/scripts/from-cloudshell.sh --check Specter099/my-repo
+```
+
+`--check` changes nothing. Run it again without `--check` to deploy: it shows the commit, the
+pipeline's steps, a warning if anything deploys without your approval, and for an existing stack the
+differences. Then it waits for a typed `yes`.
+
+* **No GitHub token.** A private repository is read through the shared CodeConnections connection,
+  with the shell's own AWS sign-in. The connection must be named `specter099-github` and allowed on the repository.
+* **What it trusts.** It runs the newest commit of the default branch, that repository's pinned
+  packages and the pinned CDK CLI, the same as a deploy from a laptop. They run without the AWS
+  sign-in in their environment, which stops accidents but not a hostile package. Only `cdk diff` and
+  `cdk deploy` have the sign-in, and they read the finished output, so nothing is built again after you looked.
+* **This repository's own stacks**: `from-cloudshell.sh --check self updater/app.py`, with the same
+  `-c key=value` as on a laptop. The console also needs its git-ignored settings file in
+  CloudShell: `self console/app.py -c settings=$HOME/console-settings.toml`. CloudShell deletes a
+  home folder that nobody opened for 120 days, so keep another copy.
+
 ## Customising per repo (there is no user data)
 
 Lambda compute has no instance, so there is no EC2 user data. The per-repo hooks are:

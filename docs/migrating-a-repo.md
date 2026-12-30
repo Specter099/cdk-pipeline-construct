@@ -26,8 +26,9 @@ and nothing reaches production before step 6, which a person approves.
 - Pin the construct by commit SHA in `requirements-pipeline.txt`. The updater (`updater/` here)
   opens a PR for each new release once the pipeline exists; the repo needs nothing for it.
 - `cdk.json`: `"specter:deploy_enabled": false`. Actions keeps deploying.
-- A person deploys the pipeline stack once (`cdk deploy -a "python3 pipeline_app.py"` with the
-  account's profile). After that a merge to `main` that
+- A person deploys the pipeline stack once, from AWS CloudShell on any device (see *Create a pipeline
+  without a laptop* in the README) or with `cdk deploy -a "python3 pipeline_app.py"` and the
+  account's profile. After that a merge to `main` that
   changes the pipeline waits at `Approve-pipeline-update`.
 - The commit-status GitHub App must be installed on the repo (see *Results on GitHub* in the
   README), or no `specter/*` status appears anywhere.

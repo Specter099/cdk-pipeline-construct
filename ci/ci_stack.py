@@ -29,6 +29,7 @@ from specter_pipeline import (
     SourceBackup,
 )
 from specter_pipeline.backup import GitHistoryBackup
+from specter_pipeline.costs import COST_TAG_KEY
 from specter_pipeline.presets import PIP_AUDIT
 from specter_pipeline.retention import expire_build_logs
 
@@ -52,10 +53,12 @@ CI_GATES = [
     # Lint needs ruff alone, not aws-cdk-lib and the rest of the dev install. The constraints
     # file pins it, so this is the same ruff the dev install would bring.
     Gate("lint", ["ruff check ."], Runtime.PYTHON, install=[LINT_INSTALL]),
-    # The tests import aws_cdk, whose jsii runtime needs Node. On EC2: the suite synthesizes
-    # hundreds of pipelines and takes minutes; Lambda compute would kill it at 15. `-n auto`
-    # runs one pytest-xdist worker per vCPU (4 on medium): about 2.5x faster than one.
-    Gate("tests", ["pytest -q -n auto"], Runtime.PYTHON_NODE, install=DEV_INSTALL, ec2=Ec2("medium", 30)),
+    # The tests import aws_cdk, whose jsii runtime needs Node. On Lambda at its largest size: the
+    # suite is about five minutes of CPU, and `-n auto` runs one pytest-xdist worker per vCPU (6
+    # at 10 GB), so it should end well inside Lambda's 15 minutes (it took about 2.5 on an EC2
+    # medium). Lambda bills by the second, $0.006 a minute at this size; the medium billed $0.01 for
+    # each started minute. If the suite ever nears 15 minutes, split it into two gates before going back to EC2.
+    Gate("tests", ["pytest -q -n auto"], Runtime.PYTHON_NODE, install=DEV_INSTALL, memory_gb=10),
     Gate(
         "dependency-audit",
         [" ".join(["pip-audit --skip-editable", *(f"--ignore-vuln {v}" for v in IGNORED_ADVISORIES)])],
@@ -92,6 +95,8 @@ class LibraryCiStack(cdk.Stack):
         history backup failed. Its policy must let ``cloudwatch.amazonaws.com`` and
         ``events.amazonaws.com`` publish."""
         super().__init__(scope, construct_id, **kwargs)
+        # As a pipeline tags itself: without it these checks show up in the bill under no name.
+        cdk.Tags.of(self).add(COST_TAG_KEY, NAME_PREFIX)
         alarm_topic = (
             sns.Topic.from_topic_arn(self, "AlarmTopic", alarm_topic_arn) if alarm_topic_arn else None
         )

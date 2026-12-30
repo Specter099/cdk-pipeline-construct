@@ -122,7 +122,7 @@ class TerraformDriftChecks(Construct):
                         "phases": {
                             "build": {
                                 "commands": join(
-                                    prelude(Runtime.TERRAFORM, node_version, terraform_version, ec2=True),
+                                    prelude(Runtime.TERRAFORM, node_version, terraform_version, ec2=root.plan_ec2 is not None),
                                     drift_commands(root),
                                 )
                             }

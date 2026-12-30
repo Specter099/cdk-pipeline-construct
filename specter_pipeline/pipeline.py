@@ -261,8 +261,11 @@ class StandardPipeline(Construct):
         source_backup: SourceBackup | None = None,
         name: str | None = None,
         shared_dead_letters: bool = True,
+        use_change_sets: bool = True,
     ) -> None:
         super().__init__(scope, construct_id)
+        if not isinstance(use_change_sets, bool):
+            raise TypeError(f"use_change_sets must be True or False, got {use_change_sets!r}")
         if not isinstance(arch, Arch):
             raise TypeError(f"arch must be an Arch (Arch.X86_64 or Arch.ARM64), got {arch!r}")
         if source_backup is not None and not isinstance(source_backup, SourceBackup):
@@ -523,7 +526,10 @@ class StandardPipeline(Construct):
             # CDK's own self-mutation deploys the commit's pipeline before any approval.
             # ApprovedSelfUpdate (below) replaces it.
             self_mutation=False,
-            use_change_sets=True,
+            # False: one CloudFormation action a stack instead of Prepare and Deploy. CodePipeline
+            # bills every action at least a minute, and nobody reads the prepared change set: the
+            # approval comes before it. A failed update rolls back the same way.
+            use_change_sets=use_change_sets,
         )
 
         # --- build once: the assembly gates inspect is the one deployed -----
@@ -581,7 +587,10 @@ class StandardPipeline(Construct):
                 input=source,
                 primary_output_directory=".",
                 commands=join(
-                    prelude(Runtime.TERRAFORM, node_version, terraform_version, ec2=True),
+                    prelude(
+                        Runtime.TERRAFORM, node_version, terraform_version,
+                        ec2=root.plan_ec2 is not None,
+                    ),
                     plan_commands(root),
                 ),
                 env={

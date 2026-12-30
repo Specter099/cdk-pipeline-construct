@@ -159,6 +159,8 @@ Lambda compute has no instance, so there is no EC2 user data. The per-repo hooks
 | Repo name longer than 23 characters | `StandardPipeline(name="short-name")`: AWS resource names (and the cost tag) use it; GitHub still sees the real repo |
 | Go on Lambda compute | `Gate(go=True)`, and on `Assembly`, `DeployStep`, `PostDeployStep` (see "Runtimes") |
 | Several small checks in one billed action | `Gate(group="quick-checks")` (below) |
+| One deploy action per stack instead of two | `StandardPipeline(use_change_sets=False)` (below) |
+| Keep the number of billed actions from creeping up | `assert_billed_actions(template, at_most=7)` in the contract test (below) |
 | A dead-letter queue and alarm of its own | `StandardPipeline(shared_dead_letters=False)` (see "Results on GitHub") |
 | x86 instead of the half-price ARM default | `StandardPipeline(arch=Arch.X86_64)` (below) |
 | Back up each run's code to S3 | `StandardPipeline(source_backup=SourceBackup(bucket="..."))` (below) |
@@ -199,12 +201,44 @@ activation. Then group Cost Explorer by tag `specter:pipeline`, or filter one pi
 |---|---|---|
 | ARM Lambda compute | on | Half the price of x86 per GB-second |
 | Small preset checks share one action | on with `python_cdk_gates()` | CodePipeline bills each action at least one minute ($0.002) |
+| One CloudFormation action per stack | off: `use_change_sets=False` | Saves a billed minute per stack per run. Off until it has run on one pipeline |
 | Lambda instead of EC2 | on | Billed per second, not per started minute. Use `ec2=` only for Docker or steps over 15 minutes |
 | Shared dead-letter alarm | on | Saves $0.10 a month per pipeline. The account needs the shared queue first (see "Results on GitHub") |
 | Cost alert | off: `monthly_budget_usd=5` | Emails the pipeline's topic when its cost climbs |
 
 A repo's pipeline also runs on every merge, so batch dependency updates (Dependabot `interval:
 monthly` with `groups`). Dependabot security updates ignore the interval and still open at once.
+
+### What a run pays for (`billed_actions`, `use_change_sets`)
+
+CodePipeline V2 charges $0.002 per action minute and rounds each action up, so the number of
+actions is the floor of a run's cost. Manual approvals are free. A pipeline from
+`python_cdk_gates(assembly=True)` with one stack pays for 8 actions: Source, Synth,
+Compare-pipeline, the access-analyzer, quick-checks and tests gates, and Prepare and Deploy of the
+stack (9 with `source_backup`). Two settings bring that to 6:
+
+* `python_cdk_gates(group_tests=True)` runs the tests in the quick-checks action (see below).
+* `StandardPipeline(use_change_sets=False)` deploys each stack with one CloudFormation action
+  (`CREATE_UPDATE`) where there were two (`<stack>.Prepare` makes a change set, `<stack>.Deploy`
+  executes it). The approval already comes before both, so nobody reads the prepared change set,
+  and a failed update rolls back as before. What you give up: after a failed run there is no
+  unexecuted change set left in the CloudFormation console to look at.
+
+A commit that changes the pipeline also pays for `Update-pipeline`, and then for a whole second
+run, because the changed pipeline restarts.
+
+Keep the number from growing by accident. In the repo's contract test:
+
+```python
+from specter_pipeline import testing as contract
+
+contract.assert_standard_contract(template, repo=..., gates=GATES, max_billed_actions=7)
+# or on its own; billed_actions(template) lists them as "Stage/Action"
+contract.assert_billed_actions(template, at_most=7)
+```
+
+A step added later then fails the test with the list of actions, until the number is raised on
+purpose.
 
 ### Several small gates in one action (`Gate(group=...)`)
 
@@ -514,7 +548,11 @@ Deploy: Approve -> Deploy-main (EC2: terraform apply tfplan) -> post-deploy step
   this execution made and the approver was shown, even if the artifact object were rewritten in
   between. With `require_approval=False` the hash check still runs.
 * Plan and apply run on EC2 (`plan_ec2`, `apply_ec2`; defaults are small with 60 and 120 minutes),
-  so a long apply is not killed half-way.
+  so a long apply is not killed half-way. `plan_ec2=None` runs the root's Plan and drift check on
+  Lambda compute, billed by the second. Use it only when the plan always ends well inside 15
+  minutes: Lambda kills it there, and a killed plan leaves its state lock behind (clear it with
+  `terraform force-unlock`). It stays on x86 whatever `arch` is, so the plan is made on the same
+  platform that applies it. The apply always stays on EC2.
 * `TerraformRoot.env` and `secrets` may not set variables that redirect Terraform, the AWS SDK or
   CodeBuild: `TF_CLI_ARGS*`, `TF_WORKSPACE`, `TF_DATA_DIR`, `TF_CLI_CONFIG_FILE` and similar,
   `TF_LOG*` (debug logs can print secrets), `AWS_*` other than the retry settings
@@ -988,8 +1026,8 @@ hour. `PipelineToolsRole` is the same thing as a construct, for a stack of your 
 `CommitStatusReporter`. Every PR gets four commit statuses, `specter/<check>` (with the GitHub
 App set up) and CodeBuild's own:
 * `lint`: ruff over the whole repo;
-* `tests`: pytest, on Python+Node because the tests import `aws_cdk`, on EC2 (30 minutes): the
-  suite synthesizes hundreds of pipelines and would come close to Lambda's 15-minute limit;
+* `tests`: pytest, on Python+Node because the tests import `aws_cdk`, on 10 GB Lambda compute:
+  the suite is about five minutes of CPU, spread over one worker per vCPU, against a limit of 15;
 * `dependency-audit`: pinned pip-audit, after upgrading the venv's own pip;
 * `ec2-smoke`: on EC2, the live check that the Amazon Linux 2023 standard 6.0 image gives Python
   3.12 (selected through pyenv) and the pinned Node 22.
@@ -1038,11 +1076,17 @@ them until that pin moves. Releases make moving it routine:
    `.github/workflows/release.yml` tags the merge commit `v<version>` and publishes a GitHub
    release with generated notes. A merge that keeps the version releases nothing.
 2. **Pick it up.** The updater (`updater/`, stack `PipelinePinUpdater`, one per account) runs in
-   CodeBuild every Monday. For every repo that a pipeline in the account builds from, if the pin is
+   CodeBuild every day and sends releases on the 1st and the 15th (and the two days after each, in
+   case a run fails), so several releases reach a repo as one PR: each PR costs the repo its checks,
+   a pipeline run and an approval. A release with `[urgent]` in its title or notes goes out the
+   same day; a PR title carrying `[urgent]` is enough, because the generated notes quote it. For
+   every repo that a pipeline in the account builds from, if the pin is
    older than the latest release it opens a PR that moves `requirements-pipeline.txt` to the
    release's commit SHA with the tag in a comment (`...git@<sha>  # v0.6.0`), and closes its own PRs
    for earlier releases. The PR runs the repo's checks like any other; closing it skips that
-   release. Nothing needs setting up in the repo.
+   release. Nothing needs setting up in the repo. A release that changes nothing under
+   `specter_pipeline/` since a repo's pin (and in `pyproject.toml` only the version) opens no PR
+   there: it cannot change that repo's pipeline.
 
 Deploy the updater once, and again after a change to `updater/`:
 
@@ -1050,12 +1094,15 @@ Deploy the updater once, and again after a change to `updater/`:
 cdk -a "python3 updater/app.py" deploy -c connection_arn=<the SpecterGitHubConnection ARN> -c notification_emails=<address>
 ```
 
-A run that could not update some repo fails and is emailed to `notification_emails`. To run it now
-(add `--environment-variables-override name=DRY_RUN,value=true` to only list what it would do):
+A run that could not update some repo fails and is emailed to `notification_emails`. To send the
+latest release now, whatever the day (use `name=DRY_RUN,value=true` instead to only list what it
+would do):
 
 ```bash
-aws codebuild start-build --project-name specter-pipeline-updater
+aws codebuild start-build --project-name specter-pipeline-updater --environment-variables-override name=ROLLOUT_DAYS,value=any
 ```
+
+`PipelinePinUpdaterStack(rollout_days=[...])` changes the days, and `schedule=` the daily time.
 
 It writes to GitHub with the shared connection's own token, which CodeBuild gives a build through
 `git-credential-helper`. See `updater/stack.py` for what that token reaches and why the build never

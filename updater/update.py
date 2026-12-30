@@ -12,12 +12,22 @@ it. Running again is safe: whatever a run that stopped halfway left behind is co
 request that a person closed is not opened again. When a newer release has its pull request, the
 updater's own older ones are closed.
 
+A release that changes no pipeline code since a repo's pin (only the console, the updater, tests
+or documents, say) opens nothing there: the repo's checks, its run and its approval would be paid
+for and change nothing.
+
+With ``ROLLOUT_DAYS`` set (days of the month, such as ``1,2,3,15,16,17``), releases go out only on
+those days, so several releases reach the repos as one pull request. A release with ``[urgent]``
+in its title or notes goes out on any day: a pull request title carrying it is enough, because the
+generated notes quote it.
+
 One repo's failure does not stop the others, but the run then ends with an error.
 """
 
 from __future__ import annotations
 
 import base64
+import datetime
 import json
 import os
 import re
@@ -31,6 +41,12 @@ API = "https://api.github.com"
 FILE = "requirements-pipeline.txt"
 BRANCH_PREFIX = "specter-pipeline/"
 SHA = re.compile(r"[0-9a-f]{40}")
+#: The library every pipeline is built from. A release that touches nothing here cannot change one.
+LIBRARY = "specter_pipeline/"
+PROJECT_FILE = "pyproject.toml"
+URGENT = "[urgent]"
+#: GitHub lists at most this many changed files in a comparison; at the limit, assume more.
+COMPARE_FILE_LIMIT = 300
 
 
 class GitHub:
@@ -112,6 +128,50 @@ def latest_release(gh: GitHub, construct: str) -> tuple[str, str] | None:
     return tag, sha
 
 
+def changes_pipelines(compared: dict) -> bool:
+    """Whether a comparison of two construct commits can change what a pipeline is.
+
+    True unless it certainly cannot: every changed file is listed, none is in the library, and
+    pyproject.toml changed at most its ``version`` line (its dependencies decide what a repo
+    installs)."""
+    files = compared.get("files")
+    if files is None or len(files) >= COMPARE_FILE_LIMIT:
+        return True
+    for changed in files:
+        names = {changed.get("filename", ""), changed.get("previous_filename", "")}
+        if any(name.startswith(LIBRARY) for name in names):
+            return True
+        if PROJECT_FILE in names:
+            patch = changed.get("patch")
+            if not patch or len(names - {""}) > 1:
+                return True
+            edits = [
+                line for line in patch.splitlines()
+                if line[:1] in "+-" and not line.startswith(("+++", "---"))
+            ]
+            if not all(re.fullmatch(r'[+-]version = "[0-9]+\.[0-9]+\.[0-9]+"', line) for line in edits):
+                return True
+    return False
+
+
+def rollout_days(text: str) -> frozenset[int]:
+    """``ROLLOUT_DAYS`` as days of the month; empty or ``any`` means every day."""
+    if text.strip().lower() == "any":
+        return frozenset()
+    if not re.fullmatch(r"[0-9, ]*", text):
+        raise SystemExit(f"ROLLOUT_DAYS must be days of the month, got {text!r}")
+    days = frozenset(int(part) for part in text.replace(" ", "").split(",") if part)
+    if any(not 1 <= day <= 31 for day in days):
+        raise SystemExit(f"ROLLOUT_DAYS must be days of the month, got {text!r}")
+    return days
+
+
+def is_urgent(gh: GitHub, construct: str, tag: str) -> bool:
+    """Whether the release says it should not wait for a rollout day."""
+    release = gh("GET", f"repos/{construct}/releases/tags/{urllib.parse.quote(tag, safe='')}") or {}
+    return URGENT in f"{release.get('name') or ''}\n{release.get('body') or ''}".lower()
+
+
 def read_pin(gh: GitHub, repo: str, ref: str, construct: str) -> tuple[str, str, str] | None:
     """(pinned commit, file text, file blob sha) at ``ref``; None without the file."""
     found = gh("GET", f"repos/{repo}/contents/{FILE}?ref={urllib.parse.quote(ref, safe='')}")
@@ -164,6 +224,8 @@ def update(gh: GitHub, repo: str, construct: str, tag: str, sha: str, *, dry_run
     compared = gh("GET", f"repos/{construct}/compare/{pinned}...{sha}")
     if compared is not None and compared["status"] == "behind":
         return f"pinned ahead of {tag}, left alone"
+    if compared is not None and not changes_pipelines(compared):
+        return f"{tag} changes no pipeline code since the pin, left alone"
 
     branch = f"{BRANCH_PREFIX}{tag}"
     owner = repo.partition("/")[0]
@@ -218,6 +280,14 @@ def main() -> int:
         print(f"{construct} has no release yet; nothing to do")
         return 0
     tag, sha = release
+    days = rollout_days(os.environ.get("ROLLOUT_DAYS", ""))
+    today = datetime.datetime.now(datetime.UTC).day
+    if days and today not in days and not dry_run and not is_urgent(gh, construct, tag):
+        print(
+            f"latest release {tag} waits for a rollout day ({', '.join(map(str, sorted(days)))} of "
+            f"the month, UTC). Put {URGENT} in the release's title or notes to send it today."
+        )
+        return 0
     repos = pipeline_repos(construct.partition("/")[0])
     print(f"latest release {tag} ({sha}); {len(repos)} pipeline repos")
     if not repos:

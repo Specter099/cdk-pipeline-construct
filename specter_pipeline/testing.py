@@ -204,6 +204,33 @@ def projects(template: Template) -> dict:
     return _find_resources(template, "AWS::CodeBuild::Project")
 
 
+def billed_actions(template: Template, *, pipeline_update: bool = False) -> list[str]:
+    """``Stage/Action`` of every action an ordinary run pays for.
+
+    CodePipeline V2 bills each action by the started minute, so a five-second action costs as much
+    as a 59-second one, and the number of actions is the floor of what a run costs. Manual
+    approvals are free and left out. The ``UpdatePipeline`` stage is skipped unless the commit
+    changes the pipeline, so its action counts only with ``pipeline_update=True``."""
+    return [
+        f"{stage['Name']}/{action['Name']}"
+        for stage in pipeline(template)["Stages"]
+        if pipeline_update or stage["Name"] != UPDATE_STAGE
+        for action in stage["Actions"]
+        if action["ActionTypeId"]["Category"] != "Approval"
+    ]
+
+
+def assert_billed_actions(template: Template, at_most: int, *, pipeline_update: bool = False) -> None:
+    """An ordinary run pays for ``at_most`` actions or fewer (see ``billed_actions``). Put the
+    repo's current number in its contract test, so a step added later has to be a decision."""
+    found = billed_actions(template, pipeline_update=pipeline_update)
+    assert len(found) <= at_most, (
+        f"a run pays for {len(found)} actions, more than the {at_most} allowed. CodePipeline bills "
+        "each one at least a minute: give a small check a Gate(group=...) so it shares an action, "
+        f"or raise the allowance on purpose. They are: {', '.join(found)}"
+    )
+
+
 def _read_buildspec(props: dict) -> dict | None:
     """A project's inline buildspec as a dict, or None if it has none we can read. A buildspec
     holding CDK tokens is an Fn::Join; its non-literal parts read as TOKEN."""
@@ -341,6 +368,13 @@ def _assert_ec2_toolchain(
     rest = cmds[max(len(p) for p in matches):]
     stray = [c for c in rest if any(m in c for m in _TOOLCHAIN_MARKERS)]
     assert not stray, f"{step} on EC2 sets up a toolchain outside the pinned prelude: {stray}"
+
+
+def _assert_x86_lambda(step: str, env: dict) -> None:
+    """On x86 Lambda compute: a Terraform plan is made on the platform it is applied on."""
+    assert env["Type"] == "LINUX_LAMBDA_CONTAINER", (
+        f"{step} is declared Lambda (plan_ec2=None) but is on {env['Type']}, not x86 Lambda"
+    )
 
 
 def assert_lambda_compute(
@@ -1300,7 +1334,7 @@ def assert_applies_plan(
 ) -> None:
     """Plan once, check that plan, apply exactly that plan.
 
-    ``Plan-<name>`` (EC2) produces the plan artifact. ``Gate-tf-plan-check-<name>`` and the
+    ``Plan-<name>`` (EC2, or Lambda with ``plan_ec2=None``) produces the plan artifact. ``Gate-tf-plan-check-<name>`` and the
     construct-only ``Deploy-<name>`` read that artifact and nothing else, after the plan. Plan,
     plan check and deploy run exactly the construct's command lists; Plan and Deploy see only the
     root's env plus the state bucket. Only the deploy role may write or delete the state; the plan
@@ -1366,11 +1400,14 @@ def assert_applies_plan(
     reads = [i["Name"] for i in deploys[deploy_name].get("InputArtifacts", [])]
     assert reads == [artifact], f"{deploy_name} reads {reads}: it must read the plan artifact only"
 
-    for step in (plan_name, deploy_name):
+    for step, on_ec2 in ((plan_name, root.plan_ec2 is not None), (deploy_name, True)):
         env = _project_of(template, step)["Environment"]
-        assert env["Type"] == "LINUX_CONTAINER" and env["Image"] == EC2_IMAGE.image_id, (
-            f"{step} is not on EC2: Terraform must not be killed by Lambda's 15-minute limit"
-        )
+        if on_ec2:
+            assert env["Type"] == "LINUX_CONTAINER" and env["Image"] == EC2_IMAGE.image_id, (
+                f"{step} is not on EC2: Terraform must not be killed by Lambda's 15-minute limit"
+            )
+        else:
+            _assert_x86_lambda(step, env)
 
     # Exact command lists: nothing added, removed or reordered.
     def exact(step: str, bodies: list[list[str]], artifacts: dict | None = None,
@@ -1389,9 +1426,9 @@ def assert_applies_plan(
             f"{step} runs more or other than the construct's commands"
         )
 
-    tf_preludes = [
-        [*python_prelude(ec2=True), *terraform_prelude(v)] for v in TERRAFORM_LINUX_SHA256
-    ]
+    def tf_preludes(on_ec2: bool) -> list[list[str]]:
+        return [[*python_prelude(ec2=on_ec2), *terraform_prelude(v)] for v in TERRAFORM_LINUX_SHA256]
+
     # The plan's output is the whole checkout (relative module paths) plus the saved plan.
     # Plan exports exactly the plan's hash, and its summary when someone approves it (CDK
     # exports only what a later action reads), besides the root's secrets.
@@ -1402,9 +1439,9 @@ def assert_applies_plan(
         f"{plan_name} exports {exported}, not exactly the plan's hash and summary"
     )
     plan_env = {**plan_extra.get("env", {}), "exported-variables": exported}
-    exact(plan_name, [[*p, *plan_commands(root)] for p in tf_preludes],
+    exact(plan_name, [[*p, *plan_commands(root)] for p in tf_preludes(root.plan_ec2 is not None)],
           artifacts={"base-directory": ".", "files": "**/*"}, extra={**plan_extra, "env": plan_env})
-    exact(deploy_name, [[*p, *apply_commands(root)] for p in tf_preludes], extra=secrets_buildspec(root))
+    exact(deploy_name, [[*p, *apply_commands(root)] for p in tf_preludes(True)], extra=secrets_buildspec(root))
     exact(check_name, [[*python_prelude(), *pip_install(TF_CHECKOV),
                         *plan_check_commands(root, root.path)]])
 
@@ -1695,15 +1732,18 @@ def assert_drift_checks(
             if r["Properties"].get("Name") == props.get("Name")
         )
         env = props["Environment"]
-        assert env["Type"] == "LINUX_CONTAINER" and env["Image"] == EC2_IMAGE.image_id, (
-            f"drift check {root.name} is not on EC2"
-        )
+        if root.plan_ec2 is None:
+            _assert_x86_lambda(f"drift check {root.name}", env)
+        else:
+            assert env["Type"] == "LINUX_CONTAINER" and env["Image"] == EC2_IMAGE.image_id, (
+                f"drift check {root.name} is not on EC2"
+            )
         assert props.get("Triggers", {}).get("Webhook") in (None, False) and not props.get(
             "Triggers", {}
         ).get("FilterGroups"), f"drift check {root.name} has a webhook"
         cmds = _buildspec_commands(props)
         expected = [
-            [*python_prelude(ec2=True), *terraform_prelude(v), *drift_commands(root)]
+            [*python_prelude(ec2=root.plan_ec2 is not None), *terraform_prelude(v), *drift_commands(root)]
             for v in TERRAFORM_LINUX_SHA256
         ]
         assert cmds in expected, f"drift check {root.name} runs more or other than the drift commands"
@@ -2275,8 +2315,12 @@ def assert_standard_contract(
     brief_model: str = DEFAULT_BRIEF_MODEL,
     source_backup: SourceBackup | None = None,
     name: str | None = None,
+    max_billed_actions: int | None = None,
 ) -> None:
     """Every invariant a StandardPipeline must satisfy. Repo-specific checks go alongside.
+
+    ``max_billed_actions``: when given, an ordinary run may pay for at most that many actions
+    (``assert_billed_actions``).
 
     ``source_backup`` as given to the pipeline: with it the Build stage must back up the source
     (``assert_source_backup``), and without it the Build stage must not.
@@ -2360,9 +2404,12 @@ def assert_standard_contract(
                 go_steps.add(f"Deploy-{deploy_step.name}")
     for root in _roots(terraform):
         if drift:
-            expected_ec2.add(f"{projects_named}-drift-{root.name}")
+            if root.plan_ec2 is not None:
+                expected_ec2.add(f"{projects_named}-drift-{root.name}")
             runtimes[f"{projects_named}-drift-{root.name}"] = Runtime.TERRAFORM
-        expected_ec2 |= {f"Plan-{root.name}", f"Deploy-{root.name}"}
+        expected_ec2.add(f"Deploy-{root.name}")
+        if root.plan_ec2 is not None:
+            expected_ec2.add(f"Plan-{root.name}")
         runtimes[f"Plan-{root.name}"] = Runtime.TERRAFORM
         runtimes[f"Deploy-{root.name}"] = Runtime.TERRAFORM
         if approval_brief:
@@ -2410,6 +2457,8 @@ def assert_standard_contract(
     assert_artifact_bucket(template, name)
     assert_source(template, repo, base_branch)
     assert_source_backup(template, repo, source_backup, name)
+    if max_billed_actions is not None:
+        assert_billed_actions(template, max_billed_actions)
     if pull_request_checks:
         assert_pr_checks(template, gates, name, base_branch)
         assert_pr_roles_least_privilege(template, name, gates)
@@ -2450,6 +2499,7 @@ __all__ = [
     "assert_applies_plan",
     "assert_approval_brief",
     "assert_artifact_bucket",
+    "assert_billed_actions",
     "assert_builds_once",
     "assert_ci_env_on_repo_command_projects",
     "assert_commit_statuses",
@@ -2473,6 +2523,7 @@ __all__ = [
     "assert_standard_contract",
     "assert_state_bucket",
     "assert_terraform_order",
+    "billed_actions",
     "pipeline",
     "pr_projects",
     "projects",

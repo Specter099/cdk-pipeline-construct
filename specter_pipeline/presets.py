@@ -134,6 +134,7 @@ def python_cdk_gates(
     assembly: bool = False,
     assembly_dir: str = "cdk.out",
     group: str | None = "quick-checks",
+    access_analyzer_on_pull_requests: bool = False,
 ) -> list[Gate]:
     """The shared review checks as pipeline gates.
 
@@ -149,8 +150,12 @@ def python_cdk_gates(
     ``env`` is added to the steps that run CDK or the tests (for example
     ``JSII_SILENCE_WARNING_UNTESTED_NODE_VERSION``). The Access Analyzer gate has its own IAM
     (``access-analyzer:CheckNoPublicAccess``, which supports no resource-level scoping) and
-    therefore does not run on pull requests.
+    therefore does not run on pull requests, unless ``access_analyzer_on_pull_requests=True``. Then
+    a resource that would be public fails the pull request instead of the pipeline after the merge,
+    and the PR check's role holds that one action, which reads and changes nothing in the account.
     """
+    if access_analyzer_on_pull_requests and not access_analyzer:
+        raise ValueError("access_analyzer_on_pull_requests needs access_analyzer=True")
     extra = dict(env or {})
     runtime_deps = f"pip install -r {runtime_requirements}"
     dev_deps = f"pip install -r {dev_requirements}"
@@ -231,6 +236,7 @@ def python_cdk_gates(
                 install=[analyzer_tools] if assembly else [runtime_deps, *cdk_install, analyzer_tools],
                 env=extra,
                 uses_assembly=assembly,
+                pull_request=True if access_analyzer_on_pull_requests else None,
                 policy_statements=[
                     # Resource "*" is required, not lazy: the AWS Service Authorization Reference lists
                     # CheckNoPublicAccess (Read) with no resource types and no condition keys. It is a

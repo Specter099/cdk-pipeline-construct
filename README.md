@@ -367,8 +367,11 @@ GATES = python_cdk_gates(env={"JSII_SILENCE_WARNING_UNTESTED_NODE_VERSION": "1"}
 * The Access Analyzer gate fetches the shared script at a pinned commit and verifies a committed
   SHA-256 before running it. It has its own IAM (`access-analyzer:CheckNoPublicAccess`; the AWS
   reference lists no resource types, so `*` is required) and therefore **does not run on pull
-  requests**: that path executes the PR head's code. `Gate(policy_statements=...)` followed by
-  `pull_request=True` is refused.
+  requests** by default: that path executes the PR head's code. With
+  `python_cdk_gates(access_analyzer_on_pull_requests=True)` it does, so a resource that would be
+  public fails the pull request, not the pipeline after the merge. The PR check's role then holds
+  that one action, which judges the policy text it is sent and reads nothing in the account.
+  `pull_request=True` on a gate with any other permission is refused (`gate.PR_SAFE_ACTIONS`).
 * Not reproduced: CDK Nag (informational in the shared workflow), the PR diff comment (needs a
   GitHub write token; PR checks report a commit status per gate instead), CI log shipping
   (CodeBuild already writes every build to CloudWatch Logs).

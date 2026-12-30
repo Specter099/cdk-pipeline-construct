@@ -28,6 +28,21 @@ from .runtimes import NODE_HOME, Runtime
 #: the ambient interpreter instead of building their own .venv.
 BASE_ENV = {"CI": "true"}
 
+#: Permissions a gate may take onto pull requests, where the PR head's code can use them. Only calls
+#: that read and change nothing in the account belong here. CheckNoPublicAccess judges the policy
+#: text it is sent: the worst a pull request can do with it is spend a fraction of a cent per call.
+PR_SAFE_ACTIONS = frozenset({"access-analyzer:CheckNoPublicAccess"})
+
+
+def pr_safe(statement: iam.PolicyStatement) -> bool:
+    """Whether the statement only allows actions in ``PR_SAFE_ACTIONS``."""
+    return (
+        statement.effect is iam.Effect.ALLOW
+        and bool(statement.actions)
+        and not statement.not_actions
+        and set(statement.actions) <= PR_SAFE_ACTIONS
+    )
+
 
 def validate_name(kind: str, name: str) -> None:
     """Step names become CodePipeline action and CodeBuild project names."""
@@ -90,8 +105,9 @@ class Gate(_Step):
 
     ``policy_statements`` grant the step's role extra AWS permissions (for example an
     analyzer API). The PR-check path runs the code of the PR head, so a gate that has its
-    own AWS permissions is NOT run there unless you say so, and saying so is refused:
-    ``pull_request`` defaults to "yes if the gate has no policy statements".
+    own AWS permissions is NOT run there: ``pull_request`` defaults to "yes if the gate has no
+    policy statements". ``pull_request=True`` is refused for a gate with permissions, unless they
+    are all in ``PR_SAFE_ACTIONS``; the PR check's role then gets them too.
 
     ``uses_assembly`` mounts the cloud assembly the pipeline deploys (``cdk.out``) into the
     gate's working directory, so the gate inspects the exact templates that ship instead of
@@ -135,10 +151,10 @@ class Gate(_Step):
                 f"gate {self.name!r}: approval_summary_file must be a relative path below the "
                 f"source, got {self.approval_summary_file!r}"
             )
-        if self.pull_request and self.policy_statements:
+        if self.pull_request and not all(pr_safe(s) for s in self.policy_statements):
             raise ValueError(
                 f"gate {self.name!r} has its own IAM permissions and cannot run on pull requests: "
-                "that path executes the PR head's code"
+                f"that path executes the PR head's code (allowed there: {sorted(PR_SAFE_ACTIONS)})"
             )
         if self.group is not None:
             validate_name("gate group", self.group)

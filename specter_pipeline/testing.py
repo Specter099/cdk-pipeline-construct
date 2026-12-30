@@ -48,6 +48,7 @@ from .brief import (
 from .compute import EC2_ARM_IMAGE, EC2_IMAGE, project_prefix
 from .drift import drift_commands
 from .gate import (
+    PR_SAFE_ACTIONS,
     SNAPSHOT_DIR,
     Assembly,
     DeployStep,
@@ -2099,16 +2100,37 @@ def assert_pr_checks(
         )
 
 
-def assert_pr_roles_least_privilege(template: Template, name_prefix: str) -> None:
+def assert_pr_roles_least_privilege(
+    template: Template, name_prefix: str, gates: Sequence[Gate] = ()
+) -> None:
     """PR-check projects run PR-head code: logs, the connection token and report permissions only.
+
+    With ``gates``, the check of a gate that takes its own permissions to pull requests may also
+    hold exactly the actions in ``PR_SAFE_ACTIONS`` that the gate declares; no other check may.
 
     Exact actions, no wildcard resources, no managed or inline policies on the role, and at least
     one PR-check role must exist (a wrong prefix would otherwise pass vacuously)."""
     found = pr_projects(template, name_prefix)
     assert found, f"no PR-check projects with prefix {name_prefix!r}"
     roles = {res["Properties"]["ServiceRole"]["Fn::GetAtt"][0] for res in found.values()}
+    declared = {
+        f"{project_prefix(name_prefix)}-pr-{g.name}": {
+            a for s in g.policy_statements for a in s.actions
+        }
+        & PR_SAFE_ACTIONS
+        for g in gates
+        if g.runs_on_pull_requests
+    }
+    safe: dict[str, set[str]] = {}
+    for res in found.values():
+        role = res["Properties"]["ServiceRole"]["Fn::GetAtt"][0]
+        actions = declared.get(res["Properties"]["Name"], set())
+        # a role two checks share holds only what both declare
+        safe[role] = safe.get(role, actions) & actions
     for rid, stmt in _role_policy_statements(template, roles):
         assert stmt.get("Effect", "Allow") == "Allow", f"{rid}: unexpected effect {stmt}"
+        if set(_as_list(stmt["Action"])) <= safe.get(rid, set()):
+            continue  # these take no resource, so "*" is the only one they accept
         for action in _as_list(stmt["Action"]):
             assert action in _PR_ROLE_ALLOWED_ACTIONS, f"PR-check role has {action}"
         for resource in _as_list(stmt["Resource"]):
@@ -2389,7 +2411,7 @@ def assert_standard_contract(
     assert_source_backup(template, repo, source_backup, name)
     if pull_request_checks:
         assert_pr_checks(template, gates, name, base_branch)
-        assert_pr_roles_least_privilege(template, name)
+        assert_pr_roles_least_privilege(template, name, gates)
     else:
         assert not pr_projects(template, name), (
             "PR-check projects exist but pull_request_checks is off"

@@ -103,6 +103,7 @@ from .runtimes import (
     Runtime,
     cdk_cli_install,
     join,
+    pip_install,
     prelude,
 )
 from .self_update import ApprovedSelfUpdate
@@ -605,7 +606,7 @@ class StandardPipeline(Construct):
                     input=plans[root.name],
                     commands=join(
                         prelude(Runtime.PYTHON, node_version, arch=arch),
-                        [f"pip install {TF_CHECKOV}"],
+                        pip_install(TF_CHECKOV),
                         plan_check_commands(root, root.path),
                     ),
                     env={

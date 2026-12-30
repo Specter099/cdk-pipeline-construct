@@ -14,6 +14,7 @@ from specter_pipeline.presets import CHECKOV, terraform_gates
 from specter_pipeline.runtimes import (
     DEFAULT_TERRAFORM_VERSION,
     TERRAFORM_LINUX_SHA256,
+    pip_install,
     prelude,
     python_prelude,
     terraform_prelude,
@@ -95,7 +96,7 @@ def test_the_default_gates():
     ]
     ckv = " ".join(gates["tf-checkov"].commands)
     assert "--skip-download" in ckv and "--hard-fail-on 'CKV*'" in ckv
-    assert gates["tf-checkov"].install == [f"pip install {CHECKOV}"] and "==" in CHECKOV
+    assert gates["tf-checkov"].install == pip_install(CHECKOV) and "==" in CHECKOV
 
 
 def test_no_gate_has_aws_access_and_all_run_on_pull_requests():
@@ -410,7 +411,7 @@ def test_gates_and_pr_checks_get_a_non_default_terraform_version(monkeypatch):
     monkeypatch.setitem(TERRAFORM_LINUX_SHA256, "9.9.9", {"amd64": "9" * 64, "arm64": "8" * 64})
     t = tf_build(terraform_gates(), terraform_version="9.9.9")
     want = f'echo "{"8" * 64}  /tmp/terraform.zip" | sha256sum -c -'
-    for gate in ("tf-fmt", "tf-validate"):  # tf-checkov is Python only: it installs no Terraform
+    for gate in ("tf-static",):  # tf-checkov is Python only: it installs no Terraform
         assert want in c.step_commands(t, f"Gate-{gate}"), gate
     prs = {r["Properties"]["Name"]: r for r in c.pr_projects(t, "demo").values()}
     for name in ("demo-pr-tf-fmt", "demo-pr-tf-validate"):

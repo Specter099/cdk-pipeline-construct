@@ -51,7 +51,7 @@ from collections.abc import Mapping, Sequence
 from aws_cdk import aws_iam as iam
 
 from .gate import Assembly, Gate
-from .runtimes import DEFAULT_CDK_CLI_VERSION, Runtime, cdk_cli_install
+from .runtimes import DEFAULT_CDK_CLI_VERSION, Runtime, cdk_cli_install, pip_install
 
 # Versions the shared workflow pins.
 BANDIT = "bandit==1.9.4"
@@ -134,6 +134,7 @@ def python_cdk_gates(
     assembly: bool = False,
     assembly_dir: str = "cdk.out",
     group: str | None = "quick-checks",
+    group_tests: bool = False,
     access_analyzer_on_pull_requests: bool = False,
 ) -> list[Gate]:
     """The shared review checks as pipeline gates.
@@ -145,7 +146,8 @@ def python_cdk_gates(
 
     ``group``: lint, sast, dependency-audit and, with ``assembly=True``, cdk-synth take seconds
     each, so in the pipeline they share one action (see ``Gate.group``). None keeps them apart.
-    Pull requests always run them apart.
+    Pull requests always run them apart. ``group_tests=True`` puts ``tests`` in that action too,
+    which saves a billed minute when the suite takes well under one.
 
     ``env`` is added to the steps that run CDK or the tests (for example
     ``JSII_SILENCE_WARNING_UNTESTED_NODE_VERSION``). The Access Analyzer gate has its own IAM
@@ -157,8 +159,8 @@ def python_cdk_gates(
     if access_analyzer_on_pull_requests and not access_analyzer:
         raise ValueError("access_analyzer_on_pull_requests needs access_analyzer=True")
     extra = dict(env or {})
-    runtime_deps = f"pip install -r {runtime_requirements}"
-    dev_deps = f"pip install -r {dev_requirements}"
+    runtime_deps = pip_install(f"-r {runtime_requirements}")
+    all_deps = pip_install(f"-r {runtime_requirements}", f"-r {dev_requirements}")
     cdk_install = cdk_cli_install(cdk_cli_version)
 
     gates = [
@@ -180,16 +182,19 @@ def python_cdk_gates(
         ),
     ]
     if tests:
-        gates.append(
+        # First of the group when it is in it: the venv the tests see is then the one they get alone.
+        gates.insert(
+            0 if group_tests else len(gates),
             Gate(
                 "tests",
                 # pytest exits 5 when nothing is collected; the shared workflow treats that as a skip.
                 ["pytest tests/ -v || test $? -eq 5"],
                 # The tests import aws_cdk, which runs a Node process (the Python image has none).
                 Runtime.PYTHON_NODE,
-                install=[runtime_deps, dev_deps],
+                install=all_deps,
                 env=extra,
                 memory_gb=test_memory_gb,
+                group=group if group_tests else None,
             )
         )
     gates.append(
@@ -221,7 +226,7 @@ def python_cdk_gates(
                 "cdk-synth",
                 ["cdk synth"],
                 Runtime.PYTHON_NODE,
-                install=[runtime_deps, *cdk_install],
+                install=[*runtime_deps, *cdk_install],
                 env=extra,
             )
         )
@@ -233,7 +238,7 @@ def python_cdk_gates(
                 access_analyzer_commands(aws_region, synth=not assembly, template_dir=assembly_dir),
                 # Reading templates needs only Python; synthesizing them needs Node and the app.
                 Runtime.PYTHON if assembly else Runtime.PYTHON_NODE,
-                install=[analyzer_tools] if assembly else [runtime_deps, *cdk_install, analyzer_tools],
+                install=[analyzer_tools] if assembly else [*runtime_deps, *cdk_install, analyzer_tools],
                 env=extra,
                 uses_assembly=assembly,
                 pull_request=True if access_analyzer_on_pull_requests else None,
@@ -260,7 +265,7 @@ def python_cdk_assembly(
     """The assembly step for a Python CDK app: install its requirements, ``cdk synth``. Pass
     the same ``output_dir`` as ``python_cdk_gates(assembly_dir=...)``."""
     return Assembly(
-        install=[f"pip install -r {runtime_requirements}"],
+        install=pip_install(f"-r {runtime_requirements}"),
         commands=["cdk synth"] if output_dir == "cdk.out" else [f"cdk synth -o {shlex.quote(output_dir)}"],
         env=dict(env or {}),
         memory_gb=memory_gb,
@@ -401,8 +406,12 @@ def terraform_gates(
     checkov: bool = True,
     tflint: tuple[str, str] | None = None,
     env: Mapping[str, str] | None = None,
+    group: str | None = "tf-static",
 ) -> list[Gate]:
     """Static checks for Terraform root modules: format, validate, Checkov, optional TFLint.
+
+    ``group``: format and validate take seconds each, so in the pipeline they share one action (see
+    ``Gate.group``). None keeps them apart. Pull requests always run them apart.
 
     They hold no AWS permissions beyond what every PR check has (its own logs, and the GitHub
     connection token for the checkout) and never read state, so all of them run on pull requests.
@@ -427,12 +436,14 @@ def terraform_gates(
             [f"terraform -chdir={d} fmt -check -recursive -diff" for _, d in pairs],
             Runtime.TERRAFORM,
             env=extra,
+            group=group,
         ),
         Gate(
             "tf-validate",
             [cmd for raw, d in pairs for cmd in _validate_commands(raw, d)],
             Runtime.TERRAFORM,
             env=extra,
+            group=group,
         ),
     ]
     if checkov:
@@ -441,7 +452,7 @@ def terraform_gates(
                 "tf-checkov",
                 [cmd for raw, d in pairs for cmd in checkov_commands(raw, d)],
                 Runtime.PYTHON,
-                install=[f"pip install {CHECKOV}"],
+                install=pip_install(CHECKOV),
                 env=extra,
             )
         )

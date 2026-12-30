@@ -1,6 +1,7 @@
 // Runs the console's real page script against a small stand-in for the browser, and prints what the
 // approval card shows. Used by test_console_page.py: `node console_page.mjs <web dir>`, with
-// {view, config, open, steps, type} as JSON on stdin.
+// {view, config, open, steps, type} as JSON on stdin. For several pipelines: {frames, replies, script}
+// (see test_console_batch.py).
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -26,6 +27,9 @@ class Element {
 const input = JSON.parse(readFileSync(0, "utf8"));
 const byId = {};
 const posts = [];
+const frames = input.frames || [[input.view]]; // what the overview answers: the next one after each {poll}
+let frame = 0;
+let left = false; // the page went to the sign-in page
 const stored = { pkce: JSON.stringify({ verifier: "v", state: "s", hash: "" }) }; // back from the sign-in page
 let poll; // the page's next refresh
 Object.assign(globalThis, {
@@ -33,7 +37,7 @@ Object.assign(globalThis, {
     hidden: false, body: new Element("body"), createElement: (tag) => new Element(tag),
     getElementById: (id) => (byId[id] ||= new Element("div")), addEventListener() {},
   },
-  location: { origin: "https://console.test", search: "?code=c&state=s", hash: "" },
+  location: { origin: "https://console.test", search: "?code=c&state=s", hash: "", assign() { left = true; } },
   history: { replaceState() {} },
   sessionStorage: { getItem: (k) => stored[k] ?? null, setItem: (k, v) => (stored[k] = v), removeItem: (k) => delete stored[k] },
   localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
@@ -45,9 +49,11 @@ Object.assign(globalThis, {
     if (url.endsWith("/oauth2/token")) return reply({ access_token: "t", expires_in: 900, refresh_token: "r" });
     if (url === "/api/approve") {
       posts.push(JSON.parse(options.body));
+      const refused = ((input.replies || {})[posts.at(-1).pipeline] || []).shift();
+      if (refused) return { ok: false, status: refused.status, json: async () => refused };
       return reply({ decision: posts.at(-1).decision });
     }
-    return reply({ asOf: "2026-12-03T15:00:00+00:00", pipelines: [input.view] });
+    return reply({ asOf: "2026-12-03T15:00:00+00:00", pipelines: frames[Math.min(frame, frames.length - 1)] });
   },
 });
 
@@ -89,6 +95,40 @@ for (const label of input.steps || []) {
   await idle();
 }
 const clean = (s) => s.replace(/\s+/g, " ").trim();
+// several pipelines: press buttons, tick boxes and let the page refresh, anywhere on the page
+const everywhere = (tag) => [...walk(byId.main)].filter(([n, folded]) => n.tag === tag && !folded).map(([n]) => n);
+for (const step of input.script || []) {
+  if (step.poll) {
+    frame += 1;
+    await poll();
+  }
+  if (step.press) {
+    const button = everywhere("button").find((n) => n.textContent === step.press);
+    if (!button) throw new Error(`no button in view: ${step.press}`);
+    await button.fire("click");
+  }
+  if (step.untick) {
+    const box = everywhere("input").find((n) => n.attributes["aria-label"] === step.untick);
+    box.checked = false;
+    await box.fire("change");
+  }
+  if (step.first) {
+    const [select] = everywhere("select");
+    select.value = step.first;
+    await select.fire("change");
+  }
+  await idle();
+}
+if (input.frames) {
+  const cards = [...walk(byId.main)].map(([n]) => n).filter((n) => n.tag === "section");
+  console.log(JSON.stringify({
+    cards: cards.map((n) => clean(text(n))),
+    buttons: everywhere("button").map((n) => n.textContent),
+    page: clean(text(byId.main)),
+    posts, left,
+  }));
+  process.exit(0);
+}
 console.log(JSON.stringify({
   ask: card() && clean(text([...walk(card())].find(([n]) => n.className === "ask")[0], true)),
   shown: clean(text(card())),

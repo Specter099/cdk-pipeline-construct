@@ -32,8 +32,8 @@ LIVE_ACTION = [deployed("live", 5)]
 @pytest.fixture
 def card(tmp_path):
     """Shows one pipeline's approval card, after opening folds and pressing buttons."""
-    for script in ("app.js", "auth.js"):
-        shutil.copy(WEB / script, tmp_path)
+    for script in WEB.glob("*.js"):
+        shutil.copy(script, tmp_path)
     (tmp_path / "package.json").write_text('{"type": "module"}')  # as the page loads them
 
     def run(pipeline, approvable=("*",), **steps):

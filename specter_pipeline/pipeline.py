@@ -587,7 +587,10 @@ class StandardPipeline(Construct):
                 input=source,
                 primary_output_directory=".",
                 commands=join(
-                    prelude(Runtime.TERRAFORM, node_version, terraform_version, ec2=True),
+                    prelude(
+                        Runtime.TERRAFORM, node_version, terraform_version,
+                        ec2=root.plan_ec2 is not None,
+                    ),
                     plan_commands(root),
                 ),
                 env={

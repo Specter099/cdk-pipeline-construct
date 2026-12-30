@@ -147,7 +147,11 @@ class TerraformRoot:
     #: ``:json-key:version-stage:version-id`` suffixes are allowed). Exposed to this root's Plan
     #: and Deploy only; nothing else in the pipeline can read them.
     secrets: Mapping[str, str] = dataclasses.field(default_factory=dict)
-    plan_ec2: Ec2 = dataclasses.field(default_factory=lambda: Ec2("small", 60))
+    #: EC2 for this root's Plan and drift check. ``None``: Lambda compute, billed by the second. Only
+    #: for a root whose plan always ends well inside 15 minutes: Lambda kills it there, and a killed
+    #: plan leaves its state lock behind. Always x86, like Deploy: the saved plan and the committed
+    #: provider hashes are for one platform. The apply cannot leave EC2.
+    plan_ec2: Ec2 | None = dataclasses.field(default_factory=lambda: Ec2("small", 60))
     apply_ec2: Ec2 = dataclasses.field(default_factory=lambda: Ec2("small", 120))
 
     def __post_init__(self) -> None:
@@ -192,6 +196,8 @@ class TerraformRoot:
                     "what init, plan or apply do, where state goes, or what the build log shows"
                 )
         for field in ("plan_ec2", "apply_ec2"):
+            if field == "plan_ec2" and self.plan_ec2 is None:
+                continue
             if not isinstance(getattr(self, field), Ec2):
                 raise TypeError(f"terraform root {self.name!r}: {field} must be an Ec2(...)")
         if not isinstance(self.allow_destroy, bool):

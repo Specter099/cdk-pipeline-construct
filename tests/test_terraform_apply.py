@@ -1430,3 +1430,51 @@ def test_the_contract_guards_the_saved_plan(change, message):
 def test_assert_plan_bucket_rejects(change, message):
     with pytest.raises(AssertionError, match=message):
         c.assert_plan_bucket(mutated(change), "demo")
+
+
+# --- a plan on Lambda compute (plan_ec2=None) ----------------------------------------------------
+
+
+LAMBDA_ROOT = TerraformRoot(
+    "infra", plan_policy_statements=[PLAN_IAM], apply_policy_statements=[APPLY_IAM], plan_ec2=None
+)
+LAMBDA_KW = {"post_deploy": [POST], "repo": REPO, "gates": GATES, "drift": True}
+
+
+@pytest.fixture(scope="module")
+def lambda_plan():
+    return tf_build(root=LAMBDA_ROOT, drift_schedule="cron(0 6 * * ? *)")
+
+
+def test_plan_and_drift_can_run_on_x86_lambda_while_the_apply_stays_on_ec2(lambda_plan):
+    drift = next(r["Properties"] for r in c.projects(lambda_plan).values()
+                 if r["Properties"].get("Name") == "demo-drift-main")
+    # the pipeline's other Lambda steps are ARM; a plan is made on the platform that applies it
+    for props in (project(lambda_plan, "Plan-main"), drift):
+        assert props["Environment"]["Type"] == "LINUX_LAMBDA_CONTAINER"
+    assert project(lambda_plan, "Deploy-main")["Environment"]["Type"] == "LINUX_CONTAINER"
+    assert "TimeoutInMinutes" not in project(lambda_plan, "Plan-main")
+    assert not any("pyenv" in x for x in c.step_commands(lambda_plan, "Plan-main"))
+    c.assert_standard_contract(lambda_plan, terraform=LAMBDA_ROOT, **LAMBDA_KW)
+
+
+def test_the_contract_tells_a_lambda_plan_from_an_ec2_one(lambda_plan):
+    with pytest.raises(AssertionError):
+        c.assert_standard_contract(lambda_plan, terraform=ROOT, **LAMBDA_KW)
+    with pytest.raises(AssertionError):
+        c.assert_standard_contract(tf_build(), post_deploy=[POST], repo=REPO, gates=GATES, terraform=LAMBDA_ROOT)
+
+
+def test_a_lambda_plan_on_arm_is_refused(lambda_plan):
+    doc = copy.deepcopy(lambda_plan.to_json())
+    (plan,) = [r["Properties"] for r in doc["Resources"].values()
+               if r["Type"] == "AWS::CodeBuild::Project"
+               and str(r["Properties"].get("Description", "")).endswith("/Plan-main")]
+    plan["Environment"]["Type"] = "ARM_LAMBDA_CONTAINER"
+    with pytest.raises(AssertionError, match="not x86 Lambda"):
+        c.assert_applies_plan(Template.from_json(doc), LAMBDA_ROOT, "demo", drift=True)
+
+
+def test_the_apply_cannot_leave_ec2():
+    with pytest.raises(TypeError, match="apply_ec2"):
+        TerraformRoot("infra", apply_ec2=None)

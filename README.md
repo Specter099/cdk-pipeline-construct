@@ -548,7 +548,11 @@ Deploy: Approve -> Deploy-main (EC2: terraform apply tfplan) -> post-deploy step
   this execution made and the approver was shown, even if the artifact object were rewritten in
   between. With `require_approval=False` the hash check still runs.
 * Plan and apply run on EC2 (`plan_ec2`, `apply_ec2`; defaults are small with 60 and 120 minutes),
-  so a long apply is not killed half-way.
+  so a long apply is not killed half-way. `plan_ec2=None` runs the root's Plan and drift check on
+  Lambda compute, billed by the second. Use it only when the plan always ends well inside 15
+  minutes: Lambda kills it there, and a killed plan leaves its state lock behind (clear it with
+  `terraform force-unlock`). It stays on x86 whatever `arch` is, so the plan is made on the same
+  platform that applies it. The apply always stays on EC2.
 * `TerraformRoot.env` and `secrets` may not set variables that redirect Terraform, the AWS SDK or
   CodeBuild: `TF_CLI_ARGS*`, `TF_WORKSPACE`, `TF_DATA_DIR`, `TF_CLI_CONFIG_FILE` and similar,
   `TF_LOG*` (debug logs can print secrets), `AWS_*` other than the retry settings
@@ -1023,7 +1027,7 @@ hour. `PipelineToolsRole` is the same thing as a construct, for a stack of your 
 App set up) and CodeBuild's own:
 * `lint`: ruff over the whole repo;
 * `tests`: pytest, on Python+Node because the tests import `aws_cdk`, on 10 GB Lambda compute:
-  `-n auto` gets 6 workers there and the suite (about five minutes of CPU) ends in under two;
+  the suite is about five minutes of CPU, spread over one worker per vCPU, against a limit of 15;
 * `dependency-audit`: pinned pip-audit, after upgrading the venv's own pip;
 * `ec2-smoke`: on EC2, the live check that the Amazon Linux 2023 standard 6.0 image gives Python
   3.12 (selected through pyenv) and the pinned Node 22.

@@ -55,9 +55,9 @@ CI_GATES = [
     Gate("lint", ["ruff check ."], Runtime.PYTHON, install=[LINT_INSTALL]),
     # The tests import aws_cdk, whose jsii runtime needs Node. On Lambda at its largest size: the
     # suite is about five minutes of CPU, and `-n auto` runs one pytest-xdist worker per vCPU (6
-    # at 10 GB), so it ends well inside Lambda's 15 minutes. Lambda bills by the second with no
-    # machine to start; the EC2 medium this ran on billed whole minutes at twice the rate. If the
-    # suite ever nears 15 minutes, split it into two gates before going back to EC2.
+    # at 10 GB), so it should end well inside Lambda's 15 minutes (it took about 2.5 on an EC2
+    # medium). Lambda bills by the second, $0.006 a minute at this size; the medium billed $0.01 for
+    # each started minute. If the suite ever nears 15 minutes, split it into two gates before going back to EC2.
     Gate("tests", ["pytest -q -n auto"], Runtime.PYTHON_NODE, install=DEV_INSTALL, memory_gb=10),
     Gate(
         "dependency-audit",

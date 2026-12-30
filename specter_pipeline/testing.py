@@ -370,6 +370,13 @@ def _assert_ec2_toolchain(
     assert not stray, f"{step} on EC2 sets up a toolchain outside the pinned prelude: {stray}"
 
 
+def _assert_x86_lambda(step: str, env: dict) -> None:
+    """On x86 Lambda compute: a Terraform plan is made on the platform it is applied on."""
+    assert env["Type"] == "LINUX_LAMBDA_CONTAINER", (
+        f"{step} is declared Lambda (plan_ec2=None) but is on {env['Type']}, not x86 Lambda"
+    )
+
+
 def assert_lambda_compute(
     template: Template,
     ec2_steps: Iterable[str] = (),
@@ -1327,7 +1334,7 @@ def assert_applies_plan(
 ) -> None:
     """Plan once, check that plan, apply exactly that plan.
 
-    ``Plan-<name>`` (EC2) produces the plan artifact. ``Gate-tf-plan-check-<name>`` and the
+    ``Plan-<name>`` (EC2, or Lambda with ``plan_ec2=None``) produces the plan artifact. ``Gate-tf-plan-check-<name>`` and the
     construct-only ``Deploy-<name>`` read that artifact and nothing else, after the plan. Plan,
     plan check and deploy run exactly the construct's command lists; Plan and Deploy see only the
     root's env plus the state bucket. Only the deploy role may write or delete the state; the plan
@@ -1393,11 +1400,14 @@ def assert_applies_plan(
     reads = [i["Name"] for i in deploys[deploy_name].get("InputArtifacts", [])]
     assert reads == [artifact], f"{deploy_name} reads {reads}: it must read the plan artifact only"
 
-    for step in (plan_name, deploy_name):
+    for step, on_ec2 in ((plan_name, root.plan_ec2 is not None), (deploy_name, True)):
         env = _project_of(template, step)["Environment"]
-        assert env["Type"] == "LINUX_CONTAINER" and env["Image"] == EC2_IMAGE.image_id, (
-            f"{step} is not on EC2: Terraform must not be killed by Lambda's 15-minute limit"
-        )
+        if on_ec2:
+            assert env["Type"] == "LINUX_CONTAINER" and env["Image"] == EC2_IMAGE.image_id, (
+                f"{step} is not on EC2: Terraform must not be killed by Lambda's 15-minute limit"
+            )
+        else:
+            _assert_x86_lambda(step, env)
 
     # Exact command lists: nothing added, removed or reordered.
     def exact(step: str, bodies: list[list[str]], artifacts: dict | None = None,
@@ -1416,9 +1426,9 @@ def assert_applies_plan(
             f"{step} runs more or other than the construct's commands"
         )
 
-    tf_preludes = [
-        [*python_prelude(ec2=True), *terraform_prelude(v)] for v in TERRAFORM_LINUX_SHA256
-    ]
+    def tf_preludes(on_ec2: bool) -> list[list[str]]:
+        return [[*python_prelude(ec2=on_ec2), *terraform_prelude(v)] for v in TERRAFORM_LINUX_SHA256]
+
     # The plan's output is the whole checkout (relative module paths) plus the saved plan.
     # Plan exports exactly the plan's hash, and its summary when someone approves it (CDK
     # exports only what a later action reads), besides the root's secrets.
@@ -1429,9 +1439,9 @@ def assert_applies_plan(
         f"{plan_name} exports {exported}, not exactly the plan's hash and summary"
     )
     plan_env = {**plan_extra.get("env", {}), "exported-variables": exported}
-    exact(plan_name, [[*p, *plan_commands(root)] for p in tf_preludes],
+    exact(plan_name, [[*p, *plan_commands(root)] for p in tf_preludes(root.plan_ec2 is not None)],
           artifacts={"base-directory": ".", "files": "**/*"}, extra={**plan_extra, "env": plan_env})
-    exact(deploy_name, [[*p, *apply_commands(root)] for p in tf_preludes], extra=secrets_buildspec(root))
+    exact(deploy_name, [[*p, *apply_commands(root)] for p in tf_preludes(True)], extra=secrets_buildspec(root))
     exact(check_name, [[*python_prelude(), *pip_install(TF_CHECKOV),
                         *plan_check_commands(root, root.path)]])
 
@@ -1722,15 +1732,18 @@ def assert_drift_checks(
             if r["Properties"].get("Name") == props.get("Name")
         )
         env = props["Environment"]
-        assert env["Type"] == "LINUX_CONTAINER" and env["Image"] == EC2_IMAGE.image_id, (
-            f"drift check {root.name} is not on EC2"
-        )
+        if root.plan_ec2 is None:
+            _assert_x86_lambda(f"drift check {root.name}", env)
+        else:
+            assert env["Type"] == "LINUX_CONTAINER" and env["Image"] == EC2_IMAGE.image_id, (
+                f"drift check {root.name} is not on EC2"
+            )
         assert props.get("Triggers", {}).get("Webhook") in (None, False) and not props.get(
             "Triggers", {}
         ).get("FilterGroups"), f"drift check {root.name} has a webhook"
         cmds = _buildspec_commands(props)
         expected = [
-            [*python_prelude(ec2=True), *terraform_prelude(v), *drift_commands(root)]
+            [*python_prelude(ec2=root.plan_ec2 is not None), *terraform_prelude(v), *drift_commands(root)]
             for v in TERRAFORM_LINUX_SHA256
         ]
         assert cmds in expected, f"drift check {root.name} runs more or other than the drift commands"
@@ -2391,9 +2404,12 @@ def assert_standard_contract(
                 go_steps.add(f"Deploy-{deploy_step.name}")
     for root in _roots(terraform):
         if drift:
-            expected_ec2.add(f"{projects_named}-drift-{root.name}")
+            if root.plan_ec2 is not None:
+                expected_ec2.add(f"{projects_named}-drift-{root.name}")
             runtimes[f"{projects_named}-drift-{root.name}"] = Runtime.TERRAFORM
-        expected_ec2 |= {f"Plan-{root.name}", f"Deploy-{root.name}"}
+        expected_ec2.add(f"Deploy-{root.name}")
+        if root.plan_ec2 is not None:
+            expected_ec2.add(f"Plan-{root.name}")
         runtimes[f"Plan-{root.name}"] = Runtime.TERRAFORM
         runtimes[f"Deploy-{root.name}"] = Runtime.TERRAFORM
         if approval_brief:

@@ -44,6 +44,22 @@ def pr_safe(statement: iam.PolicyStatement) -> bool:
     )
 
 
+#: ``make`` where a shell would run it: at the start of a command, by name or path, also after
+#: variables, a keyword or a wrapper such as ``time``, and inside ``sh -c '...'``. Words such as
+#: "make" in a message or a package list, and names such as cmake or make.py, do not count.
+_MAKE = re.compile(
+    r"""(?:^|[;&|(){}`!\n]|\b(?:ba)?sh\s+-\w*c\s+["'])\s*"""
+    r"(?:(?:then|do|else|if|while|until|time|env|exec|command|nice|timeout\s+\w+|\w+=\S*)\s+)*"
+    r"(?:[\w./-]*/)?g?make(?=$|[\s;&|)}`\"'])"
+)
+
+
+def runs_make(command: str) -> bool:
+    """True when ``command`` runs make. A text match to catch a mistake early, not a shell parse:
+    it cannot see into scripts or variables."""
+    return bool(_MAKE.search(command))
+
+
 def validate_name(kind: str, name: str) -> None:
     """Step names become CodePipeline action and CodeBuild project names."""
     if not name or not all(c.isascii() and (c.isalnum() or c in "-_") for c in name):
@@ -90,6 +106,13 @@ class _Step:
             raise TypeError(f"{self._kind} {self.name!r}: go must be True or False")
         if self.ec2 is None:
             compute_type(self.memory_gb)  # validates; on EC2 the size sets memory instead
+            for command in [*self.install, *self.commands]:
+                if runs_make(command):
+                    raise ValueError(
+                        f"{self._kind} {self.name!r}: {command!r} runs make, which cannot start "
+                        "programs on Lambda compute (\"Operation not permitted\"). Write out the "
+                        "commands the make target runs, or run the step on EC2 with ec2=Ec2(...)"
+                    )
 
     def _needs_commands(self) -> bool:
         return True

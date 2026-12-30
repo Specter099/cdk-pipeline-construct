@@ -9,8 +9,9 @@
 # Needed once per pipeline: after that a pipeline updates itself, behind Approve-pipeline-update.
 # It always uses the newest commit of the default branch and says which one that is. A private repository is
 # read through the account's CodeConnections connection, with the shell's own sign-in. The repository's code
-# and its packages run without the sign-in in their environment. That stops accidents, not an attacker: they
-# run as the same user. So, as on a laptop, merge only what you would run.
+# and its packages run without the sign-in in their environment. That stops accidents, not an attacker: any
+# code in that commit or its packages runs as the same user and could still take your administrator sign-in.
+# So, as on a laptop, merge only what you would run.
 set -euo pipefail
 
 OWNER=Specter099
@@ -19,6 +20,8 @@ export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1 AWS_PAGER=
 here=$(cd "$(dirname "$0")/.." && pwd)
 
 stop() { echo "Stopped: $*" >&2; exit 1; }
+# Text from the repository, without the control characters that could rewrite the screen.
+clean() { LC_ALL=C tr -d '\000-\010\013-\037\177'; }
 usage() { sed -n '4,5p' "$0" | cut -c3- >&2; exit 2; }
 
 check=
@@ -63,13 +66,13 @@ else
   [[ $arn =~ ^arn:aws:code(star-)?connections:$AWS_REGION:$account:connection/[0-9a-f-]+$ ]] ||
     stop "no single available connection named $CONNECTION in this account"
   source=$work/repo
-  git -c credential.helper= -c 'credential.helper=!aws codecommit credential-helper $@' \
+  GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.helper=!aws codecommit credential-helper $@' \
     -c credential.useHttpPath=true clone -q --depth 1 \
     "https://codeconnections.$AWS_REGION.amazonaws.com/git-http/$account/$AWS_REGION/${arn##*/}/$target.git" \
     "$source" ||
     stop "could not read $target through the connection. Is the AWS Connector app allowed on it?"
 fi
-echo "Commit:   $(git -C "$source" log -1 --format='%h %s (%an, %ad)' --date=short)"
+echo "Commit:   $(git -C "$source" log -1 --format='%h %s (%an, %ad)' --date=short | clean)"
 [ -z "$(git -C "$source" status --porcelain)" ] || stop "$source has changes that are not committed"
 [ -f "$source/$app" ] || stop "$target has no $app"
 
@@ -102,7 +105,8 @@ out=$work/cdk.out
 (cd "$source" && plain env PATH="$work/venv/bin:$PATH" PYTHONPATH="$source" \
   CDK_DEFAULT_ACCOUNT="$account" CDK_DEFAULT_REGION="$AWS_REGION" \
   "$cdk" -a "python3 $app" ${context[@]+"${context[@]}"} synth -q -o "$out" > "$work/synth.log" 2>&1) ||
-  { tail -n 30 "$work/synth.log" >&2; stop "the pipeline could not be built"; }
+  { tail -n 30 "$work/synth.log" | clean >&2; stop "the pipeline could not be built"; }
+grep -i '^ *\(\[\?warning\|warning\)' "$work/synth.log" | clean || true
 
 # One stack, in this account and region. Prints its name.
 stack=$(python3 -I "$here/scripts/pipeline_summary.py" stack "$out" "$account" "$AWS_REGION")
@@ -112,14 +116,15 @@ echo
 if aws cloudformation describe-stacks --stack-name "$stack" --query 'Stacks[0].StackStatus' \
   --output text > "$work/status" 2> "$work/error"; then
   echo "$stack exists ($(cat "$work/status")). What would change:"
-  "$cdk" --app "$out" diff "$stack" 2>&1 || stop "the changes cannot be shown"
+  # --method template: compares only, where the default may make a change set.
+  "$cdk" --app "$out" diff "$stack" --method template --no-color 2>&1 | clean || stop "the changes cannot be shown"
 elif grep -q "does not exist" "$work/error"; then
   echo "$stack is new."
 else
   cat "$work/error" >&2
   stop "cannot tell if $stack exists"
 fi
-python3 -I "$here/scripts/pipeline_summary.py" show "$out" "$stack"
+python3 -I "$here/scripts/pipeline_summary.py" show "$out"
 
 if [ -n "$check" ]; then echo; echo "Only checked. Nothing was changed."; exit 0; fi
 while read -r -t 0.3; do :; done # what was pasted along must not answer

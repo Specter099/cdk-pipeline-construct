@@ -32,7 +32,7 @@ echo "git $*" >> "$CALLS"
 for last in "$@"; do :; done
 case "$*" in
   *" clone "*) mkdir -p "$last" && touch "$last/pipeline_app.py" "$last/requirements-pipeline.txt" ;;
-  *"log -1"*) echo "abc1234 a commit" ;;
+  *"log -1"*) printf 'abc1234 a com\\033mit\\r\\n' ;;
   *status*) printf "$FAKE_DIRTY" ;;
 esac
 """
@@ -45,7 +45,7 @@ chmod +x "$3/bin/pip" "$3/bin/python"
 """
 CDK = """#!/bin/bash
 echo "cdk sign-in=[$AWS_SECRET_ACCESS_KEY$AWS_CONTAINER_AUTHORIZATION_TOKEN] $*" >> "$CALLS"
-if [[ "$*" = *" synth "* ]]; then for last in "$@"; do :; done; cp -r "$FAKE_OUT" "$last"; fi
+if [[ "$*" = *" synth "* ]]; then echo "WARNING nobody is told"; for last in "$@"; do :; done; cp -r "$FAKE_OUT" "$last"; fi
 """
 NPM = """#!/bin/bash
 echo "npm sign-in=[$AWS_SECRET_ACCESS_KEY$AWS_CONTAINER_AUTHORIZATION_TOKEN] $*" >> "$CALLS"
@@ -77,7 +77,8 @@ def run(tmp_path):
 
     def run(*args, answer="", place=f"aws://{ACCOUNT}/us-east-1", body=APPROVED, stacks=("Demo",), **env):
         (out / "manifest.json").write_text(json.dumps({"artifacts": {
-            s: {"type": "aws:cloudformation:stack", "environment": place, "properties": {}} for s in stacks}}))
+            s: {"type": "aws:cloudformation:stack", "environment": place,
+                "properties": {"templateFile": f"{s}.template.json"}} for s in stacks}}))
         for s in stacks:
             (out / f"{s}.template.json").write_text(json.dumps(body))
         calls = tmp_path / "calls"
@@ -103,6 +104,7 @@ def test_a_new_pipeline_is_deployed_after_a_typed_yes(run):
     done, calls = run("Specter099/demo", answer="yes")
     assert done.returncode == 0, done.stderr
     assert "Demo is new." in done.stdout and "abc1234 a commit" in done.stdout
+    assert "WARNING nobody is told" in done.stdout
     assert "Every deploy and pipeline update waits for your approval." in done.stdout
     assert f"/git-http/{ACCOUNT}/us-east-1/0a1b2c3d-0000/Specter099/demo.git" in calls
     assert len(deployed(calls)) == 1 and " deploy Demo --require-approval never" in deployed(calls)[0]
@@ -131,7 +133,7 @@ def test_the_repository_and_the_packages_run_without_the_sign_in(run):
 def test_an_existing_stack_shows_its_changes(run):
     done, calls = run("--check", "Specter099/demo", FAKE_STACK="live")
     assert "Demo exists (UPDATE_COMPLETE). What would change:" in done.stdout
-    assert any(" diff Demo" in c and "SECRET" in c for c in calls.splitlines())
+    assert any(" diff Demo --method template" in c and "SECRET" in c for c in calls.splitlines())
 
 
 @pytest.mark.parametrize("args, more, message", [
@@ -141,8 +143,8 @@ def test_an_existing_stack_shows_its_changes(run):
     (["Specter099/demo"], {"FAKE_ARN": ""}, "no single available connection"),
     (["Specter099/demo"], {"FAKE_ARN": f"{ARN}\t{ARN}"}, "no single available connection"),
     (["Specter099/demo"], {"FAKE_STACK": "refused"}, "cannot tell if Demo exists"),
-    (["Specter099/demo"], {"place": "aws://999999999999/us-east-1"}, "not for this account and region"),
-    (["Specter099/demo"], {"place": f"aws://{ACCOUNT}/eu-west-1"}, "not for this account and region"),
+    (["Specter099/demo"], {"place": "aws://999999999999/us-east-1"}, "for another account or region"),
+    (["Specter099/demo"], {"place": f"aws://{ACCOUNT}/eu-west-1"}, "for another account or region"),
     (["Specter099/demo"], {"stacks": ("One", "Two")}, "expected one stack, found 2"),
     (["self", "updater/app.py"], {"FAKE_DIRTY": " M x"}, "not committed"),
 ])
@@ -165,3 +167,16 @@ def test_a_deploy_without_an_approval_is_named():
     alone = {"Name": "Approve", "Actions": [action("Approve", "Approval")]}
     assert unapproved([alone, {"Name": "Deploy", "Actions": [action("Deploy-app")]}]) == []
     assert "WARNING: runs without your approval: Deploy-app" in show(template(action("Deploy-app")))
+
+
+def test_a_deploy_stage_with_any_name_is_checked():
+    stage = {"Name": "Prod", "Actions": [action("AppStack.Deploy")]}
+    assert unapproved([stage]) == ["AppStack.Deploy"]
+
+
+def test_the_summary_does_not_promise_what_it_did_not_see():
+    checks = {"Resources": {"P": {"Type": "AWS::CodePipeline::Pipeline", "Properties": {
+        "Stages": [{"Name": "Source", "Actions": [action("Code", "Source")]}]}}}}
+    assert "It only checks: no stage deploys or updates anything." in show(checks)
+    nested = {"Resources": APPROVED["Resources"] | {"N": {"Type": "AWS::CloudFormation::Stack"}}}
+    assert "nested stacks" in show(nested)[-1]

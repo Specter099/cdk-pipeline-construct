@@ -158,10 +158,11 @@ differences. Then it waits for a typed `yes`.
   with the shell's own AWS sign-in. The connection must be named `specter099-github` and allowed on the repository.
 * **What it trusts.** It runs the newest commit of the default branch, that repository's pinned
   packages and the pinned CDK CLI, the same as a deploy from a laptop. They run without the AWS
-  sign-in in their environment, which stops accidents but not a hostile package. Only `cdk diff` and
-  `cdk deploy` have the sign-in, and they read the finished output, so nothing is built again after you looked.
-* **This repository's own stacks**: `from-cloudshell.sh --check self updater/app.py`, with the same
-  `-c key=value` as on a laptop. The console also needs its git-ignored settings file in
+  sign-in in their environment, which stops accidents but not an attacker: any code in that commit
+  or its packages could still take your administrator sign-in. `cdk diff` and `cdk deploy` use the
+  finished output, so nothing is built again after you looked.
+* **This repository's own stacks**: `from-cloudshell.sh --check self updater/app.py -c connection_arn=<ARN>`,
+  with the same `-c key=value` as on a laptop. The console also needs its git-ignored settings file in
   CloudShell: `self console/app.py -c settings=$HOME/console-settings.toml`. CloudShell deletes a
   home folder that nobody opened for 120 days, so keep another copy.
 

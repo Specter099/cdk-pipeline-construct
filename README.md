@@ -159,8 +159,8 @@ Lambda compute has no instance, so there is no EC2 user data. The per-repo hooks
 | Repo name longer than 23 characters | `StandardPipeline(name="short-name")`: AWS resource names (and the cost tag) use it; GitHub still sees the real repo |
 | Go on Lambda compute | `Gate(go=True)`, and on `Assembly`, `DeployStep`, `PostDeployStep` (see "Runtimes") |
 | Several small checks in one billed action | `Gate(group="quick-checks")` (below) |
-| One deploy action per stack instead of two | `StandardPipeline(use_change_sets=False)` (below) |
-| Keep the number of billed actions from creeping up | `assert_billed_actions(template, at_most=7)` in the contract test (below) |
+| One deploy action per stack instead of two (`application_stage` only) | `StandardPipeline(use_change_sets=False)` (below) |
+| Keep the number of billed actions from creeping up | `assert_billed_actions(template, at_most=8)` in the contract test (below) |
 | A dead-letter queue and alarm of its own | `StandardPipeline(shared_dead_letters=False)` (see "Results on GitHub") |
 | x86 instead of the half-price ARM default | `StandardPipeline(arch=Arch.X86_64)` (below) |
 | Back up each run's code to S3 | `StandardPipeline(source_backup=SourceBackup(bucket="..."))` (below) |
@@ -201,7 +201,7 @@ activation. Then group Cost Explorer by tag `specter:pipeline`, or filter one pi
 |---|---|---|
 | ARM Lambda compute | on | Half the price of x86 per GB-second |
 | Small preset checks share one action | on with `python_cdk_gates()` | CodePipeline bills each action at least one minute ($0.002) |
-| One CloudFormation action per stack | off: `use_change_sets=False` | Saves a billed minute per stack per run. Off until it has run on one pipeline |
+| One CloudFormation action per stack | off: `use_change_sets=False` | Saves a billed minute per stack per run, with an `application_stage` only |
 | Lambda instead of EC2 | on | Billed per second, not per started minute. Use `ec2=` only for Docker or steps over 15 minutes |
 | Shared dead-letter alarm | on | Saves $0.10 a month per pipeline. The account needs the shared queue first (see "Results on GitHub") |
 | Cost alert | off: `monthly_budget_usd=5` | Emails the pipeline's topic when its cost climbs |
@@ -212,17 +212,21 @@ monthly` with `groups`). Dependabot security updates ignore the interval and sti
 ### What a run pays for (`billed_actions`, `use_change_sets`)
 
 CodePipeline V2 charges $0.002 per action minute and rounds each action up, so the number of
-actions is the floor of a run's cost. Manual approvals are free. A pipeline from
-`python_cdk_gates(assembly=True)` with one stack pays for 8 actions: Source, Synth,
-Compare-pipeline, the access-analyzer, quick-checks and tests gates, and Prepare and Deploy of the
-stack (9 with `source_backup`). Two settings bring that to 6:
+actions is the floor of a run's cost. Manual approvals are free.
 
-* `python_cdk_gates(group_tests=True)` runs the tests in the quick-checks action (see below).
-* `StandardPipeline(use_change_sets=False)` deploys each stack with one CloudFormation action
-  (`CREATE_UPDATE`) where there were two (`<stack>.Prepare` makes a change set, `<stack>.Deploy`
-  executes it). The approval already comes before both, so nobody reads the prepared change set,
-  and a failed update rolls back as before. What you give up: after a failed run there is no
-  unexecuted change set left in the CloudFormation console to look at.
+A pipeline that deploys with a `DeployStep`, as every Specter099 CDK pipeline does today, pays for 8
+actions at its leanest: Source, Synth, Compare-pipeline, Backup (with `source_backup`), Assemble,
+the access-analyzer and quick-checks gates, and Deploy.
+`python_cdk_gates(group_tests=True)` is what gets it there: the tests join the quick-checks action
+(see below).
+
+`StandardPipeline(use_change_sets=False)` is only for a pipeline with an `application_stage`. **It
+changes nothing for a `DeployStep` or Terraform pipeline**, which already deploys in one action. With
+an `application_stage`, it deploys each stack with one CloudFormation action (`CREATE_UPDATE`) where
+there were two (`<stack>.Prepare` makes a change set, `<stack>.Deploy` executes it). The approval
+already comes before both, so nobody reads the prepared change set, and a failed update rolls back
+as before. What you give up: after a failed run there is no unexecuted change set left in the
+CloudFormation console to look at.
 
 A commit that changes the pipeline also pays for `Update-pipeline`, and then for a whole second
 run, because the changed pipeline restarts.
@@ -232,9 +236,9 @@ Keep the number from growing by accident. In the repo's contract test:
 ```python
 from specter_pipeline import testing as contract
 
-contract.assert_standard_contract(template, repo=..., gates=GATES, max_billed_actions=7)
+contract.assert_standard_contract(template, repo=..., gates=GATES, max_billed_actions=8)
 # or on its own; billed_actions(template) lists them as "Stage/Action"
-contract.assert_billed_actions(template, at_most=7)
+contract.assert_billed_actions(template, at_most=8)
 ```
 
 A step added later then fails the test with the list of actions, until the number is raised on

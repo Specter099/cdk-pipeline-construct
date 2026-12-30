@@ -10,7 +10,9 @@ from test_pipeline import POST, _step_build, build
 
 from specter_pipeline import Ec2, Gate, Runtime
 from specter_pipeline import testing as c
+from specter_pipeline.commit_status import handler
 from specter_pipeline.gate import pipeline_gates
+from specter_pipeline.pipeline_email import notify
 from specter_pipeline.presets import python_cdk_gates, terraform_gates
 from specter_pipeline.runtimes import UV, pip_install
 
@@ -71,6 +73,28 @@ def test_every_gate_runs_and_any_failure_fails_the_action(tmp_path, bad):
     assert (tmp_path / "one").exists() and (tmp_path / "three").exists(), r.stderr
     assert (r.returncode == 0) is (bad is None)
     assert ("failed: two" in r.stdout) is (bad is not None)
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="needs sh")
+def test_the_command_that_stops_the_action_names_the_failed_gate(tmp_path):
+    """CodeBuild reports the command it stopped at; the email and the status read the gate from it."""
+    (merged,) = pipeline_gates(
+        [Gate("unit", ["true"], group="g"), Gate("unit-slow", ["false"], group="g"), Gate("z", ["true"], group="g")]
+    )
+    state, stopped = "", None
+    for command in merged.commands:
+        r = subprocess.run(["sh", "-c", f'{state}\n{command}\necho "STATE=$SPECTER_FAILED_GATES"'],
+                           check=False, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+        if r.returncode:
+            stopped = command
+            break
+        state = f'SPECTER_FAILED_GATES="{r.stdout.split("STATE=")[-1].rstrip(chr(10))}"'
+    assert stopped is not None and "FAILED_GATE=unit-slow;" in stopped
+    message = f"Build terminated with state: FAILED. Phase: BUILD, Code: INFO, Message: Error while executing command: {stopped}. Reason: exit status 1"
+    failed = [{"status": "Failed", "stageName": "Gates", "actionName": "Gate-g",
+               "output": {"executionResult": {"externalExecutionSummary": message}}}]
+    assert notify.failure(failed) == ("Gates", "Gate-g failed: unit-slow failed")
+    assert handler.failure_summary(failed) == "Gate-g failed: unit-slow failed"
 
 
 @pytest.mark.skipif(shutil.which("sh") is None, reason="needs sh")

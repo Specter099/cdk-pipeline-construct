@@ -193,6 +193,13 @@ def _grouped_commands(gate: Gate) -> str:
     return "\n".join(lines)
 
 
+def _fail_as(name: str) -> str:
+    """Stop the action if this gate failed. CodeBuild's error quotes the command that stopped it, so
+    the failure email and the GitHub status can say which gate it was (they look for
+    ``FAILED_GATE=``)."""
+    return f'FAILED_GATE={name}; case "${_GROUP_FAILED} " in *" $FAILED_GATE "*) exit 1;; esac'
+
+
 #: The runtimes whose tools each runtime has.
 _HAS_TOOLS_OF = {
     Runtime.PYTHON: {Runtime.PYTHON},
@@ -239,7 +246,8 @@ def pipeline_gates(gates: Sequence[Gate]) -> list[Gate]:
                 [
                     f"{_GROUP_FAILED}=",
                     *(_grouped_commands(member) for member in members),
-                    f'test -z "${_GROUP_FAILED}" || {{ echo "failed:${_GROUP_FAILED}"; exit 1; }}',
+                    f'test -z "${_GROUP_FAILED}" || echo "failed:${_GROUP_FAILED}"',
+                    *(_fail_as(member.name) for member in members),
                 ],
                 _group_runtime(gate.group, members),
                 memory_gb=max(member.memory_gb for member in members),

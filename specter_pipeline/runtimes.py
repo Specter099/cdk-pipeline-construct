@@ -257,13 +257,13 @@ UV = "uv==0.14.0"
 
 
 def pip_install(*args: str) -> list[str]:
-    """``pip install <args>``, once per argument and in that order, done by uv, which takes about 3 s for a CDK app's requirements where
-    pip takes 14 to 30 on Lambda compute. CodePipeline bills each action by the started minute, so
-    that is often a whole minute.
+    """``pip install <args>``, once per argument and in that order, done by uv. It takes about 3 s
+    for a CDK app's requirements where pip takes 14 to 30 on Lambda compute. CodePipeline bills each
+    action by the started minute, so that is often a whole minute.
 
     It installs into the step's active venv. If uv fails for any reason, pip does the install, so
     Synth, which has to work for a pipeline to be able to repair itself, never depends on uv."""
-    return [f"pip install {UV}", *(f"uv pip install {a} || pip install {a}" for a in args)]
+    return [f"pip install {UV} || true", *(f"uv pip install {a} || pip install {a}" for a in args)]
 
 
 def cdk_cli_install(version: str = DEFAULT_CDK_CLI_VERSION) -> list[str]:

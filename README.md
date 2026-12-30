@@ -210,8 +210,8 @@ monthly` with `groups`). Dependabot security updates ignore the interval and sti
 
 Gates with the same `group` run as one pipeline action, `Gate-<group>`. Each gate still runs in a
 subshell of its own (its directory and environment do not reach the next), every one of them runs
-even when an earlier one fails, and the action fails if any did, ending its log with
-`failed: <gates>`. The group gets a runtime with every member's tools (a Python and a Node check
+even when an earlier one fails, and the action fails if any did. Its log ends with
+`failed: <gates>`, and the failure email and the GitHub status name the first of them. The group gets a runtime with every member's tools (a Python and a Node check
 share Python+Node; no runtime has both Terraform and Node). Its gates share one venv and run in the
 order given, so put the one with the most dependencies, usually the tests, first. A gate with `ec2`, `policy_statements` or
 `approval_summary_file` cannot join. If one of them reads the assembly, the whole group waits for it.

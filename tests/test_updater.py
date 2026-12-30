@@ -35,6 +35,7 @@ class FakeGitHub:
         self.files = {"main": pins(pin)}
         self.pulls = []
         self.archived, self.compare = archived, compare
+        self.compare_files = None  # the comparison's changed files, when a test sets them
         self.writes = []
         self.refuse = set()  # (method, path ending) answered with an error, once each
 
@@ -54,7 +55,9 @@ class FakeGitHub:
                     raise RuntimeError("GitHub: 403")
             self.writes.append((method, path))
         if path.startswith(f"repos/{CONSTRUCT}/compare/"):
-            return {"status": self.compare}
+            if self.compare_files is None:
+                return {"status": self.compare}
+            return {"status": self.compare, "files": self.compare_files}
         rest = path.removeprefix(f"repos/{REPO}")
         if method == "GET" and rest == "":
             return {"archived": self.archived, "default_branch": "main"}
@@ -159,6 +162,85 @@ def test_a_dry_run_writes_nothing():
     assert not gh.writes
 
 
+def _file(name, patch="@@ -1 +1 @@\n-a\n+b", **more):
+    return {"filename": name, "patch": patch, **more}
+
+
+VERSION_ONLY = '@@ -4,7 +4,7 @@ build-backend\n name = "specter-pipeline"\n-version = "0.21.0"\n+version = "0.22.0"\n description = "x"'
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ([_file("console/web/batch.js"), _file("README.md"), _file("tests/test_x.py")], False),
+        ([_file("updater/update.py"), _file("pyproject.toml", VERSION_ONLY)], False),
+        ([], False),
+        ([_file("README.md"), _file("specter_pipeline/gate.py")], True),
+        # moved out of the library: the old name counts
+        ([_file("docs/gate.py", previous_filename="specter_pipeline/gate.py")], True),
+        ([_file("pyproject.toml", VERSION_ONLY + '\n-    "aws-cdk-lib>=2.200"\n+    "aws-cdk-lib>=2.279"')], True),
+        # GitHub sends no patch for a large or binary change: unknown, so it counts
+        ([{"filename": "pyproject.toml"}], True),
+        ([_file("README.md")] * u.COMPARE_FILE_LIMIT, True),
+        (None, True),
+    ],
+)
+def test_only_a_release_that_cannot_change_a_pipeline_is_skipped(files, expected):
+    compared = {"status": "ahead"} if files is None else {"status": "ahead", "files": files}
+    assert u.changes_pipelines(compared) is expected
+
+
+def test_a_release_that_changes_no_pipeline_code_opens_nothing():
+    gh = FakeGitHub()
+    gh.compare_files = [_file("console/web/batch.js"), _file("pyproject.toml", VERSION_ONLY)]
+    assert run(gh) == f"{TAG} changes no pipeline code since the pin, left alone"
+    assert gh.writes == [] and gh.pulls == []
+    gh.compare_files = [_file("specter_pipeline/pipeline.py")]
+    assert run(gh).startswith("opened ")
+
+
+def _main(monkeypatch, *, days, today, urgent=False, dry_run=False):
+    """Run main() on a given day of the month; returns (exit code, repos it went on to update)."""
+    updated = []
+    monkeypatch.setenv("CONSTRUCT", CONSTRUCT)
+    monkeypatch.setenv("ROLLOUT_DAYS", days)
+    monkeypatch.setenv("DRY_RUN", "true" if dry_run else "false")
+    monkeypatch.setattr(u, "connection_token", lambda source: "secret-token")
+    monkeypatch.setattr(u, "latest_release", lambda gh, construct: (TAG, NEW))
+    monkeypatch.setattr(u, "pipeline_repos", lambda owner: [REPO])
+    monkeypatch.setattr(u, "update", lambda gh, repo, *a, **k: updated.append(repo) or "opened")
+    body = "## What's Changed\n* fix: close a hole [URGENT] by @x in #1" if urgent else "notes"
+    monkeypatch.setattr(u.GitHub, "__call__", lambda self, method, path, body_=None: {"name": TAG, "body": body})
+
+    class Day(u.datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2027, 1, today, 14, 23, tzinfo=tz)
+
+    monkeypatch.setattr(u.datetime, "datetime", Day)
+    return u.main(), updated
+
+
+def test_an_ordinary_release_waits_for_a_rollout_day(monkeypatch, capsys):
+    assert _main(monkeypatch, days="1,2,3,15,16,17", today=9) == (0, [])
+    assert "waits for a rollout day (1, 2, 3, 15, 16, 17" in capsys.readouterr().out
+    assert _main(monkeypatch, days="1,2,3,15,16,17", today=15) == (0, [REPO])
+
+
+def test_an_urgent_release_and_a_dry_run_do_not_wait(monkeypatch):
+    assert _main(monkeypatch, days="1,15", today=9, urgent=True) == (0, [REPO])
+    assert _main(monkeypatch, days="1,15", today=9, dry_run=True) == (0, [REPO])
+
+
+def test_without_rollout_days_every_run_sends_the_release(monkeypatch):
+    assert _main(monkeypatch, days="", today=9) == (0, [REPO])
+    assert _main(monkeypatch, days="any", today=9) == (0, [REPO])
+    with pytest.raises(SystemExit, match="ROLLOUT_DAYS"):
+        _main(monkeypatch, days="monday", today=9)
+    with pytest.raises(SystemExit, match="ROLLOUT_DAYS"):
+        _main(monkeypatch, days="1,40", today=9)
+
+
 def test_repos_come_from_the_accounts_pipelines(monkeypatch):
     repos = {"p1": "Octo/b", "p2": "octo/a", "p3": "other/c", "p4": "octo/a", "p5": None}
 
@@ -245,7 +327,15 @@ def test_the_buildspec_carries_the_script_unchanged(tpl, tmp_path):
 def test_nothing_starts_it_but_the_schedule(tpl):
     (project,) = [r["Properties"] for r in c.projects(tpl).values()]
     assert project.get("Triggers", {}).get("Webhook", False) is False
-    tpl.has_resource_properties("AWS::Events::Rule", {"ScheduleExpression": "cron(23 14 ? * MON *)"})
+    tpl.has_resource_properties("AWS::Events::Rule", {"ScheduleExpression": "cron(23 14 * * ? *)"})
+
+
+def test_the_project_is_told_the_rollout_days(tpl):
+    (project,) = [r["Properties"] for r in c.projects(tpl).values()]
+    env = {v["Name"]: v["Value"] for v in project["Environment"]["EnvironmentVariables"]}
+    assert env["ROLLOUT_DAYS"] == "1,2,3,15,16,17"
+    with pytest.raises(ValueError, match="rollout_days"):
+        PipelinePinUpdaterStack(cdk.App(), "Bad", connection_arn=CONN, rollout_days=[0])
 
 
 def test_the_role_reads_pipelines_and_the_connection_only(tpl):

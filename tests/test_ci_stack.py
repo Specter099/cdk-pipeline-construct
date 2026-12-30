@@ -38,9 +38,8 @@ def test_pr_checks_are_least_privilege(tpl):
     c.assert_no_wildcard_resources(tpl)
 
 
-def test_the_smoke_check_and_the_tests_are_on_ec2(tpl):
-    # the suite runs for minutes; Lambda compute would kill it at 15
-    c.assert_lambda_compute(tpl, [f"{NAME_PREFIX}-pr-ec2-smoke", f"{NAME_PREFIX}-pr-tests"])
+def test_only_the_smoke_check_is_on_ec2(tpl):
+    c.assert_lambda_compute(tpl, [f"{NAME_PREFIX}-pr-ec2-smoke"])
     (smoke,) = [r["Properties"] for r in c.projects(tpl).values()
                 if r["Properties"]["Name"].endswith("-pr-ec2-smoke")]
     assert smoke["Environment"]["Image"] == EC2_IMAGE.image_id
@@ -115,6 +114,14 @@ def test_lint_installs_only_the_pinned_ruff():
 def test_the_suite_runs_in_parallel():
     (tests,) = [g for g in CI_GATES if g.name == "tests"]
     assert tests.commands == ["pytest -q -n auto"]
+    # on Lambda's largest size, where -n auto finds the most vCPUs; EC2 bills whole minutes
+    assert tests.ec2 is None and tests.memory_gb == 10
+
+
+def test_the_checks_carry_the_cost_tag(tpl):
+    tagged = [r for r in c.projects(tpl).values()
+              if {"Key": "specter:pipeline", "Value": NAME_PREFIX} in r["Properties"].get("Tags", [])]
+    assert len(tagged) == len(CI_GATES) + 1
 
 
 # --- the history backup (this repo has no pipeline to carry it) ----------------------------------

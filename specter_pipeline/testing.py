@@ -204,6 +204,33 @@ def projects(template: Template) -> dict:
     return _find_resources(template, "AWS::CodeBuild::Project")
 
 
+def billed_actions(template: Template, *, pipeline_update: bool = False) -> list[str]:
+    """``Stage/Action`` of every action an ordinary run pays for.
+
+    CodePipeline V2 bills each action by the started minute, so a five-second action costs as much
+    as a 59-second one, and the number of actions is the floor of what a run costs. Manual
+    approvals are free and left out. The ``UpdatePipeline`` stage is skipped unless the commit
+    changes the pipeline, so its action counts only with ``pipeline_update=True``."""
+    return [
+        f"{stage['Name']}/{action['Name']}"
+        for stage in pipeline(template)["Stages"]
+        if pipeline_update or stage["Name"] != UPDATE_STAGE
+        for action in stage["Actions"]
+        if action["ActionTypeId"]["Category"] != "Approval"
+    ]
+
+
+def assert_billed_actions(template: Template, at_most: int, *, pipeline_update: bool = False) -> None:
+    """An ordinary run pays for ``at_most`` actions or fewer (see ``billed_actions``). Put the
+    repo's current number in its contract test, so a step added later has to be a decision."""
+    found = billed_actions(template, pipeline_update=pipeline_update)
+    assert len(found) <= at_most, (
+        f"a run pays for {len(found)} actions, more than the {at_most} allowed. CodePipeline bills "
+        "each one at least a minute: give a small check a Gate(group=...) so it shares an action, "
+        f"or raise the allowance on purpose. They are: {', '.join(found)}"
+    )
+
+
 def _read_buildspec(props: dict) -> dict | None:
     """A project's inline buildspec as a dict, or None if it has none we can read. A buildspec
     holding CDK tokens is an Fn::Join; its non-literal parts read as TOKEN."""
@@ -2275,8 +2302,12 @@ def assert_standard_contract(
     brief_model: str = DEFAULT_BRIEF_MODEL,
     source_backup: SourceBackup | None = None,
     name: str | None = None,
+    max_billed_actions: int | None = None,
 ) -> None:
     """Every invariant a StandardPipeline must satisfy. Repo-specific checks go alongside.
+
+    ``max_billed_actions``: when given, an ordinary run may pay for at most that many actions
+    (``assert_billed_actions``).
 
     ``source_backup`` as given to the pipeline: with it the Build stage must back up the source
     (``assert_source_backup``), and without it the Build stage must not.
@@ -2410,6 +2441,8 @@ def assert_standard_contract(
     assert_artifact_bucket(template, name)
     assert_source(template, repo, base_branch)
     assert_source_backup(template, repo, source_backup, name)
+    if max_billed_actions is not None:
+        assert_billed_actions(template, max_billed_actions)
     if pull_request_checks:
         assert_pr_checks(template, gates, name, base_branch)
         assert_pr_roles_least_privilege(template, name, gates)
@@ -2450,6 +2483,7 @@ __all__ = [
     "assert_applies_plan",
     "assert_approval_brief",
     "assert_artifact_bucket",
+    "assert_billed_actions",
     "assert_builds_once",
     "assert_ci_env_on_repo_command_projects",
     "assert_commit_statuses",
@@ -2473,6 +2507,7 @@ __all__ = [
     "assert_standard_contract",
     "assert_state_bucket",
     "assert_terraform_order",
+    "billed_actions",
     "pipeline",
     "pr_projects",
     "projects",

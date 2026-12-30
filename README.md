@@ -233,6 +233,13 @@ does the install. The presets and the Terraform plan check use it; use it for `s
 synth_install=pip_install("-r requirements-pipeline.txt")
 ```
 
+### No `make` on Lambda compute
+
+`make` cannot start programs on Lambda compute (`make: python3: Operation not permitted`), so a step
+that runs it there is refused when the app synthesizes, which the pull request checks do. Write out
+the commands the target runs, or run the step on EC2 with `ec2=Ec2(...)`. A `make` inside a script is
+not seen.
+
 ### ARM (Graviton) Lambda compute (`arch`)
 
 Every Lambda step runs on ARM: synth, the pipeline update, asset publishing, the gates, the deploy,

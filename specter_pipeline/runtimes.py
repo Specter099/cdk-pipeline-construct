@@ -115,7 +115,13 @@ def python_prelude(*, ec2: bool = False) -> list[str]:
         # Image-level pip settings override the venv; drop every PIP_* variable.
         'for v in $(env | grep -oE "^PIP_[A-Z_]+"); do unset "$v"; done',
         "unset PYTHONPATH PYTHONUSERBASE",
-        "export PIP_CONFIG_FILE=/dev/null PIP_DISABLE_PIP_VERSION_CHECK=1",
+        # pip waits 15 s for more data by default, and one stall in the middle of a download fails
+        # the install: --retries covers only new requests. It failed a production run
+        # (acm-acme-cdk, December 2026). Resuming needs pip 25.1; older versions ignore it.
+        (
+            "export PIP_CONFIG_FILE=/dev/null PIP_DISABLE_PIP_VERSION_CHECK=1 "
+            "PIP_TIMEOUT=60 PIP_RESUME_RETRIES=5"
+        ),
         # On Lambda compute HOME is /tmp, so jsii (the CDK library's Node bridge)
         # defaults its package cache to /tmp/.cache, whose permissions it rejects
         # ("other users may be able to modify it"), failing `import aws_cdk`.

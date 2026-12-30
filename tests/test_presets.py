@@ -1,16 +1,20 @@
 """python_cdk_gates reproduces the shared CDK review checks, and Gate IAM/PR rules hold."""
 
+import json
 import shutil
 import subprocess
 
 import pytest
 from aws_cdk import aws_iam as iam
+from aws_cdk.assertions import Template
+from test_assembly import asm_build
 from test_pipeline import POST, _step_build
 
 from specter_pipeline import Gate, Runtime
 from specter_pipeline import presets as p
 from specter_pipeline import testing as c
 from specter_pipeline.presets import python_cdk_gates
+from specter_pipeline.runtimes import pip_install
 
 NAMES = ["lint", "sast", "tests", "dependency-audit", "cdk-synth", "access-analyzer"]
 
@@ -59,7 +63,7 @@ def test_bandit_excludes_and_requirement_paths_are_configurable():
     assert g["sast"].commands == ["bandit -r . -ll --exclude ./x"]
     assert g["dependency-audit"].commands == ["pip-audit -r infra/req.txt"]
     assert "pip install -r infra/dev.txt" in g["lint"].install[0]
-    assert "pip install -r infra/req.txt" in g["cdk-synth"].install
+    assert pip_install("-r infra/req.txt") == g["cdk-synth"].install[:2]
 
 
 def test_env_reaches_the_steps_that_run_cdk_or_tests():
@@ -108,6 +112,22 @@ def test_a_gate_with_its_own_iam_cannot_be_forced_onto_the_pr_path():
     assert Gate("g", ["true"], policy_statements=[stmt]).runs_on_pull_requests is False
     assert Gate("g", ["true"]).runs_on_pull_requests is True
     assert Gate("g", ["true"], pull_request=False).runs_on_pull_requests is False
+
+
+def test_a_gate_may_take_only_safe_permissions_to_pull_requests():
+    def gate(**kw):
+        return Gate("g", ["true"], policy_statements=[iam.PolicyStatement(**kw)], pull_request=True)
+
+    safe = "access-analyzer:CheckNoPublicAccess"
+    assert gate(actions=[safe], resources=["*"]).runs_on_pull_requests is True
+    for bad in (
+        {"actions": [safe, "s3:GetObject"], "resources": ["*"]},
+        {"actions": ["access-analyzer:*"], "resources": ["*"]},
+        {"not_actions": [safe], "resources": ["*"]},
+        {"actions": [safe], "resources": ["*"], "effect": iam.Effect.DENY},
+    ):
+        with pytest.raises(ValueError, match="cannot run on pull requests"):
+            gate(**bad)
 
 
 # --- inside a synthesized pipeline ------------------------------------------------------------
@@ -202,3 +222,54 @@ def test_lint_installs_only_the_pinned_ruff_line(tmp_path, dev, installs):
     script = "pip() { echo \"pip $*\"; }; " + ruff_install("dev.txt")
     out = subprocess.run([shutil.which("bash"), "-c", script], cwd=tmp_path, capture_output=True, text=True, check=True)
     assert out.stdout.strip() == f"pip install {installs}"
+
+
+def _analyzer_on_prs():
+    gates = python_cdk_gates(assembly=True, access_analyzer_on_pull_requests=True)
+    return gates, asm_build(assembly=p.python_cdk_assembly(), gates=gates)
+
+
+def test_access_analyzer_on_pull_requests_synthesizes_and_scans_the_pr():
+    gates, t = _analyzer_on_prs()
+    assert all(g.runs_on_pull_requests for g in gates)
+    (project,) = [
+        r["Properties"] for r in c.pr_projects(t, "demo").values()
+        if r["Properties"]["Name"] == "demo-pr-access-analyzer"
+    ]
+    cmds = json.loads(project["Source"]["BuildSpec"])["phases"]["build"]["commands"]
+    scan = next(i for i, x in enumerate(cmds) if "--fail-on-public-access" in x)
+    assert cmds.index("cdk synth") < scan
+
+
+def test_only_the_analyzers_pr_role_gets_its_one_permission():
+    gates, t = _analyzer_on_prs()
+    c.assert_pr_roles_least_privilege(t, "demo", gates)
+    with pytest.raises(AssertionError, match="PR-check role has access-analyzer"):
+        c.assert_pr_roles_least_privilege(t, "demo")  # not declared: refused as before
+    with pytest.raises(AssertionError, match="PR-check role has access-analyzer"):
+        c.assert_pr_roles_least_privilege(t, "demo", python_cdk_gates(assembly=True))
+
+    # The same permission on another check's role is refused.
+    doc = t.to_json()
+    role = next(
+        r["Properties"]["ServiceRole"]["Fn::GetAtt"][0]
+        for r in doc["Resources"].values()
+        if r["Type"] == "AWS::CodeBuild::Project" and r["Properties"].get("Name") == "demo-pr-lint"
+    )
+    doc["Resources"]["Extra"] = {
+        "Type": "AWS::IAM::Policy",
+        "Properties": {
+            "PolicyName": "x",
+            "Roles": [{"Ref": role}],
+            "PolicyDocument": {"Statement": [
+                {"Effect": "Allow", "Action": "access-analyzer:CheckNoPublicAccess", "Resource": "*"}
+            ]},
+        },
+    }
+    with pytest.raises(AssertionError, match="PR-check role has access-analyzer"):
+        c.assert_pr_roles_least_privilege(Template.from_json(doc), "demo", gates)
+
+
+def test_access_analyzer_on_pull_requests_needs_the_analyzer():
+    with pytest.raises(ValueError, match="needs access_analyzer"):
+        python_cdk_gates(access_analyzer=False, access_analyzer_on_pull_requests=True)

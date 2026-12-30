@@ -61,6 +61,34 @@ each commit **live**, **live, in <commit>** (shipped inside a later one) or **in
 deploy**, measured at the last approval stage, so a commit waiting for production reads as waiting
 even when staging already runs it.
 
+## The same change in several pipelines
+
+When the same change waits to deploy in two or more pipelines (a version update that reached every
+repo, say), the page shows one card for all of them. You pick which to include and which goes first.
+That one is approved at once; the others are approved only after its whole run has succeeded, checks
+after the deploy included. If it fails or is stopped, nothing else is approved and the rest stay
+waiting on their own cards.
+
+An approval joins a group only when all of this holds, and otherwise keeps its own card:
+
+- it is a deploy, never a change to the pipeline itself, and never a rollback;
+- it ships exactly one commit: the one before it is live, and nothing newer is running or queued;
+- every Terraform plan of the run says "no changes", none is missing, and no brief finds medium or
+  high risk;
+- this console may approve the pipeline.
+
+Groups are formed by the commit's title without its PR number. A matching title does not prove
+matching contents, so each row links to its own PR and its own changes.
+
+Nothing about approving is loosened. The page sends one ordinary approval per pipeline, so the server
+checks each one again, refuses any that changed, and writes each to the audit table, with
+`group of N` in its summary. The sign-in must still be fresh for every approval: if the first run
+takes longer than `fresh_sign_in_minutes`, the group pauses until you use your passkey again.
+With `sign_in = false` there is no sign-in to age, so it never pauses for one.
+
+The group lives in the open tab. Close the tab or stop the group and nothing more is approved; after
+30 minutes an unfinished group stops by itself. **Show separate cards** brings back the usual cards.
+
 You can **approve or reject** from the page for the pipelines listed in `approvable_pipelines` (`["*"]` means every pipeline, including ones made later);
 every other pipeline is shown read-only, with a link to the AWS console. It is not part of the
 `specter-pipeline` package: installing the construct does not pull it in.

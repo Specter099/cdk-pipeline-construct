@@ -9,7 +9,6 @@ from aws_cdk.assertions import Annotations, Match, Template
 from test_pipeline import CONN, ENV, TEST_ACCOUNT, TEST_REGION, build
 
 from ci.ci_stack import LibraryCiStack
-from claude_events.stack import PipelineEventsToClaudeStack
 from specter_pipeline import CommitStatusReporter, DeadLetters, SharedDeadLettersStack
 from specter_pipeline.dead_letters import SHARED_QUEUE_NAME
 
@@ -18,7 +17,7 @@ TOPIC_ARN = f"arn:aws:sns:{TEST_REGION}:{TEST_ACCOUNT}:alerts"
 
 @pytest.fixture(scope="module")
 def tpl() -> Template:
-    return build()
+    return build(shared_dead_letters=False)
 
 
 def _of(t: Template, kind: str) -> dict[str, dict]:
@@ -97,25 +96,17 @@ def test_a_reporter_on_its_own_makes_its_own_queue():
     _assert_every_function_is_covered(Template.from_stack(stack))
 
 
-@pytest.mark.parametrize(
-    "stack", [(LibraryCiStack, {"connection_arn": CONN}), (PipelineEventsToClaudeStack, {})]
-)
-def test_the_account_stacks_have_one_too_and_tell_a_topic_if_given(stack):
-    cls, kwargs = stack
-    t = _stack_template(cls, **kwargs)
+def test_the_ci_stack_has_one_too_and_tells_a_topic_if_given():
+    t = _stack_template(LibraryCiStack, connection_arn=CONN)
     _assert_every_function_is_covered(t)
     assert "AlarmActions" not in next(iter(_of(t, "AWS::CloudWatch::Alarm").values()))
-    t = _stack_template(cls, alarm_topic_arn=TOPIC_ARN, **kwargs)
+    t = _stack_template(LibraryCiStack, connection_arn=CONN, alarm_topic_arn=TOPIC_ARN)
     (alarm,) = _of(t, "AWS::CloudWatch::Alarm").values()
     assert alarm["AlarmActions"] == [TOPIC_ARN]
 
 
-def _shared(**kwargs) -> Template:
-    return build(shared_dead_letters=True, **kwargs)
-
-
-def test_a_pipeline_can_use_the_accounts_queue_and_alarm():
-    t = _shared()
+def test_a_pipeline_uses_the_accounts_queue_and_alarm_by_default():
+    t = build()
     assert not _of(t, "AWS::SQS::Queue") and not _of(t, "AWS::CloudWatch::Alarm")
     targets = [x for r in _of(t, "AWS::Events::Rule").values() for x in r["Targets"] if "DeadLetterConfig" in x]
     configs = _of(t, "AWS::Lambda::EventInvokeConfig").values()

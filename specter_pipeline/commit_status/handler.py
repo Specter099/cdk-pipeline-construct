@@ -397,6 +397,10 @@ def failure_summary(actions: list[dict], stage: str | None = None) -> str:
         message = (result.get("errorDetails") or {}).get("message") or result.get(
             "externalExecutionSummary"
         )
+        # An action that runs several gates: CodeBuild quotes the command that names the failed one.
+        gate = re.search(r"FAILED_GATE=([A-Za-z0-9_-]+)", message or "")
+        if gate:
+            message = f"{gate[1]} failed"
         return f"{name} failed" + (f": {message}" if message else "")
     return "Failed"
 

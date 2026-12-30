@@ -1,4 +1,5 @@
 // The console page. Everything from the API is rendered as text, never as HTML.
+import { BATCH_MINUTES, clearBatch, loadBatch, newBatch, saveBatch, stepBatch } from "./batch.js";
 import { accessToken, forgetSignIn, forgetToken, signIn, signedInRecently } from "./auth.js";
 
 const main = document.getElementById("main");
@@ -456,15 +457,12 @@ async function credentials() {
   return token && { authorization: `Bearer ${token}` };
 }
 
-// "Wait" is a rejection of the waiting run: the server knows only Approved, Rejected and ApproveLatest.
-async function decide(pipeline, w, decision, comment, confirm, latest) {
+// Sends one decision. An old sign-in comes back as the code "sign-in-again"; what to do about it is
+// the caller's choice. With the sign-in off that code never comes back: there is nothing to renew.
+async function send(pipeline, w, decision, { comment = "", confirm = "", latest = null } = {}) {
   try {
     const headers = await credentials();
-    if (!headers) return { ok: false, error: "Signing in…" };
-    const reason = comment.trim() || {
-      Wait: latest && `folded into ${latest.short}`,
-      Rejected: latest ? `rejected in the console; newest is ${latest.short}` : "rejected in the console",
-    }[decision] || "";
+    if (!headers) return { ok: false, code: "signing-in", error: "Signing in…" };
     const response = await fetch("/api/approve", {
       method: "POST",
       headers: { ...headers, "content-type": "application/json" },
@@ -475,8 +473,8 @@ async function decide(pipeline, w, decision, comment, confirm, latest) {
         action: w.action,
         execution: w.execution,
         sha: w.commit.sha,
-        decision: decision === "Wait" ? "Rejected" : decision,
-        comment: reason,
+        decision,
+        comment,
         confirm,
         newerShown: w.newer.map((c) => c.sha),
         ...(decision === "ApproveLatest" ? { latest: latest.sha } : {}),
@@ -484,18 +482,180 @@ async function decide(pipeline, w, decision, comment, confirm, latest) {
     });
     const data = await response.json().catch(() => ({}));
     if (response.ok) return { ok: true, ...data };
-    if (config.signIn !== false && (data.code === "sign-in-again" || response.status === 401)) {
-      if (signedInRecently()) {
-        return { ok: false, error: "Your sign-in is still too old. Sign out of the sign-in page, then try again." };
-      }
-      forgetToken();
-      deciding = false;
-      await signIn(config, { fresh: true }); // comes back to this page; tap again
-      return { ok: false, error: "Signing in again…" };
-    }
-    return { ok: false, code: data.code, error: data.error || `Request failed (${response.status})` };
+    const old = data.code === "sign-in-again" || response.status === 401;
+    const code = !old ? data.code : config.signIn === false ? "refused" : "sign-in-again";
+    return { ok: false, code, error: data.error || `Request failed (${response.status})` };
   } catch {
     return { ok: false, error: "Network error. Nothing may have been decided: refresh and look again." };
+  }
+}
+
+// "Wait" is a rejection of the waiting run: the server knows only Approved, Rejected and ApproveLatest.
+async function decide(pipeline, w, decision, comment, confirm, latest) {
+  const reason = comment.trim() || {
+    Wait: latest && `folded into ${latest.short}`,
+    Rejected: latest ? `rejected in the console; newest is ${latest.short}` : "rejected in the console",
+  }[decision] || "";
+  const result = await send(pipeline, w, decision === "Wait" ? "Rejected" : decision, { comment: reason, confirm, latest });
+  if (result.code !== "sign-in-again") return result;
+  if (signedInRecently()) {
+    return { ok: false, error: "Your sign-in is still too old. Sign out of the sign-in page, then try again." };
+  }
+  forgetToken();
+  deciding = false;
+  await signIn(config, { fresh: true }); // comes back to this page; tap again
+  return { ok: false, error: "Signing in again…" };
+}
+
+// --- the same change waiting in several pipelines ------------------------------------------------
+//
+// One card for approvals the server gave the same groupKey (see _group_key in model.py). One pipeline
+// goes first; the others are approved only when that run has succeeded, checks after the deploy
+// included. Each approval is still its own request: the server checks and records every one.
+
+const apart = new Set(); // groups the reader chose to see as separate cards
+const picks = new Map(); // group key -> {off: names left out, first: the one that goes first}
+
+function groupsOf(data) {
+  const found = new Map();
+  for (const p of data.pipelines) {
+    for (const w of p.waiting) {
+      if (!w.groupKey || !canApprove(p, w) || apart.has(w.groupKey)) continue;
+      found.set(w.groupKey, [...(found.get(w.groupKey) || []), { p, w }]);
+    }
+  }
+  return [...found].filter(([, items]) => items.length > 1);
+}
+
+const plainTitle = (c) => (c.pr ? c.title.replace(` (#${c.pr})`, "") : c.title);
+
+function groupCard(key, items) {
+  const pick = picks.get(key) || { off: new Set(), first: null };
+  picks.set(key, pick);
+  const chosen = () => items.filter(({ p }) => !pick.off.has(p.name));
+  const leader = () => chosen().find(({ p }) => p.name === pick.first) || chosen()[0];
+  const go = el("button", { class: "approve big" });
+  const first = el("select", { id: "goes-first" });
+  const slot = el("div");
+
+  function sync() {
+    const list = chosen();
+    const lead = leader() || {};
+    first.replaceChildren(...list.map(({ p }) => el("option", { value: p.name, selected: p === lead.p }, p.name)));
+    first.disabled = list.length < 2;
+    go.disabled = list.length < 2;
+    go.textContent = list.length < 2 ? "Pick at least two" : `Deploy ${list.length}, one first`;
+  }
+  // a redraw would close an open list
+  first.addEventListener("focus", () => (deciding = true));
+  first.addEventListener("blur", () => (deciding = !slot.hidden && slot.children.length > 0));
+  first.addEventListener("change", () => (pick.first = first.value));
+
+  const rows = items.map(({ p, w }) => {
+    const box = el("input", { type: "checkbox", checked: !pick.off.has(p.name), "aria-label": p.name });
+    box.addEventListener("change", () => {
+      if (box.checked) pick.off.delete(p.name);
+      else pick.off.add(p.name);
+      sync();
+    });
+    const changes = compareUrl(w.commit, w.live);
+    return el("li", {},
+      el("label", { class: "pick" }, box, el("span", { class: "name" }, p.name)),
+      el("div", { class: "links" },
+        link(w.commit.url, prName(w.commit), "chip"),
+        changes && link(changes, "Changes", "chip"),
+        w.plans.length > 0 && el("span", { class: "chip" }, "Terraform: no changes")),
+      el("div", { class: "mut small" }, `waiting ${ago(w.since)}${w.expires ? `, ${until(w.expires) === "expired" ? "expired" : `expires ${until(w.expires)}`}` : ""}`));
+  });
+
+  const choices = el("div", { class: "choices" }, go,
+    el("button", { class: "ghost", onclick: () => { apart.add(key); refresh(); } }, "Show separate cards"));
+  const setup = el("div", {}, el("label", { for: "goes-first" }, "Goes first"), first, choices);
+  go.addEventListener("click", () => {
+    const list = chosen();
+    if (list.length < 2) return;
+    const lead = leader();
+    const close = () => { deciding = false; setup.hidden = false; slot.replaceChildren(); };
+    deciding = true;
+    setup.hidden = true;
+    slot.replaceChildren(el("div", { class: "panel" },
+      el("p", {}, `Deploy to ${lead.p.name} now, then to ${list.length - 1} more once that run succeeds: ` +
+        `${list.filter((i) => i !== lead).map(({ p }) => p.name).join(", ")}.`),
+      el("div", { class: "actions" },
+        el("button", { class: "ghost", onclick: close }, "Cancel"),
+        el("button", { class: "approve", onclick: async () => {
+          close();
+          saveBatch(newBatch(plainTitle(lead.w.commit), lead, list.filter((i) => i !== lead)));
+          await refresh();
+        } }, `Yes, deploy ${list.length}`))));
+  });
+  sync();
+  return el("section", { class: "card approval group" },
+    el("div", { class: "row" }, el("span", { class: "eyebrow" }, `${items.length} pipelines · ${items[0].w.stage}`)),
+    el("h3", { class: "ask" }, `Deploy "${plainTitle(items[0].w.commit)}" to ${items.length} pipelines?`),
+    el("p", { class: "why" }, "Each deploy ships only this one change. They are grouped by title: open Changes to compare the contents."),
+    items.some(({ p }) => p.pathFilters) && el("p", { class: "mut small" },
+      "Merges that changed only ignored paths start no run, so they aren't listed. They still deploy."),
+    el("ul", { class: "picks" }, ...rows), setup, slot);
+}
+
+const NEXT = {
+  start: () => "Sending the first approval…",
+  first: (b) => `Waiting for ${b.items[0].name} to finish. The others are approved only if it succeeds.`,
+  rest: () => "The first one succeeded. Approving the others…",
+  paused: (b) => `${b.items[0].name} succeeded, but your sign-in is too old to approve the others. Confirm it is you to go on.`,
+  done: () => "Every approval in this group has been sent or left out.",
+  stopped: (b) => `Stopped: ${b.why} Whatever was not approved is still waiting.`,
+};
+
+function batchCard(batch, data) {
+  const run = (item) => {
+    const p = data.pipelines.find((other) => other.name === item.name);
+    return ((p && p.history) || []).flatMap((row) => row.runs).find((r) => r.id === item.execution);
+  };
+  const over = batch.phase === "done" || batch.phase === "stopped";
+  const status = (item) => {
+    if (item.sent === "approved") return `approved, ${human((run(item) || {}).status || "InProgress")}`;
+    if (item.sent) return item.sent;
+    return over ? "not approved" : "waiting its turn";
+  };
+  const end = () => { clearBatch(); refresh(); };
+  return el("section", { class: "card approval group" },
+    el("div", { class: "eyebrow" }, `${batch.items.length} pipelines`),
+    el("h3", { class: "ask" }, batch.title),
+    el("p", { class: "why" }, NEXT[batch.phase](batch)),
+    el("ul", { class: "picks" }, ...batch.items.map((item) =>
+      el("li", { class: "row" }, link(`#pipeline/${encodeURIComponent(item.name)}`, item.name, "name"),
+        el("span", { class: "mut small" }, status(item))))),
+    !over && el("p", { class: "mut small" },
+      `Keep this page open. If you leave, nothing more is approved until you come back, and after ${BATCH_MINUTES} minutes it stops.`),
+    el("div", { class: "choices" },
+      batch.phase === "paused" && el("button", { class: "approve big", onclick: async () => {
+        saveBatch({ ...batch, phase: "rest" });
+        forgetToken();
+        await signIn(config, { fresh: true });
+      } }, "Confirm and approve the others"),
+      el("button", { class: "ghost", onclick: end }, over ? "Close" : "Stop here, leave the rest waiting")));
+}
+
+let stepping = false;
+// Moves a running group on by what the page has just read. True when something was sent.
+async function advance(data) {
+  const batch = loadBatch();
+  if (!batch || stepping) return false;
+  stepping = true;
+  try {
+    return await stepBatch(batch, data, {
+      send: (p, w, comment) => send(p, w, "Approved", { comment }),
+      signInAgain: async () => {
+        if (signedInRecently()) return false;
+        forgetToken();
+        await signIn(config, { fresh: true });
+        return true;
+      },
+    });
+  } finally {
+    stepping = false;
   }
 }
 
@@ -510,7 +670,17 @@ function stripOf(p) {
 }
 
 function inbox(data) {
-  const waiting = data.pipelines.flatMap((p) => p.waiting.map((w) => approval(p, w)));
+  const batch = loadBatch();
+  // a running group speaks for its approvals; so does a group card
+  const spoken = new Set(batch && !["done", "stopped"].includes(batch.phase) ? batch.items.map((i) => i.execution) : []);
+  const rest = { pipelines: data.pipelines.map((p) => ({ ...p, waiting: p.waiting.filter((w) => !spoken.has(w.execution)) })) };
+  const groups = batch ? [] : groupsOf(rest); // one group at a time
+  const grouped = new Set(groups.flatMap(([, items]) => items.map(({ w }) => w)));
+  const waiting = [
+    ...groups.map(([key, items]) => groupCard(key, items)),
+    ...rest.pipelines.flatMap((p) => p.waiting.filter((w) => !grouped.has(w)).map((w) => approval(p, w))),
+  ];
+  const left = rest.pipelines.reduce((n, p) => n + p.waiting.length, 0);
   const count = (s) => data.pipelines.filter((p) => p.status === s).length;
   const order = { waiting: 0, failed: 1, unknown: 2, running: 3, ok: 4 };
   const cards = [...data.pipelines]
@@ -528,13 +698,14 @@ function inbox(data) {
     el("div", { class: "tiles" },
       ...[["waiting", "Waiting"], ["failed", "Failed"], ["running", "Running"], ["ok", "Healthy"]].map(([k, label]) =>
         el("div", { class: `tile ${k}` }, el("b", {}, String(count(k))), el("span", {}, label)))),
-    waiting.length
-      ? el("h2", {}, waiting.length === 1 ? "Waiting for you" : `${waiting.length} waiting for you`)
-      : el("div", { class: "card empty" }, el("span", { class: "big" }, "✓"), "Nothing is waiting for approval."),
+    batch && batchCard(batch, data),
+    left
+      ? el("h2", {}, left === 1 ? "Waiting for you" : `${left} waiting for you`)
+      : !batch && el("div", { class: "card empty" }, el("span", { class: "big" }, "✓"), "Nothing is waiting for approval."),
     ...waiting,
     el("h2", {}, "Pipelines"),
     ...(cards.length ? cards : [el("p", { class: "mut" }, "No pipelines found.")]),
-  ];
+  ].filter(Boolean);
 }
 
 function detail(p) {
@@ -592,6 +763,11 @@ function showStale() {
   }
 }
 
+async function read(path, headers) {
+  const response = await fetch(path, { headers, cache: "no-store" });
+  return { response, data: response.status === 401 && config.signIn !== false ? null : await response.json() };
+}
+
 async function refresh() {
   clearTimeout(timer);
   if (deciding) return;
@@ -600,16 +776,12 @@ async function refresh() {
     const headers = await credentials();
     if (!headers) return;
     const name = location.hash.startsWith("#pipeline/") ? decodeURIComponent(location.hash.slice("#pipeline/".length)) : null;
-    const response = await fetch(name ? `/api/pipelines/${encodeURIComponent(name)}` : "/api/overview", {
-      headers,
-      cache: "no-store",
-    });
+    const { response, data } = await read(name ? `/api/pipelines/${encodeURIComponent(name)}` : "/api/overview", headers);
     if (response.status === 401 && config.signIn !== false) {
       forgetSignIn();
       await signIn(config); // the pool's session usually makes this silent
       return;
     }
-    const data = await response.json();
     if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
     if (mine !== generation || deciding) return; // the view changed, or a decision started, while loading
     main.replaceChildren(...(name ? detail(data) : inbox(data)));
@@ -618,6 +790,12 @@ async function refresh() {
     lastGood = Date.now();
     banner.hidden = true;
     document.body.classList.remove("stale");
+    if (loadBatch()) {
+      const all = name ? await read("/api/overview", headers) : { response, data };
+      if (all.response.ok && (await advance(all.data)) && !name && mine === generation && !deciding) {
+        main.replaceChildren(...inbox(all.data));
+      }
+    }
   } catch (error) {
     banner.hidden = false;
     banner.textContent = error.message;

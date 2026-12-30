@@ -28,6 +28,37 @@ from .runtimes import NODE_HOME, Runtime
 #: the ambient interpreter instead of building their own .venv.
 BASE_ENV = {"CI": "true"}
 
+#: Permissions a gate may take onto pull requests, where the PR head's code can use them. Only calls
+#: that read and change nothing in the account belong here. CheckNoPublicAccess judges the policy
+#: text it is sent: the worst a pull request can do with it is spend a fraction of a cent per call.
+PR_SAFE_ACTIONS = frozenset({"access-analyzer:CheckNoPublicAccess"})
+
+
+def pr_safe(statement: iam.PolicyStatement) -> bool:
+    """Whether the statement only allows actions in ``PR_SAFE_ACTIONS``."""
+    return (
+        statement.effect is iam.Effect.ALLOW
+        and bool(statement.actions)
+        and not statement.not_actions
+        and set(statement.actions) <= PR_SAFE_ACTIONS
+    )
+
+
+#: ``make`` where a shell would run it: at the start of a command, by name or path, also after
+#: variables, a keyword or a wrapper such as ``time``, and inside ``sh -c '...'``. Words such as
+#: "make" in a message or a package list, and names such as cmake or make.py, do not count.
+_MAKE = re.compile(
+    r"""(?:^|[;&|(){}`!\n]|\b(?:ba)?sh\s+-\w*c\s+["'])\s*"""
+    r"(?:(?:then|do|else|if|while|until|time|env|exec|command|nice|timeout\s+\w+|\w+=\S*)\s+)*"
+    r"(?:[\w./-]*/)?g?make(?=$|[\s;&|)}`\"'])"
+)
+
+
+def runs_make(command: str) -> bool:
+    """True when ``command`` runs make. A text match to catch a mistake early, not a shell parse:
+    it cannot see into scripts or variables."""
+    return bool(_MAKE.search(command))
+
 
 def validate_name(kind: str, name: str) -> None:
     """Step names become CodePipeline action and CodeBuild project names."""
@@ -75,6 +106,13 @@ class _Step:
             raise TypeError(f"{self._kind} {self.name!r}: go must be True or False")
         if self.ec2 is None:
             compute_type(self.memory_gb)  # validates; on EC2 the size sets memory instead
+            for command in [*self.install, *self.commands]:
+                if runs_make(command):
+                    raise ValueError(
+                        f"{self._kind} {self.name!r}: {command!r} runs make, which cannot start "
+                        "programs on Lambda compute (\"Operation not permitted\"). Write out the "
+                        "commands the make target runs, or run the step on EC2 with ec2=Ec2(...)"
+                    )
 
     def _needs_commands(self) -> bool:
         return True
@@ -90,8 +128,9 @@ class Gate(_Step):
 
     ``policy_statements`` grant the step's role extra AWS permissions (for example an
     analyzer API). The PR-check path runs the code of the PR head, so a gate that has its
-    own AWS permissions is NOT run there unless you say so, and saying so is refused:
-    ``pull_request`` defaults to "yes if the gate has no policy statements".
+    own AWS permissions is NOT run there: ``pull_request`` defaults to "yes if the gate has no
+    policy statements". ``pull_request=True`` is refused for a gate with permissions, unless they
+    are all in ``PR_SAFE_ACTIONS``; the PR check's role then gets them too.
 
     ``uses_assembly`` mounts the cloud assembly the pipeline deploys (``cdk.out``) into the
     gate's working directory, so the gate inspects the exact templates that ship instead of
@@ -107,7 +146,9 @@ class Gate(_Step):
     action for at least a minute, so four ten-second checks cost four minutes apart and one
     together. Each gate still runs in a subshell of its own, all of them run even when one fails,
     and the action fails if any did, naming which. Pull requests are not affected: every gate
-    keeps its own check and status there.
+    keeps its own check and status there. The group runs on the smallest runtime that has every
+    member's tools (Python and Node checks share Python+Node). Its gates run in the order given and
+    share one venv, so put the one with the most dependencies, usually the tests, first.
     """
 
     pull_request: bool | None = None
@@ -135,10 +176,10 @@ class Gate(_Step):
                 f"gate {self.name!r}: approval_summary_file must be a relative path below the "
                 f"source, got {self.approval_summary_file!r}"
             )
-        if self.pull_request and self.policy_statements:
+        if self.pull_request and not all(pr_safe(s) for s in self.policy_statements):
             raise ValueError(
                 f"gate {self.name!r} has its own IAM permissions and cannot run on pull requests: "
-                "that path executes the PR head's code"
+                f"that path executes the PR head's code (allowed there: {sorted(PR_SAFE_ACTIONS)})"
             )
         if self.group is not None:
             validate_name("gate group", self.group)
@@ -175,9 +216,37 @@ def _grouped_commands(gate: Gate) -> str:
     return "\n".join(lines)
 
 
+def _fail_as(name: str) -> str:
+    """Stop the action if this gate failed. CodeBuild's error quotes the command that stopped it, so
+    the failure email and the GitHub status can say which gate it was (they look for
+    ``FAILED_GATE=``)."""
+    return f'FAILED_GATE={name}; case "${_GROUP_FAILED} " in *" $FAILED_GATE "*) exit 1;; esac'
+
+
+#: The runtimes whose tools each runtime has.
+_HAS_TOOLS_OF = {
+    Runtime.PYTHON: {Runtime.PYTHON},
+    Runtime.NODE: {Runtime.NODE},
+    Runtime.TERRAFORM: {Runtime.TERRAFORM, Runtime.PYTHON},
+    Runtime.PYTHON_NODE: {Runtime.PYTHON_NODE, Runtime.PYTHON, Runtime.NODE},
+}
+
+
+def _group_runtime(group: str, members: Sequence[Gate]) -> Runtime:
+    """The smallest runtime with the tools of every member."""
+    needed = {member.runtime for member in members}
+    for runtime, tools in _HAS_TOOLS_OF.items():
+        if needed <= tools:
+            return runtime
+    raise ValueError(
+        f"gate group {group!r}: no runtime has the tools of all of "
+        f"{sorted(runtime.value for runtime in needed)}"
+    )
+
+
 def pipeline_gates(gates: Sequence[Gate]) -> list[Gate]:
     """The gates as the pipeline runs them: each ``group`` becomes one gate named after it, where
-    its first member was. Gates of a group need the same runtime; the action gets the largest
+    its first member was. The action gets a runtime with every member's tools, and the largest
     memory any of them asks for."""
     groups: dict[str, list[Gate]] = {}
     for gate in gates:
@@ -194,17 +263,16 @@ def pipeline_gates(gates: Sequence[Gate]) -> list[Gate]:
             continue
         if gate.group in alone:
             raise ValueError(f"gate group {gate.group!r} has the name of a gate outside it")
-        if len({member.runtime for member in members}) > 1:
-            raise ValueError(f"gate group {gate.group!r}: its gates need the same runtime")
         merged.append(
             Gate(
                 gate.group,
                 [
                     f"{_GROUP_FAILED}=",
                     *(_grouped_commands(member) for member in members),
-                    f'test -z "${_GROUP_FAILED}" || {{ echo "failed:${_GROUP_FAILED}"; exit 1; }}',
+                    f'test -z "${_GROUP_FAILED}" || echo "failed:${_GROUP_FAILED}"',
+                    *(_fail_as(member.name) for member in members),
                 ],
-                gate.runtime,
+                _group_runtime(gate.group, members),
                 memory_gb=max(member.memory_gb for member in members),
                 uses_assembly=any(member.uses_assembly for member in members),
                 go=any(member.go for member in members),

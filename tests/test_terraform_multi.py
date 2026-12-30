@@ -106,7 +106,7 @@ def test_secrets_reach_only_their_roots_plan_and_deploy(tpl):
         assert _buildspec_secrets(tpl, step) == {"GITHUB_TOKEN": GH}
     for step in ("Plan-edge", "Deploy-edge"):
         assert _buildspec_secrets(tpl, step) == {"METAL_AUTH_TOKEN": EQX}
-    for step in ("Plan-network", "Deploy-network", "Gate-tf-plan-check-github", "Gate-tf-validate"):
+    for step in ("Plan-network", "Deploy-network", "Gate-tf-plan-check-github", "Gate-tf-static"):
         assert not _buildspec_secrets(tpl, step), step
     for proj in c.projects(tpl).values():
         env = proj["Properties"]["Environment"].get("EnvironmentVariables", [])
@@ -223,7 +223,7 @@ def _widen_secret_grant(step):
     [
         (lambda r: _deploy_actions(r)["Deploy-github"].__setitem__("RunOrder", _deploy_actions(r)["Deploy-network"]["RunOrder"]),
          None, "not strictly in the order"),
-        (_grant_secret_to("Gate-tf-validate"), GITHUB, "can read github's secret"),
+        (_grant_secret_to("Gate-tf-static"), GITHUB, "can read github's secret"),
         (_grant_secret_to("Plan-network"), GITHUB, "can read github's secret"),
         (_secret_env_on("Gate-tf-plan-check-github"), GITHUB, "besides CI=true"),
         (_secret_env_on("Deploy-github"), GITHUB, "environment differs"),
@@ -309,7 +309,7 @@ def _key(res, key):
         ("Plan-github", "s3:GetObject", "*", "can read network's"),
         ("Deploy-github", "s3:DeleteObject", "network/terraform.tfstate.tflock", "release the lock of network's"),
         ("Plan-github", "s3:PutObject", "network/terraform.tfstate.tflock", "take the lock of network's"),
-        ("Gate-tf-validate", "s3:GetObject", "network/terraform.tfstate", "can read network's"),
+        ("Gate-tf-static", "s3:GetObject", "network/terraform.tfstate", "can read network's"),
     ],
 )
 def test_one_root_cannot_reach_another_roots_state_or_lock(step, action, key, message):
@@ -358,11 +358,11 @@ def test_a_named_template_secret_matching_a_roots_secret_is_caught():
 
 def test_a_gate_with_buildspec_secrets_fails_the_contract():
     def change(res):
-        p = _project(res, "Gate-tf-validate")
+        p = _project(res, "Gate-tf-static")
         spec = json.loads(p["Source"]["BuildSpec"])
         spec["env"] = {"secrets-manager": {"GITHUB_TOKEN": GH}}
         p["Source"]["BuildSpec"] = json.dumps(spec)
-    with pytest.raises(AssertionError, match="Gate-tf-validate reads Secrets Manager secrets"):
+    with pytest.raises(AssertionError, match="Gate-tf-static reads Secrets Manager secrets"):
         c.assert_standard_contract(mutated(change), post_deploy=[POST], repo=REPO, gates=GATES, terraform=ROOTS)
 
 

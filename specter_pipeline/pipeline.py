@@ -103,6 +103,7 @@ from .runtimes import (
     Runtime,
     cdk_cli_install,
     join,
+    pip_install,
     prelude,
 )
 from .self_update import ApprovedSelfUpdate
@@ -259,7 +260,7 @@ class StandardPipeline(Construct):
         arch: Arch = Arch.ARM64,
         source_backup: SourceBackup | None = None,
         name: str | None = None,
-        shared_dead_letters: bool = False,
+        shared_dead_letters: bool = True,
     ) -> None:
         super().__init__(scope, construct_id)
         if not isinstance(arch, Arch):
@@ -605,7 +606,7 @@ class StandardPipeline(Construct):
                     input=plans[root.name],
                     commands=join(
                         prelude(Runtime.PYTHON, node_version, arch=arch),
-                        [f"pip install {TF_CHECKOV}"],
+                        pip_install(TF_CHECKOV),
                         plan_check_commands(root, root.path),
                     ),
                     env={

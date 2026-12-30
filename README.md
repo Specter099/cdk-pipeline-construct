@@ -159,7 +159,7 @@ Lambda compute has no instance, so there is no EC2 user data. The per-repo hooks
 | Repo name longer than 23 characters | `StandardPipeline(name="short-name")`: AWS resource names (and the cost tag) use it; GitHub still sees the real repo |
 | Go on Lambda compute | `Gate(go=True)`, and on `Assembly`, `DeployStep`, `PostDeployStep` (see "Runtimes") |
 | Several small checks in one billed action | `Gate(group="quick-checks")` (below) |
-| One dead-letter alarm for all pipelines | `StandardPipeline(shared_dead_letters=True)` (see "Results on GitHub") |
+| A dead-letter queue and alarm of its own | `StandardPipeline(shared_dead_letters=False)` (see "Results on GitHub") |
 | x86 instead of the half-price ARM default | `StandardPipeline(arch=Arch.X86_64)` (below) |
 | Back up each run's code to S3 | `StandardPipeline(source_backup=SourceBackup(bucket="..."))` (below) |
 | Back up the Git history too | `SourceBackup(..., history_schedule="cron(17 3 * * ? *)")` (below) |
@@ -200,7 +200,7 @@ activation. Then group Cost Explorer by tag `specter:pipeline`, or filter one pi
 | ARM Lambda compute | on | Half the price of x86 per GB-second |
 | Small preset checks share one action | on with `python_cdk_gates()` | CodePipeline bills each action at least one minute ($0.002) |
 | Lambda instead of EC2 | on | Billed per second, not per started minute. Use `ec2=` only for Docker or steps over 15 minutes |
-| Shared dead-letter alarm | off: `shared_dead_letters=True` | Saves $0.10 a month per pipeline, needs the shared stack first |
+| Shared dead-letter alarm | on | Saves $0.10 a month per pipeline. The account needs the shared queue first (see "Results on GitHub") |
 | Cost alert | off: `monthly_budget_usd=5` | Emails the pipeline's topic when its cost climbs |
 
 A repo's pipeline also runs on every merge, so batch dependency updates (Dependabot `interval:
@@ -210,13 +210,35 @@ monthly` with `groups`). Dependabot security updates ignore the interval and sti
 
 Gates with the same `group` run as one pipeline action, `Gate-<group>`. Each gate still runs in a
 subshell of its own (its directory and environment do not reach the next), every one of them runs
-even when an earlier one fails, and the action fails if any did, ending its log with
-`failed: <gates>`. They need the same runtime, and a gate with `ec2`, `policy_statements` or
+even when an earlier one fails, and the action fails if any did. Its log ends with
+`failed: <gates>`, and the failure email and the GitHub status name the first of them. The group gets a runtime with every member's tools (a Python and a Node check
+share Python+Node; no runtime has both Terraform and Node). Its gates share one venv and run in the
+order given, so put the one with the most dependencies, usually the tests, first. A gate with `ec2`, `policy_statements` or
 `approval_summary_file` cannot join. If one of them reads the assembly, the whole group waits for it.
 Pull requests are not affected: each gate keeps its own check and status there.
 
 `python_cdk_gates()` groups `lint`, `sast`, `dependency-audit` and, with `assembly=True`,
-`cdk-synth` as `quick-checks`. `group=None` keeps them apart.
+`cdk-synth` as `quick-checks`; `group_tests=True` adds `tests`. `terraform_gates()` groups `tf-fmt`
+and `tf-validate` as `tf-static`. `group=None` keeps them apart.
+
+### Fast installs (`pip_install`)
+
+`specter_pipeline.runtimes.pip_install("-r requirements.txt")` returns install commands that use uv:
+about 3 s for a CDK app's requirements, where pip takes 14 to 30 on Lambda compute. CodePipeline
+bills each action by the started minute, so that is often a whole minute per action. If uv fails, pip
+does the install. The presets and the Terraform plan check use it; use it for `synth_install`, an
+`Assembly` and your own gates too:
+
+```python
+synth_install=pip_install("-r requirements-pipeline.txt")
+```
+
+### No `make` on Lambda compute
+
+`make` cannot start programs on Lambda compute (`make: python3: Operation not permitted`), so a step
+that runs it there is refused when the app synthesizes, which the pull request checks do. Write out
+the commands the target runs, or run the step on EC2 with `ec2=Ec2(...)`. A `make` inside a script is
+not seen.
 
 ### ARM (Graviton) Lambda compute (`arch`)
 
@@ -367,8 +389,11 @@ GATES = python_cdk_gates(env={"JSII_SILENCE_WARNING_UNTESTED_NODE_VERSION": "1"}
 * The Access Analyzer gate fetches the shared script at a pinned commit and verifies a committed
   SHA-256 before running it. It has its own IAM (`access-analyzer:CheckNoPublicAccess`; the AWS
   reference lists no resource types, so `*` is required) and therefore **does not run on pull
-  requests**: that path executes the PR head's code. `Gate(policy_statements=...)` followed by
-  `pull_request=True` is refused.
+  requests** by default: that path executes the PR head's code. With
+  `python_cdk_gates(access_analyzer_on_pull_requests=True)` it does, so a resource that would be
+  public fails the pull request, not the pipeline after the merge. The PR check's role then holds
+  that one action, which judges the policy text it is sent and reads nothing in the account.
+  `pull_request=True` on a gate with any other permission is refused (`gate.PR_SAFE_ACTIONS`).
 * Not reproduced: CDK Nag (informational in the shared workflow), the PR diff comment (needs a
   GitHub write token; PR checks report a commit status per gate instead), CI log shipping
   (CodeBuild already writes every build to CloudWatch Logs).
@@ -653,33 +678,6 @@ StandardPipeline(..., terraform=TerraformRoot("infra"), approval_brief=True)
 
 Not yet: CDK deploys (there is no saved plan to read), and a cost estimate.
 
-## Pipeline events to Claude
-
-`claude_events/` is a separate, account-level stack (not part of `StandardPipeline`) that tells a
-Claude scheduled task about pipeline events, so Claude can debug and fix failures:
-
-* **FAILED**: the failed action, why, the commit, and the last 150 lines of its CodeBuild log
-  (credential-looking strings masked, and the log marked as data, not instructions), plus how many
-  times this pipeline failed today.
-* **APPROVAL WAITING**: what is waiting, with any Terraform plan summary. Claude never approves.
-* **RECOVERED**: a success that follows a reported failure. Other successes send nothing.
-
-Every pipeline in the account is covered; tag a pipeline `specter:claude=off` to leave it out. A
-rejected or expired approval is not sent as a failure. A DynamoDB table sends each event once.
-
-The fire URL and token live only in Secrets Manager, as one JSON secret (default name
-`claude/pipeline-events-fire`), because this repository is public. Until it exists, events are
-logged and dropped.
-
-```bash
-aws secretsmanager create-secret --name claude/pipeline-events-fire \
-  --secret-string '{"url":"https://api.anthropic.com/v1/claude_code/routines/trig_.../fire","token":"sk-ant-oat01-..."}'
-cdk -a "python3 claude_events/app.py" deploy -c console_url=https://<your pipeline console>
-```
-
-An event that could not be sent after three tries is kept for 14 days in the stack's dead-letter
-queue, with an alarm. Add `-c alarm_topic_arn=<SNS topic ARN>` to have the alarm sent somewhere.
-
 ## Contract tests: `specter_pipeline.testing`
 
 Every consumer must prove the same things about its pipeline. Instead of copying a test file:
@@ -874,23 +872,28 @@ name, not a custom one), and the CodeConnections app's token cannot be obtained 
 
 **When GitHub does not answer.** An expired token is renewed and the request sent again. On a rate
 limit or a server error the function fails and Lambda runs it again after one and two more minutes.
-An event that still fails is kept for 14 days in the pipeline's dead-letter queue (`DeadLetters`),
-and an alarm on that queue alerts the notification topic. The email function shares the queue. Each
+An event that still fails is kept for 14 days in a dead-letter queue (`DeadLetters`), and an alarm
+on that queue sends an email. The email function uses the same queue. Each
 message holds the event (`requestPayload`), the function (`requestContext.functionArn`) and the
 error (`responsePayload`); invoke that function with that event to post the result after all. The
 alarm costs $0.10 a month.
 
-**One alarm for every pipeline.** With `shared_dead_letters=True` a pipeline makes no queue or alarm
-and sends its failed events to the account's queue, `specter-pipeline-dead-letters`. The message
-names the function, and so the pipeline. Deploy the shared stack first, once per account and region
-(a pipeline that opts in before it exists fails to deploy or drops its failed events):
+**One alarm for every pipeline.** By default a pipeline makes no queue or alarm of its own and sends
+its failed events to the account's queue, `specter-pipeline-dead-letters`. The message names the
+function, and so the pipeline. The queue must exist first, once per account and region (without it a
+pipeline fails to deploy or drops its failed events). Deploy the shared stack, unless another stack in
+the account already makes that queue:
 
 ```bash
 cdk -a "python3 shared_alarm/app.py" deploy -c notification_emails=<address>
 ```
 
-Then confirm the subscription email. Opting in deletes the pipeline's own queue, with any events still
-in it, so look there first. The alarm email comes from the shared topic, not the pipeline's.
+Then confirm the subscription email. The alarm email comes from the shared topic, not the pipeline's.
+In an account without the shared queue, or for an alarm on the pipeline's own topic, set
+`shared_dead_letters=False`.
+
+**Moving from 0.17 or older.** The update deletes the pipeline's own queue, with any events still in
+it, and its alarm. Look in the queue before you approve the update.
 
 ## Approvals and notifications
 

@@ -115,7 +115,13 @@ def python_prelude(*, ec2: bool = False) -> list[str]:
         # Image-level pip settings override the venv; drop every PIP_* variable.
         'for v in $(env | grep -oE "^PIP_[A-Z_]+"); do unset "$v"; done',
         "unset PYTHONPATH PYTHONUSERBASE",
-        "export PIP_CONFIG_FILE=/dev/null PIP_DISABLE_PIP_VERSION_CHECK=1",
+        # pip waits 15 s for more data by default, and one stall in the middle of a download fails
+        # the install: --retries covers only new requests. It failed a production run
+        # (acm-acme-cdk, December 2026). Resuming needs pip 25.1; older versions ignore it.
+        (
+            "export PIP_CONFIG_FILE=/dev/null PIP_DISABLE_PIP_VERSION_CHECK=1 "
+            "PIP_TIMEOUT=60 PIP_RESUME_RETRIES=5"
+        ),
         # On Lambda compute HOME is /tmp, so jsii (the CDK library's Node bridge)
         # defaults its package cache to /tmp/.cache, whose permissions it rejects
         # ("other users may be able to modify it"), failing `import aws_cdk`.
@@ -250,6 +256,20 @@ def go_prelude(arch: Arch = Arch.X86_64, version: str = DEFAULT_GO_VERSION) -> l
         f"export PATH={_GO_ROOT}/bin:$PATH GOPATH=/tmp/gopath GOCACHE=/tmp/gocache",
         "go version",
     ]
+
+
+#: uv, for ``pip_install``. An exact version, like every other tool a step installs.
+UV = "uv==0.14.0"
+
+
+def pip_install(*args: str) -> list[str]:
+    """``pip install <args>``, once per argument and in that order, done by uv. It takes about 3 s
+    for a CDK app's requirements where pip takes 14 to 30 on Lambda compute. CodePipeline bills each
+    action by the started minute, so that is often a whole minute.
+
+    It installs into the step's active venv. If uv fails for any reason, pip does the install, so
+    Synth, which has to work for a pipeline to be able to repair itself, never depends on uv."""
+    return [f"pip install {UV} || true", *(f"uv pip install {a} || pip install {a}" for a in args)]
 
 
 def cdk_cli_install(version: str = DEFAULT_CDK_CLI_VERSION) -> list[str]:

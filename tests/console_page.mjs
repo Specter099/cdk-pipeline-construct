@@ -28,6 +28,7 @@ const input = JSON.parse(readFileSync(0, "utf8"));
 const setTimeoutReal = globalThis.setTimeout;
 const byId = {};
 const posts = [];
+const visits = []; // the timings it sent along
 const reads = []; // what the page asked the API for
 const authorized = []; // requests that carried a sign-in token
 let tokenRequests = 0;
@@ -60,6 +61,7 @@ Object.assign(globalThis, {
     if (url.endsWith("/oauth2/token")) return reply({ access_token: "t", expires_in: 900, refresh_token: "r" });
     if (url === "/api/approve") {
       posts.push(JSON.parse(options.body));
+      if (input.slowApproval) await new Promise(() => {});
       const refused = ((input.replies || {})[posts.at(-1).pipeline] || []).shift();
       if (refused) return { ok: false, status: refused.status, json: async () => refused };
       return reply({ decision: posts.at(-1).decision });
@@ -67,7 +69,8 @@ Object.assign(globalThis, {
     if (input.apiStatus) return { ok: false, status: input.apiStatus, json: async () => ({ error: "refused" }) };
     while (held) await new Promise((resolve) => setTimeoutReal(resolve, 1));
     const now = frames[Math.min(frame, frames.length - 1)];
-    reads.push(url);
+    reads.push(url.replace(/[?&]took=.*/, ""));
+    if (url.includes("took=")) visits.push(url.split("took=")[1]);
     if (url.startsWith("/api/pipelines/")) return reply({ asOf: "2026-12-03T15:00:00+00:00", ...now.find((p) => url.endsWith(`/${p.name}`)) });
     const version = input.config?.live && !input.noVersion ? `v${Math.min(frame, frames.length - 1)}` : undefined;
     if (version && url.includes(`seen=${version}`)) return reply({ asOf: "2026-12-03T15:00:01+00:00", same: true, version });
@@ -132,7 +135,8 @@ for (const step of input.script || []) {
   if (step.press) {
     const button = everywhere("button").find((n) => n.textContent === step.press);
     if (!button) throw new Error(`no button in view: ${step.press}`);
-    await button.fire("click");
+    if (input.slowApproval) button.fire("click");
+    else await button.fire("click");
   }
   if (step.untick) {
     const box = everywhere("input").find((n) => n.attributes["aria-label"] === step.untick);
@@ -152,7 +156,7 @@ if (input.frames) {
     cards: cards.map((n) => clean(text(n))),
     buttons: everywhere("button").map((n) => n.textContent),
     page: clean(text(byId.main)),
-    posts, left, authorized, tokenRequests, kept, reads, pause: pause / 1000,
+    posts, left, authorized, tokenRequests, kept, reads, visits, pause: pause / 1000,
     inert: cards.map((n) => Boolean(n.inert)),
     asof: byId.asof ? clean(text(byId.asof)) : "",
   }));

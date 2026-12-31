@@ -14,6 +14,8 @@ again in both functions, is the only way in.
 
 from __future__ import annotations
 
+import re
+import subprocess
 from pathlib import Path
 
 import aws_cdk as cdk
@@ -43,6 +45,7 @@ from constructs import Construct
 
 from console.client_certs import ClientCertificates
 from console.settings import Settings
+from specter_pipeline.brief import bedrock_policy
 
 HERE = Path(__file__).parent
 
@@ -69,6 +72,18 @@ ORIGIN_HEADER = "X-Origin-Verify"
 
 #: How often the open page looks for changes with live_updates on.
 LIVE_POLL_SECONDS = 2
+
+
+def _release() -> str:
+    """The last commit that changed the console, so a slow visit can be traced to it. "" outside git."""
+    try:
+        found = subprocess.run(
+            ["git", "log", "-1", "--format=%h", "--abbrev=12", "--", "."],
+            cwd=HERE, capture_output=True, text=True, timeout=10, check=False,
+        ).stdout.strip()
+    except OSError:
+        return ""
+    return found if re.fullmatch("[0-9a-f]{7,12}", found) else ""
 
 
 def _retention(days: int) -> logs.RetentionDays:
@@ -351,6 +366,7 @@ class PipelineConsoleStack(cdk.Stack):
                         "region": self.region,
                         "pollSeconds": LIVE_POLL_SECONDS if config.live_updates else config.poll_seconds,
                         "live": config.live_updates,
+                        "release": _release(),
                         "staleSeconds": config.stale_seconds,
                         "approvable": list(config.approvable_pipelines),
                         "freshSignInMinutes": config.fresh_sign_in_minutes,
@@ -363,6 +379,7 @@ class PipelineConsoleStack(cdk.Stack):
         )
 
         cdk.CfnOutput(self, "Url", value=url)
+        cdk.CfnOutput(self, "ReadLogGroup", value=function.log_group.log_group_name)
         cdk.CfnOutput(self, "ClientId", value=client.user_pool_client_id)
 
     def _check_origin(self, config: Settings, function: lambda_.Function) -> None:
@@ -461,10 +478,62 @@ class PipelineConsoleStack(cdk.Stack):
             schedule=events.Schedule.rate(cdk.Duration.minutes(5)),
             targets=[events_targets.LambdaFunction(feed)],
         )
+        # every five minutes, with the full read: opening the console then finds it running
+        feed.add_environment("READ_FUNCTION", read.function_name)
+        read.grant_invoke(feed)
         read.add_environment("FEED_TABLE", table.table_name)
         read.add_to_role_policy(
             iam.PolicyStatement(actions=["dynamodb:Scan"], resources=[table.table_arn])
         )
+
+        if config.approval_readings:
+            self._approval_readings(config, read, feed)
+
+    def _approval_readings(self, config: Settings, read: lambda_.Function, feed: lambda_.Function) -> None:
+        """Claude on Bedrock reads what is behind each approval (reader.py). Costs money per approval."""
+        table = dynamodb.Table(
+            self,
+            "Readings",
+            partition_key=dynamodb.Attribute(name="id", type=dynamodb.AttributeType.STRING),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            encryption=dynamodb.TableEncryption.AWS_MANAGED,
+            time_to_live_attribute="expires",
+            removal_policy=cdk.RemovalPolicy.DESTROY,  # advice, not a record
+        )
+        reader = lambda_.Function(
+            self,
+            "Reader",
+            runtime=lambda_.Runtime.PYTHON_3_13,
+            architecture=lambda_.Architecture.ARM_64,
+            handler="pipeline_console_api.reader.handler",
+            code=lambda_.Code.from_asset(str(HERE / "lambda"), exclude=["**/__pycache__"]),
+            memory_size=256,
+            timeout=cdk.Duration.seconds(300),
+            retry_attempts=0,  # the feed asks again, a set number of times
+            log_group=logs.LogGroup(
+                self,
+                "ReaderLogs",
+                retention=_retention(config.log_retention_days),
+                removal_policy=cdk.RemovalPolicy.DESTROY,
+            ),
+            environment={
+                "READINGS_TABLE": table.table_name,
+                "READING_MODEL": config.reading_model,
+                "READINGS_PER_DAY": str(config.readings_per_day),
+            },
+        )
+        reader.add_to_role_policy(
+            iam.PolicyStatement(actions=["dynamodb:UpdateItem"], resources=[table.table_arn])
+        )
+        for statement in bedrock_policy(config.reading_model):
+            reader.add_to_role_policy(statement)
+        reader.grant_invoke(feed)
+        feed.add_environment("READER_FUNCTION", reader.function_name)
+        for function in (feed, read):
+            function.add_environment("READINGS_TABLE", table.table_name)
+            function.add_to_role_policy(
+                iam.PolicyStatement(actions=["dynamodb:BatchGetItem"], resources=[table.table_arn])
+            )
 
     # --- approving ------------------------------------------------------------
     def _approving(self, config: Settings, api, authorizer, client, url: str) -> None:

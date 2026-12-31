@@ -124,6 +124,24 @@ Approving goes through a separate function and role, never the read API:
   approved or rejected until the current answer has arrived. With the sign-in on, it is drawn only after
   the sign-in has been renewed, and deleted when the sign-in is over or the API refuses you.
 
+A running pipeline's card says when it **should ask for approval**: its start plus the median time that at
+least three earlier runs took to get there. It is a guess, and disappears once it is overdue. A decision
+shows what it leads to as soon as you tap, marked **not confirmed yet** until AWS has answered.
+
+### Why was it slow?
+
+The page times each visit and sends the numbers with its next request; the read function logs them. They
+hold no pipeline, commit or user. This names the cause of every slow visit, and marks one that first
+appears with a release (the last commit that had changed the console when it was deployed):
+
+```bash
+python3 console/slow_visits.py --days 7
+```
+
+[`bench/`](bench) measures the read API without AWS (`python3 console/bench/run.py --against main`), and a
+test holds its calls and download size to a budget. [`bench/NIGHTLY.md`](bench/NIGHTLY.md) is what a scheduled
+Claude session follows to look for a faster version each night. Nothing runs it until you schedule it.
+
 ### Live updates
 
 With `live_updates = true` the console no longer asks CodePipeline about every pipeline to draw the
@@ -136,9 +154,31 @@ looks at that list every 2 seconds and is told "same" when nothing changed.
 - If the last full read is more than 15 minutes old, or the table cannot be read, the console asks
   CodePipeline itself, as without this setting. So it does until the first full read after you turn it on.
 - **Approving does not use the list**: the approve function still reads CodePipeline before every decision.
+- The feed also keeps a copy of the read function running, so that a visit does not wait for one to start.
 - Cost, estimated at on-demand prices in us-east-1 without the free tier: about $2 a month for 25
   pipelines, 300 runs and one page open 8 hours each working day. A page in a hidden tab does not ask.
 - Undo: `live_updates = false` and deploy. The table holds only copies and is deleted.
+
+### Claude reads what is waiting
+
+With `approval_readings = true` (it needs `live_updates`), Claude on Amazon Bedrock reads everything
+behind an approval together as soon as it comes up: all its commits' messages, the Terraform plan
+lines and briefs, what is live and what a rollback would remove. The card then says what the deploy does
+as a whole, what stands out only when the commits are read together, and what to look at first.
+
+- **It sees only what the console already has.** No code, no test logs, no plan values. The card says so.
+  Commit messages are sent to Bedrock in your own account.
+- **Advice only.** It cannot approve, reject or block. It can raise the risk above what the plan briefs and
+  a rollback already set, never lower it. An approval above low risk is not offered in a group.
+- **Never out of date.** A reading belongs to the exact commits and plans it was made from. When one more
+  arrives, the old reading goes and a new one is made.
+- **It costs money**: about 5 cents an approval with `us.anthropic.claude-opus-5-5` ($4.40 per million tokens
+  in, $22 out), if one takes 3,000 tokens in and 1,500 out. So about $5 a month for 100 approvals, $14 for 300.
+  A merge that arrives while an approval waits is one more reading. An answer is at most 4,000 tokens (9
+  cents). `readings_per_day` (40) ends a day's calls. These are estimates: the reader's log has a line
+  `reading {"input_tokens": …}` for every call.
+- The account needs access to the model. Without it the card says so, and nothing else changes.
+- Undo: `approval_readings = false` and deploy.
 
 ## Staying signed in
 

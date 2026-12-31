@@ -244,5 +244,14 @@ class SiteCheck(Construct):
         notify_of_alarm(self, self.alarm, topic)
 
 
+def alarm_arn(stack: cdk.Stack, alarm: str) -> str:
+    return stack.format_arn(
+        service="cloudwatch",
+        resource="alarm",
+        resource_name=alarm,
+        arn_format=cdk.ArnFormat.COLON_RESOURCE_NAME,
+    )
+
+
 def read_alarms_statement(arns: Sequence[str]) -> iam.PolicyStatement:
     return iam.PolicyStatement(actions=["cloudwatch:DescribeAlarms"], resources=list(arns))

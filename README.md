@@ -478,6 +478,42 @@ DeployStep(
 
 A soak works with `stacks=[...]` and an `Assembly`, in the pipeline's own account and region.
 
+## Report which deploys would not need you (`release_report`)
+
+With a soak in place, some deploys could go out without a person. `release_report=True` says which,
+and changes nothing: every deploy still waits for its approval.
+
+```python
+DeployStep(
+    "app",
+    stacks=["AppStack"],
+    soak=Soak([HealthCheck("https://app.example.com/health", contains="ok")]),
+    release_report=True,
+)
+```
+
+A new step, `Judge-release`, runs before the approval. It compares the templates about to be deployed
+with the live ones, and its answer is shown with the approval. The commit gets the status
+`specter/release-gate`, which is always green:
+
+* **`Would release: ...`** when all three are true:
+  1. The only changes in AWS are site files (`BucketDeployment`) and function code. A rollback undoes
+     both completely.
+  2. The soak's alarm exists and is not on, so a rollback would work.
+  3. A person merged every pull request since the last deploy.
+* **`Would ask: ...`** and the reason, for everything else and for anything it cannot read. New,
+  changed or removed resources, permissions, and the code of functions named after sign-in or access
+  always ask.
+
+What it cannot see:
+
+* It sees that function code changed, not what the code does.
+* "A person" is what GitHub says about the account that merged. A tool that merges with a person's
+  account counts as that person.
+* A commit pushed to the branch without a pull request is noticed only when it is the last one.
+
+It needs a soak and plain stack names, and `assert_standard_contract` checks that the step can only read.
+
 ## Presets: the shared CDK review checks as gates
 
 `python_cdk_gates()` reproduces `Specter099/.github`'s `cdk-review.yml` for a repo that leaves
@@ -926,6 +962,7 @@ with GitHub Actions:
 | --- | --- |
 | `specter/pipeline` | the whole execution: pending, then success (every stage, so the deploy and post-deploy steps, succeeded), failure or error |
 | `specter/pipeline/<Stage>` | each stage: Source, Build, UpdatePipeline, Assets, Gates, Deploy. The deploy stage says "Waiting for approval" while it waits, and UpdatePipeline "Waiting for approval to update the pipeline", or "Skipped" when the commit does not change it |
+| `specter/release-gate` | with `release_report`: whether this deploy would have needed you; only a report |
 | `specter/<gate>` | each PR check. CodeBuild's own `AWS CodeBuild <region> (<project>)` status also shows on webhook-triggered builds: AWS posts it even with `reportBuildStatus` off, which the construct sets. Require the `specter/` one; with `commit_statuses=False` CodeBuild's is the only one |
 
 The deploy of a merged pull request also reports to that PR, as statuses of its last commit, so that

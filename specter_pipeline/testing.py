@@ -63,6 +63,7 @@ from .gate import (
 )
 from .integrity import ASSEMBLY_SHA256_VAR, check_command, seal_commands
 from .pipeline import artifact_bucket_purpose
+from .release_report import JUDGE_ACTION, VERDICT_VAR, judge_commands
 from .runtimes import (
     NODE_LINUX_X64_SHA256,
     TERRAFORM_LINUX_SHA256,
@@ -613,10 +614,11 @@ def _assembly_actions(template: Template) -> list[dict]:
 
 def assert_gates_present(
     template: Template, gates: Sequence[Gate], plans: Iterable[str] = (),
-    briefs: Iterable[str] = (),
+    briefs: Iterable[str] = (), release_report: bool = False,
 ) -> None:
     """Exactly these gates (plus at most one assembly step, exactly the Terraform ``plans``
-    named, e.g. ``Plan-main``, and exactly the approval ``briefs`` named, e.g. ``Brief-main``),
+    named, e.g. ``Plan-main``, exactly the approval ``briefs`` named, e.g. ``Brief-main``, and
+    ``Judge-release`` with ``release_report``),
     in parallel: every gate that does not read the assembly shares one RunOrder, and so does
     every gate that does. Gates of one ``group`` are one action, which runs each of them."""
     units = pipeline_gates(gates)
@@ -627,6 +629,11 @@ def assert_gates_present(
         f"approval brief steps differ: expected {sorted(expected_briefs)}, found {sorted(brief_steps)}"
     )
     actions = [a for a in actions if a["Name"] not in expected_briefs]
+    judges = [a for a in actions if a["Name"] == JUDGE_ACTION]
+    assert len(judges) == int(release_report), (
+        f"{JUDGE_ACTION} {'is missing' if release_report else 'is there but not declared'}"
+    )
+    actions = [a for a in actions if a["Name"] != JUDGE_ACTION]
     expected_plans = set(plans)
     producers = _assembly_actions(template)
     plan_steps = {a["Name"] for a in producers if a["Name"] in expected_plans}
@@ -786,6 +793,50 @@ def assert_soak(template: Template, deploy_step: DeployStep, name: str) -> None:
         assert len(alarms) == 1, f"no alarm {site_alarm_name(name)!r}: every deploy would fail"
         assert alarms[0].get("TreatMissingData") == "breaching", (
             "the site check's alarm ignores a check that does not run"
+        )
+
+
+def assert_release_report(template: Template, deploy_step: DeployStep, name: str) -> None:
+    """``Judge-release`` runs only the construct's commands, on the assembly this run built; it may
+    read the stacks and alarms it judges and nothing else; and the approver sees what it says.
+    That the approval is still there is ``assert_deploy_ordering``'s to check."""
+    assert deploy_step.soak is not None
+    action = next(a for a in _stage(template, "Gates")["Actions"] if a["Name"] == JUDGE_ACTION)
+    (assembly,) = _assembly_actions(template)
+    assert action["InputArtifacts"] == [{"Name": assembly["OutputArtifacts"][0]["Name"]}], (
+        f"{JUDGE_ACTION} does not read only the assembly"
+    )
+    assert json.loads(action["Configuration"].get("EnvironmentVariables", "[]")) == [
+        {"name": ASSEMBLY_SHA256_VAR, "type": "PLAINTEXT",
+         "value": f"#{{{assembly.get('Namespace')}.{ASSEMBLY_SHA256_VAR}}}"}
+    ], f"{JUDGE_ACTION} is not given the hash of this run's assembly, and only that"
+    cmds = step_commands(template, JUDGE_ACTION)
+    expected = judge_commands(deploy_step.stacks, deploy_step.soak.alarm_names(name))
+    head = cmds[: len(cmds) - len(expected)]
+    assert cmds[len(head):] == expected and head in _ec2_preludes(ec2=False), (
+        f"{JUDGE_ACTION} runs commands other than the construct's"
+    )
+    spec = _step_buildspec(template, JUDGE_ACTION)
+    assert set(spec["phases"]) == {"build"} and set(spec) <= {"version", "phases", "env"}, (
+        f"{JUDGE_ACTION}'s buildspec has more than the construct's build phase"
+    )
+    assert set(spec.get("env", {}).get("exported-variables", [])) == {VERDICT_VAR, PLAN_SUMMARY_VAR}
+    reads = {"cloudformation:DescribeStacks", "cloudformation:GetTemplate", "cloudwatch:DescribeAlarms"}
+    for _, statement in _role_policy_statements(template, {_role_of(template, JUDGE_ACTION)}):
+        actions = set(_as_list(statement["Action"]))
+        if any(a.startswith(("cloudformation:", "cloudwatch:")) for a in actions):
+            assert actions <= reads and "*" not in _as_list(statement["Resource"]), (
+                f"{JUDGE_ACTION} may do more than read its stacks and alarms: {sorted(actions)}"
+            )
+        else:
+            # What CDK Pipelines gives every step: its logs, reports and the run's files.
+            assert all(a.startswith(("logs:", "codebuild:", "s3:")) for a in actions), (
+                f"{JUDGE_ACTION} may do more than report: {sorted(actions)}"
+            )
+    approvals = [a for a in _stage(template, "Deploy")["Actions"] if a["ActionTypeId"]["Category"] == "Approval"]
+    for approval in approvals:
+        assert f"#{{{action['Namespace']}.{PLAN_SUMMARY_VAR}}}" in str(approval["Configuration"].get("CustomData")), (
+            f"{approval['Name']} does not show the release report"
         )
 
 
@@ -2523,6 +2574,7 @@ def assert_standard_contract(
     assert_gates_present(
         template, checked_gates, plans=[f"Plan-{r.name}" for r in roots],
         briefs=[f"Brief-{r.name}" for r in roots] if approval_brief else [],
+        release_report=deploy_step is not None and deploy_step.release_report,
     )
     assert_deploy_ordering(template, deploy_stage, require_approval=require_approval)
     if deploy_enabled:
@@ -2569,6 +2621,8 @@ def assert_standard_contract(
         assert_builds_once(template, gates, deploy_stage)
     if deploy_step is not None:
         assert_soak(template, deploy_step, name)
+        if deploy_step.release_report:
+            assert_release_report(template, deploy_step, name)
     if commit_statuses:
         assert_commit_statuses(template, name, pull_request_checks)
 
@@ -2595,6 +2649,7 @@ __all__ = [
     "assert_plan_bucket",
     "assert_pr_checks",
     "assert_pr_roles_least_privilege",
+    "assert_release_report",
     "assert_restart_on_update",
     "assert_soak",
     "assert_source",

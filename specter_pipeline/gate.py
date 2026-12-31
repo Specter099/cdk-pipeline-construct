@@ -372,6 +372,10 @@ class DeployStep(_Step):
     ``soak`` watches the application after the deploy and undoes the deploy if it breaks (see
     ``soak.py``). The deploy action waits for it, once per stack that changed, so it needs
     ``ec2=Ec2(timeout_minutes=...)`` with room for that.
+
+    ``release_report`` tells the approver whether fixed rules would have let this deploy go out
+    without asking (see ``release_report.py``). It only reports: the approval stays. The rules count
+    on a rollback, so it needs a ``soak``.
     """
 
     commands: Sequence[str] = ()
@@ -381,6 +385,7 @@ class DeployStep(_Step):
     deploy_args: Sequence[str] = ()
     deploy_environments: Sequence[tuple[str, str]] = ()
     soak: Soak | None = dataclasses.field(default=None, kw_only=True)
+    release_report: bool = dataclasses.field(default=False, kw_only=True)
 
     _kind: ClassVar[str] = "deploy step"
 
@@ -414,6 +419,19 @@ class DeployStep(_Step):
                     "which the construct sets, not deploy_args"
                 )
         self._check_soak()
+        self._check_release_report()
+
+    def _check_release_report(self) -> None:
+        what = f"deploy step {self.name!r}"
+        if not isinstance(self.release_report, bool):
+            raise TypeError(f"{what}: release_report must be True or False")
+        if not self.release_report:
+            return
+        if self.soak is None or self.soak.minutes == 0:
+            raise ValueError(f"{what}: release_report needs a soak: its rules count on a rollback")
+        for stack in self.stacks:
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", stack):
+                raise ValueError(f"{what}: release_report needs plain stack names, got {stack!r}")
 
     def _check_soak(self) -> None:
         if self.soak is None:

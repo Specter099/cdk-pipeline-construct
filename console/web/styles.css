@@ -225,6 +225,8 @@ button, .button {
 }
 button:active { transform: scale(.98); }
 button:disabled { opacity: .5; cursor: not-allowed; }
+/* drawn from the last visit, until the current answer arrives */
+.approval[inert] { opacity: .6; }
 .button { display: block; margin-top: 12px; }
 .button:hover { text-decoration: none; filter: brightness(1.1); }
 .approve { background: linear-gradient(135deg, #22c07a, #13a36a); border-color: transparent; color: #04130c; }

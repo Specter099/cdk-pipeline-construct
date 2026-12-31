@@ -8,7 +8,17 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from test_console_api import LIVE, A, B, deployed, fx, model, pipeline_update_view, view
+from test_console_api import (
+    LIVE,
+    A,
+    B,
+    deployed,
+    fx,
+    handler,
+    model,
+    pipeline_update_view,
+    view,
+)
 
 HERE = Path(__file__).resolve().parent
 WEB = HERE.parent / "console" / "web"
@@ -131,8 +141,8 @@ def page(tmp_path):
         shutil.copy(script, tmp_path)
     (tmp_path / "package.json").write_text('{"type": "module"}')
 
-    def run(frames, script=(), replies=None, approvable=("*",), sign_in=True):
-        given = {"frames": frames, "signIn": sign_in, "script": list(script), "replies": replies or {}, "config": {"approvable": list(approvable)}}
+    def run(frames, script=(), replies=None, approvable=("*",), sign_in=True, **more):
+        given = {**more, "frames": frames, "signIn": sign_in, "script": list(script), "replies": replies or {}, "config": {"approvable": list(approvable)}}
         done = subprocess.run(["node", str(HERE / "console_page.mjs"), str(tmp_path)],
                               input=json.dumps(given, default=str), capture_output=True, text=True, timeout=60, check=False)
         assert done.returncode == 0, done.stderr
@@ -281,3 +291,58 @@ def test_the_group_can_be_taken_apart_into_the_usual_cards(page):
 def test_one_matching_approval_alone_and_pipelines_the_console_cannot_approve_are_never_grouped(page):
     assert "pipelines?" not in page([waiting(NAMES[:1])])["page"]
     assert "pipelines?" not in page([waiting()], approvable=("one-pipeline",))["page"]
+
+
+# --- what the page shows before the API answers -----------------------------------------------------
+
+
+def saved(frame):
+    return {"savedView": json.dumps({"asOf": "2026-12-03T14:00:00+00:00", "pipelines": frame}, default=str)}
+
+
+def listed(frame):
+    """The pipelines as the overview sends them: run statuses, no history."""
+    return [handler._summary(p) for p in frame]
+
+
+def test_the_last_view_is_drawn_at_once_and_cannot_be_approved_until_the_answer_arrives(page):
+    early = page([waiting()], hold=True, kept=saved(waiting()))
+    assert "3 waiting for you" in early["page"] and "updating…" in early["asof"]
+    assert early["inert"] == [True]
+    shown = page([after(waiting(), one="Succeeded")], [{"answer": True}], hold=True, kept=saved(waiting()))
+    assert "2 waiting for you" in shown["page"] and shown["inert"] == [False]
+    assert "updated" in shown["asof"]
+
+
+def test_nothing_saved_is_shown_before_the_sign_in_is_known_to_be_valid(page):
+    # the page left for the sign-in page: no token, so nothing is drawn
+    kept = {**saved(waiting()), "refreshToken": "r"}
+    shown = page([waiting()], [{"leave": True}], hold=True, kept=kept, tokenStatus=400, noCode=True)
+    assert shown["left"] and "waiting for you" not in shown["page"]
+    assert "savedView" not in shown["kept"] and "refreshToken" not in shown["kept"]
+
+
+def test_someone_no_longer_allowed_in_keeps_nothing_on_the_device(page):
+    shown = page([waiting()], apiStatus=403, kept=saved(waiting()))
+    assert "waiting for you" not in shown["page"] and "savedView" not in shown["kept"]
+
+
+def test_a_saved_view_this_page_cannot_draw_is_dropped(page):
+    shown = page([waiting()], kept={"savedView": '{"pipelines": [{}]}'})
+    assert "3 waiting for you" in shown["page"]
+
+
+def test_opening_a_pipeline_and_going_back_do_not_wait(page):
+    steps = [{"hold": True}, {"go": "#pipeline/one-pipeline"}]
+    opened = page([listed(waiting())], steps)
+    assert "All pipelines" in opened["page"] and "Loading…" in opened["page"]  # only the history is missing
+    assert opened["inert"] == [True]
+    back = page([listed(waiting())], [*steps, {"go": ""}])
+    assert "3 waiting for you" in back["page"] and back["inert"] == [True]
+
+
+def test_a_group_goes_on_from_the_overviews_run_statuses(page):
+    frame = waiting()
+    shown = page([listed(frame), listed(after(frame, one="InProgress")), listed(after(frame, one="Succeeded"))],
+                 [*START, POLL, POLL])
+    assert [name for name, *_ in sent(shown)] == list(NAMES)

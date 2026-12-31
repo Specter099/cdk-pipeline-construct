@@ -55,6 +55,12 @@ def test_the_api_can_only_read(tpl):
     assert "PutApprovalResult" not in json.dumps(tpl.to_json())
 
 
+def test_the_read_function_gets_a_whole_vcpu(tpl):
+    tpl.has_resource_properties(
+        "AWS::Lambda::Function", {"Handler": "pipeline_console_api.handler.handler", "MemorySize": 1769}
+    )
+
+
 def test_every_route_needs_a_token(tpl):
     routes = tpl.find_resources("AWS::ApiGatewayV2::Route").values()
     assert len(routes) == 2

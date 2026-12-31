@@ -45,6 +45,7 @@ from constructs import Construct
 
 from console.client_certs import ClientCertificates
 from console.settings import Settings
+from specter_pipeline.brief import bedrock_policy
 
 HERE = Path(__file__).parent
 
@@ -484,6 +485,55 @@ class PipelineConsoleStack(cdk.Stack):
         read.add_to_role_policy(
             iam.PolicyStatement(actions=["dynamodb:Scan"], resources=[table.table_arn])
         )
+
+        if config.approval_readings:
+            self._approval_readings(config, read, feed)
+
+    def _approval_readings(self, config: Settings, read: lambda_.Function, feed: lambda_.Function) -> None:
+        """Claude on Bedrock reads what is behind each approval (reader.py). Costs money per approval."""
+        table = dynamodb.Table(
+            self,
+            "Readings",
+            partition_key=dynamodb.Attribute(name="id", type=dynamodb.AttributeType.STRING),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            encryption=dynamodb.TableEncryption.AWS_MANAGED,
+            time_to_live_attribute="expires",
+            removal_policy=cdk.RemovalPolicy.DESTROY,  # advice, not a record
+        )
+        reader = lambda_.Function(
+            self,
+            "Reader",
+            runtime=lambda_.Runtime.PYTHON_3_13,
+            architecture=lambda_.Architecture.ARM_64,
+            handler="pipeline_console_api.reader.handler",
+            code=lambda_.Code.from_asset(str(HERE / "lambda"), exclude=["**/__pycache__"]),
+            memory_size=256,
+            timeout=cdk.Duration.seconds(300),
+            retry_attempts=0,  # the feed asks again, a set number of times
+            log_group=logs.LogGroup(
+                self,
+                "ReaderLogs",
+                retention=_retention(config.log_retention_days),
+                removal_policy=cdk.RemovalPolicy.DESTROY,
+            ),
+            environment={
+                "READINGS_TABLE": table.table_name,
+                "READING_MODEL": config.reading_model,
+                "READINGS_PER_DAY": str(config.readings_per_day),
+            },
+        )
+        reader.add_to_role_policy(
+            iam.PolicyStatement(actions=["dynamodb:UpdateItem"], resources=[table.table_arn])
+        )
+        for statement in bedrock_policy(config.reading_model):
+            reader.add_to_role_policy(statement)
+        reader.grant_invoke(feed)
+        feed.add_environment("READER_FUNCTION", reader.function_name)
+        for function in (feed, read):
+            function.add_environment("READINGS_TABLE", table.table_name)
+            function.add_to_role_policy(
+                iam.PolicyStatement(actions=["dynamodb:BatchGetItem"], resources=[table.table_arn])
+            )
 
     # --- approving ------------------------------------------------------------
     def _approving(self, config: Settings, api, authorizer, client, url: str) -> None:

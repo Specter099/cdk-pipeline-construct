@@ -7,6 +7,7 @@ Approving and rejecting live in approve.py, a separate function with its own rol
 from __future__ import annotations
 
 import base64
+import copy
 import gzip
 import hashlib
 import json
@@ -19,7 +20,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime
 
-from . import model, store
+from . import model, readings, store
 from .devices import device
 from .origin import through_cloudfront_only
 
@@ -30,6 +31,7 @@ _IDENTITY = re.compile(r"[^\w+=,.@-]", re.ASCII)
 _cache: dict[str, tuple[float, int, dict]] = {}
 _client = None
 _table = None
+_readings_table = None
 
 #: Without a full read for this long, the ready-made list may have missed something: ask CodePipeline.
 LIST_TOO_OLD_SECONDS = 15 * 60
@@ -172,10 +174,23 @@ def ready_made(client, table, query: dict) -> dict | None:
     if fresh:
         now = {n: read_summary(client, n) for n in fresh}
         pipelines = [now.get(p["name"], p) for p in pipelines]
+    _with_readings(pipelines)
     version = hashlib.sha256(json.dumps(pipelines, sort_keys=True).encode()).hexdigest()[:16]
     if query.get("seen") == version:
         return {"same": True, "version": version}
     return {"pipelines": pipelines, "version": version}
+
+
+def _with_readings(pipelines: list[dict]) -> None:
+    """Claude's readings beside the approvals they are of, where there are any."""
+    global _readings_table
+    if not os.environ.get("READINGS_TABLE"):
+        return
+    try:
+        _readings_table = _readings_table or store.table_at(os.environ["READINGS_TABLE"])
+        readings.attach(_readings_table, pipelines)
+    except Exception:  # advice: never the reason that an approval is not shown
+        log.exception("could not load the readings")
 
 
 def _from_the_list(client, event: dict) -> dict | None:
@@ -247,6 +262,15 @@ def log_visit(event: dict) -> None:
         print("visit " + json.dumps({k: int(v) if v.isdigit() and k != "release" else v for k, v in fields.items()}))
 
 
+def _read_with(body: dict) -> dict:
+    """An answer made from CodePipeline, with the readings as they are now: they are not kept with it."""
+    if not os.environ.get("READINGS_TABLE"):
+        return body
+    body = copy.deepcopy(body)
+    _with_readings(body.get("pipelines", [body] if "waiting" in body else []))
+    return body
+
+
 def route(client, path: str) -> tuple[int, dict]:
     if path == "/api/overview":
         return 200, overview(client)
@@ -282,7 +306,7 @@ def _answer(event: dict, context: object, client=None) -> dict:
         return timed(began, "list", compressed(event, response(200, {**body, "asOf": datetime.now(UTC).isoformat()})))
     cached = _cache.get(path)
     if cached and time.monotonic() - cached[0] < int(os.environ["CACHE_SECONDS"]):
-        return timed(began, "cache", compressed(event, response(cached[1], cached[2])))
+        return timed(began, "cache", compressed(event, response(cached[1], _read_with(cached[2]))))
     try:
         status, body = route(client or _codepipeline(), path)
     except Exception:
@@ -291,4 +315,4 @@ def _answer(event: dict, context: object, client=None) -> dict:
     body["asOf"] = datetime.now(UTC).isoformat()
     if status == 200:
         _cache[path] = (time.monotonic(), status, body)
-    return timed(began, "codepipeline", compressed(event, response(status, body)))
+    return timed(began, "codepipeline", compressed(event, response(status, _read_with(body))))

@@ -65,3 +65,10 @@ stale_seconds = 30                  # when the page says it is out of date
 # asking about every pipeline each time. Adds a small table, a queue and a function. poll_seconds then
 # no longer applies: the page looks every 2 seconds. See "Live updates" in README.md for the cost.
 live_updates = false
+# true: Claude on Amazon Bedrock reads all commits and plan summaries behind each approval together and says
+# what stands out, before you open the page. Advice only. Needs live_updates and access to the model.
+# IT COSTS MONEY for every approval, about 5 cents each: see "Claude reads what is waiting" in README.md.
+approval_readings = false
+# no more calls than this in a day (UTC)
+readings_per_day = 40
+reading_model = "us.anthropic.claude-opus-5-5"

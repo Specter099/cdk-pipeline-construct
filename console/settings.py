@@ -33,6 +33,9 @@ class Settings:
     poll_seconds: int = 15
     stale_seconds: int = 30
     live_updates: bool = False
+    approval_readings: bool = False
+    reading_model: str = "us.anthropic.claude-opus-5-5"
+    readings_per_day: int = 40
     approvable_pipelines: tuple[str, ...] = ()
     fresh_sign_in_minutes: int = 10
     notification_emails: tuple[str, ...] = ()
@@ -84,6 +87,10 @@ class Settings:
         for name in ("throttle_rate", "throttle_burst", "poll_seconds", "stale_seconds"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be at least 1")
+        if self.approval_readings and not self.live_updates:
+            raise ValueError("approval_readings needs live_updates = true")
+        if not 1 <= self.readings_per_day <= 1000:
+            raise ValueError("readings_per_day must be 1 to 1000")
         if self.cache_seconds < 0:
             raise ValueError("cache_seconds cannot be negative")
         if "*" in self.approvable_pipelines and self.approvable_pipelines != ("*",):

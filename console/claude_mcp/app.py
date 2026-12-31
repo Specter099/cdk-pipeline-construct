@@ -49,7 +49,7 @@ def add_read_api(assets: Path) -> None:
     shutil.copytree(
         READ_API,
         assets / "functions" / "pipeline-console" / READ_API.name,
-        ignore=shutil.ignore_patterns("__pycache__", "approve.py", "feed.py"),
+        ignore=shutil.ignore_patterns("__pycache__", "approve.py", "feed.py", "reader.py"),
         dirs_exist_ok=True,
     )
 

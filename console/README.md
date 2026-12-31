@@ -159,6 +159,27 @@ looks at that list every 2 seconds and is told "same" when nothing changed.
   pipelines, 300 runs and one page open 8 hours each working day. A page in a hidden tab does not ask.
 - Undo: `live_updates = false` and deploy. The table holds only copies and is deleted.
 
+### Claude reads what is waiting
+
+With `approval_readings = true` (it needs `live_updates`), Claude on Amazon Bedrock reads everything
+behind an approval together as soon as it comes up: all its commits' messages, the Terraform plan
+lines and briefs, what is live and what a rollback would remove. The card then says what the deploy does
+as a whole, what stands out only when the commits are read together, and what to look at first.
+
+- **It sees only what the console already has.** No code, no test logs, no plan values. The card says so.
+  Commit messages are sent to Bedrock in your own account.
+- **Advice only.** It cannot approve, reject or block. It can raise the risk above what the plan briefs and
+  a rollback already set, never lower it. An approval above low risk is not offered in a group.
+- **Never out of date.** A reading belongs to the exact commits and plans it was made from. When one more
+  arrives, the old reading goes and a new one is made.
+- **It costs money**: about 5 cents an approval with `us.anthropic.claude-opus-5-5` ($4.40 per million tokens
+  in, $22 out), if one takes 3,000 tokens in and 1,500 out. So about $5 a month for 100 approvals, $14 for 300.
+  A merge that arrives while an approval waits is one more reading. An answer is at most 4,000 tokens (9
+  cents). `readings_per_day` (40) ends a day's calls. These are estimates: the reader's log has a line
+  `reading {"input_tokens": …}` for every call.
+- The account needs access to the model. Without it the card says so, and nothing else changes.
+- Undo: `approval_readings = false` and deploy.
+
 ## Staying signed in
 
 This section and the point above do not apply with `sign_in = false`.

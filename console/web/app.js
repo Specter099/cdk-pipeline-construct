@@ -132,6 +132,24 @@ const briefCard = (b) =>
 
 const briefList = (briefs) => briefs && briefs.length > 0 && el("div", { class: "briefs" }, ...briefs.map(briefCard));
 
+// Claude's reading of everything behind this approval at once (console/lambda reader.py). Advice too.
+function readingCard(x) {
+  if (!x) return null;
+  if (x.state !== "ok") {
+    return el("p", { class: "mut small reading" }, x.state === "reading"
+      ? "Claude is reading what is behind this approval…" : `No reading from Claude: ${x.why}.`);
+  }
+  return el("div", { class: `brief reading ${x.risk}` },
+    el("div", { class: "row" }, el("span", { class: "eyebrow" }, "Read together by Claude"),
+      el("span", { class: `risk ${x.risk}` }, `${x.risk} risk`)),
+    el("div", { class: "brief-headline" }, x.headline),
+    x.why && el("p", { class: "small" }, x.why),
+    briefItems("Seen together", x.together),
+    briefItems("Look at first", x.check),
+    el("div", { class: "mut small" }, `Written by ${x.model} from commit messages and plan summaries. ` +
+      "It has not seen the code or the test results. Advice only."));
+}
+
 // A commit as people name it: its PR when it has one.
 const ref = (c) => (c.pr ? `#${c.pr}` : c.short);
 const prName = (c) => (c.pr ? `PR #${c.pr}` : c.short);
@@ -299,6 +317,7 @@ function approval(pipeline, w) {
       "with administrator rights. Nothing is deployed yet: the deploy comes up for its own approval afterwards."),
     !updates && why && el("p", { class: "why" }, why),
     ...notes(w, r, live).map(([kind, bold, text]) => el("div", { class: `explain ${kind}` }, el("strong", {}, bold), text)),
+    readingCard(w.reading),
     prRows([lead], r),
     older.length > 0 && fold(key("included"), `Also included (${older.length})`, prRows(older, r)),
     r.state === "stopped" && fold(key("left out"), `Not in this deploy (${rest.length})`, prRows(rest, r)),

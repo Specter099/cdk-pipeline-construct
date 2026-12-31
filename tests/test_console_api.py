@@ -1,7 +1,11 @@
 """The pipeline console's read API and the model behind it (console/lambda)."""
 
+import base64
+import gzip
 import json
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -241,6 +245,61 @@ def test_one_unreadable_pipeline_is_unknown_and_the_rest_still_load():
 @pytest.mark.parametrize("path", ["/api/pipelines/nope", "/api/pipelines/../x", "/api/approve"])
 def test_unknown_paths_are_not_found(path):
     assert call(path)[0] == 404
+
+
+def test_calls_run_side_by_side_but_never_more_than_the_limit():
+    class Slow(fx.FakeCodePipeline):
+        lock, now, most = threading.Lock(), 0, 0
+
+        def get_pipeline_state(self, name):
+            with self.lock:
+                self.now += 1
+                self.most = max(self.most, self.now)
+            time.sleep(0.02)
+            with self.lock:
+                self.now -= 1
+            return super().get_pipeline_state(name)
+
+    names = [f"p{i:02d}" for i in range(40)]
+    fake = Slow(names=names)
+    _, body = call("/api/overview", client=fake)
+    assert [p["name"] for p in json.loads(body)["pipelines"]] == names  # still in order
+    assert 1 < fake.most <= handler.CALLS_AT_ONCE
+
+
+def test_runs_that_aged_out_are_fetched_without_running_out_of_threads():
+    class Old(fx.FakeCodePipeline):
+        def list_pipeline_executions(self, pipelineName, maxResults):
+            return {"pipelineExecutionSummaries": []}
+
+        def get_pipeline_execution(self, pipelineName, pipelineExecutionId):
+            (found,) = [e for e in fx.EXECUTIONS if e["pipelineExecutionId"] == pipelineExecutionId]
+            return {"pipelineExecution": found}
+
+    _, body = call("/api/overview", client=Old(names=[f"p{i}" for i in range(handler.CALLS_AT_ONCE * 2)]))
+    assert {p["waiting"][0]["commit"]["short"] for p in json.loads(body)["pipelines"]} == {fx.OLD[:7]}
+
+
+def test_the_overview_lists_run_statuses_and_leaves_the_history_to_the_pipelines_own_page():
+    (listed,) = json.loads(call("/api/overview")[1])["pipelines"]
+    own = json.loads(call("/api/pipelines/demo-pipeline")[1])
+    runs = [{"id": r["id"], "status": r["status"]} for row in own["history"] for r in row["runs"]]
+    assert "history" not in listed and listed["runs"] == runs and len(runs) == 3
+    same = set(own) - {"history", "asOf"}
+    assert {k: listed[k] for k in same} == {k: own[k] for k in same}
+
+
+def test_a_browser_that_takes_gzip_gets_the_same_answer_compressed():
+    def get(**headers):
+        event = {"rawPath": "/api/overview", "headers": headers,
+                 "requestContext": {"authorizer": {"jwt": {"claims": CLAIMS}}}}
+        return handler.handler(event, None, client=fx.FakeCodePipeline())
+
+    plain, small = get(), get(**{"accept-encoding": "gzip, deflate, br"})
+    assert "isBase64Encoded" not in plain and "content-encoding" not in plain["headers"]
+    assert small["isBase64Encoded"] is True and small["headers"]["content-encoding"] == "gzip"
+    assert small["headers"]["cache-control"] == "no-store"
+    assert gzip.decompress(base64.b64decode(small["body"])).decode() == plain["body"]
 
 
 # --- the release: every commit an approval would make live ------------------------------------

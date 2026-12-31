@@ -6,11 +6,16 @@ Approving and rejecting live in approve.py, a separate function with its own rol
 
 from __future__ import annotations
 
+import base64
+import gzip
 import json
 import logging
 import os
 import re
 import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime
 
 from . import model
@@ -24,13 +29,28 @@ _IDENTITY = re.compile(r"[^\w+=,.@-]", re.ASCII)
 _cache: dict[str, tuple[float, int, dict]] = {}
 _client = None
 
+#: CodePipeline calls under way at once. AWS publishes no limit for them; the client slows down when
+#: it is throttled.
+CALLS_AT_ONCE = 16
+
+Call = Callable[..., Future]
+
 
 def _codepipeline():
     global _client
     if _client is None:
         import boto3  # provided by the Lambda runtime; tests pass their own client
+        from botocore.config import Config
 
-        _client = boto3.client("codepipeline")
+        _client = boto3.client(
+            "codepipeline",
+            config=Config(
+                max_pool_connections=CALLS_AT_ONCE,
+                connect_timeout=3,
+                read_timeout=10,
+                retries={"mode": "adaptive", "total_max_attempts": 4},
+            ),
+        )
     return _client
 
 
@@ -79,19 +99,36 @@ def caller(event: dict) -> tuple[str | None, str]:
     return None, "your account is not allowed to use this console"
 
 
-def pipeline_view(client, name: str) -> dict:
-    definition = client.get_pipeline(name=name)["pipeline"]
+@contextmanager
+def _calls() -> Iterator[Call]:
+    """Runs CodePipeline calls side by side, never more than ``CALLS_AT_ONCE``."""
+    pool = ThreadPoolExecutor(CALLS_AT_ONCE)
+    try:
+        yield pool.submit
+    finally:
+        # after an error the answers still under way are of no use: do not wait for them
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _view(client, name: str, call: Call) -> dict:
+    definition = call(client.get_pipeline, name=name)
+    state = call(client.get_pipeline_state, name=name)
+    executions = call(client.list_pipeline_executions, pipelineName=name, maxResults=30)
+    actions = call(client.list_action_executions, pipelineName=name, maxResults=100)
     return model.build_view(
-        definition,
-        client.get_pipeline_state(name=name),
-        client.list_pipeline_executions(pipelineName=name, maxResults=30)[
-            "pipelineExecutionSummaries"
-        ],
-        client.list_action_executions(pipelineName=name, maxResults=100)["actionExecutionDetails"],
-        lambda execution_id: client.get_pipeline_execution(
-            pipelineName=name, pipelineExecutionId=execution_id
-        )["pipelineExecution"],
+        definition.result()["pipeline"],
+        state.result(),
+        executions.result()["pipelineExecutionSummaries"],
+        actions.result()["actionExecutionDetails"],
+        lambda execution_id: call(
+            client.get_pipeline_execution, pipelineName=name, pipelineExecutionId=execution_id
+        ).result()["pipelineExecution"],
     )
+
+
+def pipeline_view(client, name: str) -> dict:
+    with _calls() as call:
+        return _view(client, name, call)
 
 
 def _names(client) -> list[str]:
@@ -104,16 +141,27 @@ def _names(client) -> list[str]:
             return sorted(names)
 
 
+def _summary(view: dict) -> dict:
+    """A pipeline as the list needs it: its runs' statuses instead of the whole history."""
+    runs = [
+        {"id": run["id"], "status": run["status"]} for row in view["history"] for run in row["runs"]
+    ]
+    return {**{key: value for key, value in view.items() if key != "history"}, "runs": runs}
+
+
 def overview(client) -> dict:
-    pipelines = []
-    for name in _names(client):
+    def read(name: str) -> dict:
         try:
-            pipelines.append(pipeline_view(client, name))
+            return _summary(_view(client, name, call))
         except Exception:  # one throttled or broken pipeline must not hide the others
             log.exception("could not read pipeline %s", name)
             # "unknown", never healthy
-            pipelines.append({"name": name, "status": "unknown", "error": True, "waiting": []})
-    return {"pipelines": pipelines}
+            return {"name": name, "status": "unknown", "error": True, "waiting": []}
+
+    # these threads only wait for the calls, which have threads of their own: sharing one pool could
+    # leave every thread waiting for a call that has none to run on
+    with _calls() as call, ThreadPoolExecutor(CALLS_AT_ONCE) as readers:
+        return {"pipelines": list(readers.map(read, _names(client)))}
 
 
 def response(status: int, body: dict) -> dict:
@@ -124,15 +172,30 @@ def response(status: int, body: dict) -> dict:
     }
 
 
+def compressed(event: dict, answer: dict) -> dict:
+    """The answer gzipped for a browser that takes it: CloudFront compresses only what it may cache."""
+    accepted = (event.get("headers") or {}).get("accept-encoding", "")
+    if "gzip" not in accepted or len(answer["body"]) < 1000:
+        return answer
+    return {
+        **answer,
+        "headers": {**answer["headers"], "content-encoding": "gzip", "vary": "accept-encoding"},
+        "body": base64.b64encode(gzip.compress(answer["body"].encode(), 6)).decode(),
+        "isBase64Encoded": True,
+    }
+
+
 def route(client, path: str) -> tuple[int, dict]:
     if path == "/api/overview":
         return 200, overview(client)
     prefix = "/api/pipelines/"
     if path.startswith(prefix) and _NAME.match(path[len(prefix) :]):
         name = path[len(prefix) :]
-        if name not in _names(client):
-            return 404, {"error": "no such pipeline"}
-        return 200, pipeline_view(client, name)
+        with _calls() as call, ThreadPoolExecutor(1) as reader:
+            view = reader.submit(_view, client, name, call)
+            if name not in _names(client):
+                return 404, {"error": "no such pipeline"}
+            return 200, view.result()
     return 404, {"error": "not found"}
 
 
@@ -144,7 +207,7 @@ def handler(event: dict, context: object, client=None) -> dict:
     path = event.get("rawPath", "")
     cached = _cache.get(path)
     if cached and time.monotonic() - cached[0] < int(os.environ["CACHE_SECONDS"]):
-        return response(cached[1], cached[2])
+        return compressed(event, response(cached[1], cached[2]))
     try:
         status, body = route(client or _codepipeline(), path)
     except Exception:
@@ -153,4 +216,4 @@ def handler(event: dict, context: object, client=None) -> dict:
     body["asOf"] = datetime.now(UTC).isoformat()
     if status == 200:
         _cache[path] = (time.monotonic(), status, body)
-    return response(status, body)
+    return compressed(event, response(status, body))

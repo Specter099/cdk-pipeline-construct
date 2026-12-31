@@ -25,6 +25,7 @@ class Element {
 }
 
 const input = JSON.parse(readFileSync(0, "utf8"));
+const setTimeoutReal = globalThis.setTimeout;
 const byId = {};
 const posts = [];
 const authorized = []; // requests that carried a sign-in token
@@ -34,22 +35,26 @@ let frame = 0;
 let left = false; // the page went to the sign-in page
 const stored = { pkce: JSON.stringify({ verifier: "v", state: "s", hash: "" }) }; // back from the sign-in page
 let poll; // the page's next refresh
+const kept = { ...input.kept }; // what an earlier visit left in this browser
+const onWindow = {};
+let held = Boolean(input.hold); // the API has not answered yet
 Object.assign(globalThis, {
   document: {
     hidden: false, body: new Element("body"), createElement: (tag) => new Element(tag),
     getElementById: (id) => (byId[id] ||= new Element("div")), addEventListener() {},
   },
-  location: { origin: "https://console.test", search: "?code=c&state=s", hash: "", assign() { left = true; } },
+  location: { origin: "https://console.test", search: input.noCode ? "" : "?code=c&state=s", hash: "", assign() { left = true; } },
   history: { replaceState() {} },
   sessionStorage: { getItem: (k) => stored[k] ?? null, setItem: (k, v) => (stored[k] = v), removeItem: (k) => delete stored[k] },
-  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-  addEventListener() {}, scrollTo() {}, setInterval() {}, clearTimeout() {},
+  localStorage: { getItem: (k) => kept[k] ?? null, setItem: (k, v) => (kept[k] = v), removeItem: (k) => delete kept[k] },
+  addEventListener: (type, handler) => { onWindow[type] = handler; }, scrollTo() {}, setInterval() {}, clearTimeout() {},
   setTimeout: (run) => { poll = run; },
   fetch: async (url, options = {}) => {
     const reply = (data) => ({ ok: true, status: 200, json: async () => data });
     if (url === "config.json") return reply({ region: "us-east-1", authDomain: "auth.test", pollSeconds: 30, staleSeconds: 90, signIn: input.signIn ?? true, ...input.config });
     if (options.headers?.authorization) authorized.push(url);
     if (url.endsWith("/oauth2/token")) tokenRequests += 1;
+    if (url.endsWith("/oauth2/token") && input.tokenStatus) return { ok: false, status: input.tokenStatus };
     if (url.endsWith("/oauth2/token")) return reply({ access_token: "t", expires_in: 900, refresh_token: "r" });
     if (url === "/api/approve") {
       posts.push(JSON.parse(options.body));
@@ -57,6 +62,10 @@ Object.assign(globalThis, {
       if (refused) return { ok: false, status: refused.status, json: async () => refused };
       return reply({ decision: posts.at(-1).decision });
     }
+    if (input.apiStatus) return { ok: false, status: input.apiStatus, json: async () => ({ error: "refused" }) };
+    while (held) await new Promise((resolve) => setTimeoutReal(resolve, 1));
+    const now = frames[Math.min(frame, frames.length - 1)];
+    if (url.startsWith("/api/pipelines/")) return reply({ asOf: "2026-12-03T15:00:00+00:00", ...now.find((p) => url.endsWith(`/${p.name}`)) });
     return reply({ asOf: "2026-12-03T15:00:00+00:00", pipelines: frames[Math.min(frame, frames.length - 1)] });
   },
 });
@@ -106,6 +115,13 @@ for (const step of input.script || []) {
     frame += 1;
     await poll();
   }
+  if (step.answer) held = false;
+  if (step.answer) await new Promise((resolve) => setTimeoutReal(resolve, 20));
+  if (step.hold) held = true;
+  if (step.go !== undefined) {
+    location.hash = step.go;
+    onWindow.hashchange();
+  }
   if (step.press) {
     const button = everywhere("button").find((n) => n.textContent === step.press);
     if (!button) throw new Error(`no button in view: ${step.press}`);
@@ -129,7 +145,9 @@ if (input.frames) {
     cards: cards.map((n) => clean(text(n))),
     buttons: everywhere("button").map((n) => n.textContent),
     page: clean(text(byId.main)),
-    posts, left, authorized, tokenRequests,
+    posts, left, authorized, tokenRequests, kept,
+    inert: cards.map((n) => Boolean(n.inert)),
+    asof: byId.asof ? clean(text(byId.asof)) : "",
   }));
   process.exit(0);
 }

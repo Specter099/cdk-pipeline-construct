@@ -3,6 +3,7 @@
 let token = null;
 let renewAt = 0;
 const REFRESH_TOKEN = "refreshToken";
+const SAVED_VIEW = "savedView";
 const redirectUri = `${location.origin}/`;
 
 const base64url = (bytes) =>
@@ -80,10 +81,34 @@ export function forgetToken() {
   token = null;
 }
 
-// The API refused a token that should be valid: start over instead of renewing it.
-export function forgetSignIn() {
+// The API refused a token that should be valid: start over instead of renewing it. What the page had
+// saved goes with the sign-in that could read it.
+export function forgetSignIn({ keepView = false } = {}) {
   forgetToken();
   localStorage.removeItem(REFRESH_TOKEN);
+  if (!keepView) forgetView();
+}
+
+// The last list of pipelines, kept in this browser so that the page can show it while it asks for the
+// current one. The caller reads it only once the sign-in is known to be valid.
+export function saveView(view) {
+  try {
+    localStorage.setItem(SAVED_VIEW, JSON.stringify(view));
+  } catch {
+    forgetView(); // full or refused: the page works without it
+  }
+}
+
+export function savedView() {
+  try {
+    return JSON.parse(localStorage.getItem(SAVED_VIEW) || "null");
+  } catch {
+    return null;
+  }
+}
+
+export function forgetView() {
+  localStorage.removeItem(SAVED_VIEW);
 }
 
 // True right after a sign-in that was asked to be fresh: stops a loop if the sign-in page did not

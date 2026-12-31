@@ -114,6 +114,16 @@ Approving goes through a separate function and role, never the read API:
   through the passkey prompt again. Staying signed in does not count: the server goes by the time you
   signed in, not by when the page last renewed its token.
 
+## Loading
+
+- The read API makes up to 16 CodePipeline calls at once. AWS publishes no limit for them; the client
+  slows down when it is throttled, and a pipeline that still cannot be read shows as `unknown`.
+- The list carries each run's status but not the history, which loads with the pipeline's own page.
+- The page keeps the last list in the browser's local storage (commit titles, plans and briefs; never an
+  approval token). It draws that list, dimmed, while it asks for the current one. Nothing on it can be
+  approved or rejected until the current answer has arrived. With the sign-in on, it is drawn only after
+  the sign-in has been renewed, and deleted when the sign-in is over or the API refuses you.
+
 ## Staying signed in
 
 This section and the point above do not apply with `sign_in = false`.

@@ -1,6 +1,6 @@
 // The console page. Everything from the API is rendered as text, never as HTML.
-import { BATCH_MINUTES, clearBatch, loadBatch, newBatch, saveBatch, stepBatch } from "./batch.js";
-import { accessToken, forgetSignIn, forgetToken, signIn, signedInRecently } from "./auth.js";
+import { BATCH_MINUTES, clearBatch, loadBatch, newBatch, runsOf, saveBatch, stepBatch } from "./batch.js";
+import { accessToken, forgetSignIn, forgetToken, forgetView, saveView, savedView, signIn, signedInRecently } from "./auth.js";
 
 const main = document.getElementById("main");
 const banner = document.getElementById("banner");
@@ -611,7 +611,7 @@ const NEXT = {
 function batchCard(batch, data) {
   const run = (item) => {
     const p = data.pipelines.find((other) => other.name === item.name);
-    return ((p && p.history) || []).flatMap((row) => row.runs).find((r) => r.id === item.execution);
+    return p && runsOf(p).find((r) => r.id === item.execution);
   };
   const over = batch.phase === "done" || batch.phase === "stopped";
   const status = (item) => {
@@ -727,7 +727,7 @@ function detail(p) {
     "in-live": ["live", row.liveIn ? `live, in ${row.liveIn}` : "live"],
     waiting: ["waiting", "in the waiting deploy"],
   })[row.deployed];
-  const history = p.history.map((row) =>
+  const history = (p.history || []).map((row) =>
     el("li", {},
       commitLine(row.commit),
       el("div", { class: "runs" },
@@ -747,7 +747,7 @@ function detail(p) {
     el("h2", {}, "Stages"),
     el("div", { class: "card" }, stripOf(p), el("ul", { class: "timeline" }, ...stages)),
     el("h2", {}, "History"),
-    el("div", { class: "card" }, history.length ? el("ul", { class: "history" }, ...history) : el("p", { class: "mut" }, "No runs yet.")),
+    el("div", { class: "card" }, history.length ? el("ul", { class: "history" }, ...history) : el("p", { class: "mut" }, p.history ? "No runs yet." : "Loading…")),
     link(consoleUrl(p.name), "Open in the AWS console", "button ghost"),
   ];
 }
@@ -763,6 +763,40 @@ function showStale() {
   }
 }
 
+// What the page read last, from this visit or (once signed in) from the one before. It is drawn at once
+// and replaced when the current answer arrives. Until then nothing on it can be approved or rejected.
+let known = null;
+
+const openPipeline = () =>
+  location.hash.startsWith("#pipeline/") ? decodeURIComponent(location.hash.slice("#pipeline/".length)) : null;
+const clock = (iso) => new Date(iso).toLocaleTimeString([], { timeStyle: "short" });
+
+function drawKnown() {
+  const name = openPipeline();
+  try {
+    const p = known && name && known.pipelines.find((one) => one.name === name);
+    if (!known || (name && (!p || p.error))) return false;
+    const nodes = (name ? detail(p) : inbox(known)).filter(Boolean);
+    for (const node of nodes) if (/\bapproval\b/.test(node.className)) node.inert = true;
+    main.replaceChildren(...nodes);
+  } catch { // saved by another version of this page
+    known = null;
+    forgetView();
+    return false;
+  }
+  document.getElementById("asof").textContent = `from ${when(known.asOf)}, updating…`;
+  return true;
+}
+
+function remember(name, data) {
+  if (!name) {
+    known = data;
+    saveView(data);
+  } else if (known) { // so that going back does not show this pipeline as it was before
+    known = { ...known, pipelines: known.pipelines.map((p) => (p.name === name ? data : p)) };
+  }
+}
+
 async function read(path, headers) {
   const response = await fetch(path, { headers, cache: "no-store" });
   return { response, data: response.status === 401 && config.signIn !== false ? null : await response.json() };
@@ -775,18 +809,25 @@ async function refresh() {
   try {
     const headers = await credentials();
     if (!headers) return;
-    const name = location.hash.startsWith("#pipeline/") ? decodeURIComponent(location.hash.slice("#pipeline/".length)) : null;
+    if (!lastGood && !known && (known = savedView())) drawKnown();
+    const name = openPipeline();
     const { response, data } = await read(name ? `/api/pipelines/${encodeURIComponent(name)}` : "/api/overview", headers);
     if (response.status === 401 && config.signIn !== false) {
       forgetSignIn();
       await signIn(config); // the pool's session usually makes this silent
       return;
     }
+    if (response.status === 403) { // no longer allowed in: nothing read before stays on this device
+      known = null;
+      forgetView();
+      main.replaceChildren();
+    }
     if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
     if (mine !== generation || deciding) return; // the view changed, or a decision started, while loading
+    remember(name, data);
     main.replaceChildren(...(name ? detail(data) : inbox(data)));
     document.title = name ? `${name} · Pipelines` : "Pipelines";
-    document.getElementById("asof").textContent = `updated ${new Date(data.asOf).toLocaleTimeString([], { timeStyle: "short" })}`;
+    document.getElementById("asof").textContent = `updated ${clock(data.asOf)}`;
     lastGood = Date.now();
     banner.hidden = true;
     document.body.classList.remove("stale");
@@ -806,10 +847,10 @@ async function refresh() {
 
 async function start() {
   config = await (await fetch("config.json", { cache: "no-store" })).json();
-  if (config.signIn === false) forgetSignIn(); // left over from when this console had one
+  if (config.signIn === false) forgetSignIn({ keepView: true }); // left over from when this console had one
   addEventListener("hashchange", () => {
     deciding = false;
-    main.replaceChildren(el("div", { class: "loading" }, el("span", { class: "spinner" }), "Loading…"));
+    if (!drawKnown()) main.replaceChildren(el("div", { class: "loading" }, el("span", { class: "spinner" }), "Loading…"));
     scrollTo(0, 0);
     refresh();
   });

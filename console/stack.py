@@ -106,7 +106,7 @@ class PipelineConsoleStack(cdk.Stack):
             architecture=lambda_.Architecture.ARM_64,
             handler="pipeline_console_api.handler.handler",
             code=lambda_.Code.from_asset(str(HERE / "lambda"), exclude=["**/__pycache__"]),
-            memory_size=256,
+            memory_size=1769,  # one whole vCPU: reading many pipelines at once is mostly parsing
             timeout=cdk.Duration.seconds(25),
             log_group=logs.LogGroup(
                 self,

@@ -34,6 +34,30 @@ from constructs import Construct
 SHARED_QUEUE_NAME = "specter-pipeline-dead-letters"
 
 
+def notify_of_alarm(scope: Construct, alarm: cloudwatch.Alarm, topic: sns.ITopic) -> None:
+    """Send ``alarm`` to ``topic``, and let CloudWatch publish there. Warns on ``scope`` when the
+    topic is imported, because its policy is then somebody else's."""
+    alarm.add_alarm_action(cloudwatch_actions.SnsAction(topic))
+    if isinstance(topic, sns.Topic):
+        # enforce_ssl gives the topic a policy, which replaces the default one that lets the
+        # account's own alarms publish.
+        topic.add_to_resource_policy(
+            iam.PolicyStatement(
+                sid="AlarmsPublish",
+                principals=[iam.ServicePrincipal("cloudwatch.amazonaws.com")],
+                actions=["sns:Publish"],
+                resources=[topic.topic_arn],
+                conditions={"StringEquals": {"aws:SourceAccount": cdk.Aws.ACCOUNT_ID}},
+            )
+        )
+    else:
+        cdk.Annotations.of(scope).add_warning_v2(
+            "specter-pipeline:alarm-topic-policy",
+            "the alarm's topic is imported, so CDK cannot edit its policy: it must already allow "
+            "cloudwatch.amazonaws.com to sns:Publish, or the alarm is silently dropped",
+        )
+
+
 class DeadLetters(Construct):
     def __init__(
         self,
@@ -84,25 +108,7 @@ class DeadLetters(Construct):
         )
         if topic is None:
             return
-        self.alarm.add_alarm_action(cloudwatch_actions.SnsAction(topic))
-        if isinstance(topic, sns.Topic):
-            # enforce_ssl gives the topic a policy, which replaces the default one that lets the
-            # account's own alarms publish.
-            topic.add_to_resource_policy(
-                iam.PolicyStatement(
-                    sid="AlarmsPublish",
-                    principals=[iam.ServicePrincipal("cloudwatch.amazonaws.com")],
-                    actions=["sns:Publish"],
-                    resources=[topic.topic_arn],
-                    conditions={"StringEquals": {"aws:SourceAccount": cdk.Aws.ACCOUNT_ID}},
-                )
-            )
-        else:
-            cdk.Annotations.of(self).add_warning_v2(
-                "specter-pipeline:alarm-topic-policy",
-                "the alarm's topic is imported, so CDK cannot edit its policy: it must already allow "
-                "cloudwatch.amazonaws.com to sns:Publish, or the alarm is silently dropped",
-            )
+        notify_of_alarm(self, self.alarm, topic)
 
     def destination(self) -> lambda_.IDestination:
         """For a function's ``on_failure=``."""

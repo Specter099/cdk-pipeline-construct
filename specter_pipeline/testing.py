@@ -85,6 +85,13 @@ from .self_update import (
     compare_commands,
     update_commands,
 )
+from .soak import (
+    ALARMS_FLAG,
+    MINUTES_FLAG,
+    before_deploy_command,
+    site_alarm_name,
+    split_either,
+)
 from .terraform import (
     APPROVED_PLAN_ENV,
     CHECK_PLAN_ENV,
@@ -713,6 +720,75 @@ def _project_of(template: Template, step_name: str) -> dict:
     raise AssertionError(f"no CodeBuild project for pipeline step {step_name!r}")
 
 
+def _soak_of(deploy: str) -> tuple[list[str], int, list[str]] | None:
+    """A deploy command's soak: the ARNs of its alarms, its minutes, and the other tokens. None if
+    it is not the construct's deploy."""
+    tokens = split_deploy_command(deploy)
+    if tokens is None:
+        return None
+    arns = [t.partition("=")[2] for t in tokens if t.startswith(f"{ALARMS_FLAG}=")]
+    minutes = [int(t.partition("=")[2]) for t in tokens if t.startswith(f"{MINUTES_FLAG}=")]
+    rest = [t for t in tokens if not t.startswith((f"{ALARMS_FLAG}=", f"{MINUTES_FLAG}="))]
+    return arns, sum(minutes), rest
+
+
+def _deploy_commands(cmds: list[str], step: str) -> tuple[list[str], str]:
+    """The commands before the deploy, and the deploy. With a soak there are two deploys, of which
+    one runs: they must be the same but for the soak, and the alarms are read just before."""
+    either = split_either(cmds[-1])
+    if either is None:
+        return cmds[:-1], cmds[-1]
+    without, with_soak = (_soak_of(d) for d in either)
+    assert without is not None and with_soak is not None, (
+        f"{step} does not deploy the assembly snapshot with the pinned CLI: {cmds[-1]!r}"
+    )
+    assert without[2] == with_soak[2], f"{step} deploys something else with a soak than without"
+    assert without[0] == ["none"] and with_soak[0] and with_soak[1] > 0, (
+        f"{step} has no soak in the deploy that should have one: {cmds[-1]!r}"
+    )
+    names = [arn.rsplit(":alarm:", 1)[-1] for arn in with_soak[0]]
+    assert cmds[-2] == before_deploy_command(names), (
+        f"{step} does not read the alarms it is about to rely on"
+    )
+    return cmds[:-2], either[1]
+
+
+def assert_soak(template: Template, deploy_step: DeployStep, name: str) -> None:
+    """The deploy waits ``deploy_step.soak.minutes`` with these alarms as CloudFormation's rollback
+    triggers, may read them, and the alarm on its own checks goes off when they fail or stop."""
+    soak = deploy_step.soak
+    step = f"Deploy-{deploy_step.name}"
+    cmds = step_commands(template, step)
+    if soak is None:
+        assert ALARMS_FLAG not in cmds[-1], f"{step} has a soak that is not declared"
+        return
+    if soak.minutes == 0:
+        found = _soak_of(cmds[-1])
+        assert found is not None and found[0] == ["none"], f"{step} does not turn the soak off"
+        return
+    _, deploy = _deploy_commands(cmds, step)
+    found = _soak_of(deploy)
+    names = soak.alarm_names(name)
+    assert found is not None and [a.rsplit(":alarm:", 1)[-1] for a in found[0]] == names, (
+        f"{step} does not watch {names}"
+    )
+    assert found[1] == soak.minutes, f"{step} watches for {found[1]} minutes, not {soak.minutes}"
+    reads = [
+        s for _, s in _role_policy_statements(template, {_role_of(template, step)})
+        if "cloudwatch:DescribeAlarms" in _as_list(s["Action"])
+    ]
+    assert reads, f"{step} may not read its alarms"
+    if soak.checks:
+        alarms = [
+            a["Properties"] for a in _find_resources(template, "AWS::CloudWatch::Alarm").values()
+            if a["Properties"].get("AlarmName") == site_alarm_name(name)
+        ]
+        assert len(alarms) == 1, f"no alarm {site_alarm_name(name)!r}: every deploy would fail"
+        assert alarms[0].get("TreatMissingData") == "breaching", (
+            "the site check's alarm ignores a check that does not run"
+        )
+
+
 def _assert_construct_deploy(template: Template, action: dict) -> None:
     """The deploy action runs exactly: snapshot the assembly, install the pinned CLI, deploy the
     snapshot with that CLI by absolute path from an empty directory, after checking it against the
@@ -766,6 +842,7 @@ def _assert_construct_deploy(template: Template, action: dict) -> None:
         f"{step} build phase has settings besides commands: {sorted(spec['phases']['build'])}"
     )
     cmds = spec["phases"]["build"]["commands"]
+    before, deploy = _deploy_commands(cmds, step)
     versions = [
         m.group(1)
         for c in cmds
@@ -779,15 +856,15 @@ def _assert_construct_deploy(template: Template, action: dict) -> None:
         assert node, f"{step} on EC2 does not install the pinned, hash-checked Node first"
     expected_head = [*node, *snapshot_commands("."), check_command(SNAPSHOT_DIR),
                      *cdk_cli_install(versions[0])]
-    assert cmds[:-1] == expected_head, (
-        f"{step} runs commands besides the snapshot, the CLI install and the deploy: {cmds[:-1]}"
+    assert before == expected_head, (
+        f"{step} runs commands besides the snapshot, the CLI install and the deploy: {before}"
     )
-    tokens = split_deploy_command(cmds[-1])
+    tokens = split_deploy_command(deploy)
     assert tokens is not None, (
-        f"{step} does not deploy the assembly snapshot with the pinned CLI: {cmds[-1]!r}"
+        f"{step} does not deploy the assembly snapshot with the pinned CLI: {deploy!r}"
     )
     assert not any(owns_deploy_flag(t) for t in tokens[4:]), (
-        f"{step} deploy overrides --app, --build or --output: {cmds[-1]!r}"
+        f"{step} deploy overrides --app, --build or --output: {deploy!r}"
     )
 
 
@@ -2490,6 +2567,8 @@ def assert_standard_contract(
         builds_once = bool(_assembly_actions(template)) or any(g.uses_assembly for g in gates)
     if builds_once:
         assert_builds_once(template, gates, deploy_stage)
+    if deploy_step is not None:
+        assert_soak(template, deploy_step, name)
     if commit_statuses:
         assert_commit_statuses(template, name, pull_request_checks)
 
@@ -2517,6 +2596,7 @@ __all__ = [
     "assert_pr_checks",
     "assert_pr_roles_least_privilege",
     "assert_restart_on_update",
+    "assert_soak",
     "assert_source",
     "assert_source_backup",
     "assert_stage_order",

@@ -16,6 +16,9 @@ watches the PR (a Claude session that waits to go on, say) hears of it:
 * ``specter/merged/approval``   waiting for approval, then approved, or why that never came
 * ``specter/merged/deploy``     how the run ended: only its result, never a pending
 
+With ``DeployStep(release_report=True)`` a waiting deploy also gets ``specter/release-gate``: what the
+release gate would have said. It is a report, always posted as ``success``, and nothing acts on it.
+
 Every status this function leaves pending ends in success, failure or error:
 
 * Events can arrive out of order. A ``pending`` never replaces a final result of the same run,
@@ -67,6 +70,12 @@ RUN = f"{PREFIX}/pipeline"
 #: On the merged pull request: its deploy's approval, and how the deploy ended.
 PR_APPROVAL = f"{PREFIX}/merged/approval"
 PR_DEPLOY = f"{PREFIX}/merged/deploy"
+#: What the release gate would have said about the deploy that waits for approval.
+RELEASE = f"{PREFIX}/release-gate"
+#: The action that judged the changes in AWS, and its variable (see ``release_report.py``).
+JUDGE_ACTION, VERDICT_VAR = "Judge-release", "RELEASE_VERDICT"
+#: More merges than this in one deploy are not looked into.
+MAX_MERGES = 10
 GITHUB_API = "https://api.github.com"
 SHA = re.compile(r"[0-9a-f]{40}")
 #: GitHub's limit for a status description.
@@ -461,6 +470,51 @@ def tell_approval(commit: Commit, stage: str, state: str, url: str, run_id: str)
         pull.post(PR_APPROVAL, *outcome, url, run_id)
 
 
+def not_merged_by_a_person(commit: Commit) -> str | None:
+    """Why this deploy holds something no person merged; None when a person merged all of it, back to
+    the last commit that was deployed. A commit pushed to the branch without a pull request is only
+    noticed when it is the last one."""
+    pulls = github(
+        "GET", f"/repos/{commit.repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100"
+    ) or []
+    merged = sorted((p for p in pulls if p.get("merged_at")), key=lambda p: p["merged_at"], reverse=True)
+    start = next((i for i, p in enumerate(merged) if p.get("merge_commit_sha") == commit.sha), None)
+    if start is None:
+        return "no pull request made this commit"
+    base = merged[start]["base"]["ref"]
+    merged = [p for p in merged[start:] if p["base"]["ref"] == base]
+    for i, pull in enumerate(merged):
+        if i:
+            deploy = Commit(commit.repo, pull["merge_commit_sha"]).latest().get(f"{RUN}/Deploy")
+            if deploy is not None and deploy["state"] == SUCCESS:
+                return None
+        if i >= MAX_MERGES:
+            break
+        # Only the pull request itself says who merged it, not the list.
+        by = (github("GET", f"/repos/{commit.repo}/pulls/{pull['number']}") or {}).get("merged_by") or {}
+        if by.get("type") != "User":
+            return f"no person merged #{pull['number']}"
+    return "cannot tell what was deployed last"
+
+
+def tell_release(commit: Commit, actions: list[dict], url: str, run_id: str) -> None:
+    """Report what the release gate would have said. Nothing reads this but people."""
+    verdict = next(
+        (
+            ((a.get("output") or {}).get("outputVariables") or {}).get(VERDICT_VAR) or "hold: could not judge it"
+            for a in actions
+            if a.get("actionName") == JUDGE_ACTION
+        ),
+        None,
+    )
+    if verdict is None:
+        return  # the pipeline has no release report
+    word, _, why = verdict.partition(": ")
+    problem = why if word != "clear" else not_merged_by_a_person(commit)
+    text = f"Would ask: {problem}" if problem else f"Would release: {why}"
+    commit.post(RELEASE, SUCCESS, text, url, run_id)
+
+
 def tell_result(commit: Commit, actions: list[dict], state: str, url: str, run_id: str) -> None:
     """Tell the merged PR how the run ended, if that is also what the commit itself shows: while
     another run of the commit goes on, or has deployed it, this one's end is not the news."""
@@ -523,6 +577,8 @@ def on_pipeline(event: dict) -> None:
             text = "Approved, updating the pipeline" if stage == UPDATE_STAGE else "Approved, deploying"
             commit.post(f"{RUN}/{stage}", PENDING, text, url, execution_id)
         tell_approval(commit, stage, state, url, execution_id)
+        if state == "STARTED" and stage != UPDATE_STAGE:
+            tell_release(commit, action_executions(pipeline, execution_id), url, execution_id)
         return  # a rejection fails the stage, which reports it
 
     if kind == "CodePipeline Stage Execution State Change":

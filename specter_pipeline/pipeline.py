@@ -94,6 +94,12 @@ from .gate import (
 from .integrity import ASSEMBLY_SHA256_VAR, check_command, seal_commands
 from .notifications import DEFAULT_TIME_ZONE, PipelineEmails, warn_if_unheard
 from .pull_request import PullRequestChecks
+from .release_report import (
+    JUDGE_ACTION,
+    VERDICT_VAR,
+    judge_commands,
+    read_stacks_statement,
+)
 from .retention import expire_build_logs
 from .runtimes import (
     DEFAULT_CDK_CLI_VERSION,
@@ -110,6 +116,7 @@ from .self_update import ApprovedSelfUpdate
 from .soak import (
     MIN_CLI_VERSION,
     SiteCheck,
+    alarm_arn,
     before_deploy_command,
     either_command,
     read_alarms_statement,
@@ -660,10 +667,35 @@ class StandardPipeline(Construct):
             )
             # The console reads the JSON from the action's output variables.
             briefs[root.name].exported_variable(BRIEF_VAR)
+        # Advice too: would fixed rules have let this deploy go out without asking?
+        reports: list[pipelines.CodeBuildStep] = []
+        if deploy_step is not None and deploy_step.release_report:
+            if assemble is None:
+                raise ValueError("release_report needs an Assembly: it judges what will be deployed")
+            assert deploy_step.soak is not None
+            watched = deploy_step.soak.alarm_names(name)
+            here = cdk.Stack.of(self)
+            judge = pipelines.CodeBuildStep(
+                JUDGE_ACTION,
+                input=assemble,
+                commands=join(
+                    prelude(Runtime.PYTHON_NODE, node_version, arch=arch),
+                    judge_commands(deploy_step.stacks, watched),
+                ),
+                env={**BASE_ENV, ASSEMBLY_SHA256_VAR: assemble.exported_variable(ASSEMBLY_SHA256_VAR)},
+                role_policy_statements=[
+                    read_stacks_statement(here, deploy_step.stacks),
+                    read_alarms_statement([alarm_arn(here, alarm) for alarm in watched]),
+                ],
+                build_environment=_environment(Runtime.PYTHON_NODE, 2, arch=arch),
+            )
+            judge.exported_variable(VERDICT_VAR)  # the commit status reads it
+            gate_summaries.append(judge.exported_variable(PLAN_SUMMARY_VAR))
+            reports.append(judge)
         self.pipeline.add_wave(
             "Gates",
             pre=[*([assemble] if assemble else []), *plans.values()],
-            post=[*gate_steps, *briefs.values()],
+            post=[*gate_steps, *briefs.values(), *reports],
         )
 
         # --- deploy stage: approval -> deploy -> post-deploy -----------------
@@ -797,15 +829,7 @@ class StandardPipeline(Construct):
                     deploy_commands = [without_soak]
                     alarms = deploy_step.soak.alarm_names(name)
                     if alarms:
-                        alarm_arns = [
-                            cdk.Stack.of(self).format_arn(
-                                service="cloudwatch",
-                                resource="alarm",
-                                resource_name=alarm,
-                                arn_format=cdk.ArnFormat.COLON_RESOURCE_NAME,
-                            )
-                            for alarm in alarms
-                        ]
+                        alarm_arns = [alarm_arn(cdk.Stack.of(self), alarm) for alarm in alarms]
                         with_soak = deploy_command(
                             deploy_step.stacks,
                             [

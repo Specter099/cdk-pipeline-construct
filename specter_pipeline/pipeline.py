@@ -107,6 +107,14 @@ from .runtimes import (
     prelude,
 )
 from .self_update import ApprovedSelfUpdate
+from .soak import (
+    MIN_CLI_VERSION,
+    SiteCheck,
+    before_deploy_command,
+    either_command,
+    read_alarms_statement,
+    soak_args,
+)
 from .status import DEFAULT_APP_KEY, CommitStatusReporter
 from .terraform import (
     APPROVED_PLAN_ENV,
@@ -774,6 +782,42 @@ class StandardPipeline(Construct):
                             arch=arch,
                         )
                     )
+                deploy_commands = [deploy_command(deploy_step.stacks, deploy_step.deploy_args)]
+                deploy_policies = [assume_bootstrap]
+                if deploy_step.soak is not None:
+                    # Watch the application after the deploy, and undo the deploy if it breaks.
+                    if tuple(int(n) for n in cdk_cli_version.split(".")) < MIN_CLI_VERSION:
+                        raise ValueError(
+                            f"a soak needs CDK CLI {'.'.join(map(str, MIN_CLI_VERSION))} or newer, "
+                            f"got {cdk_cli_version}"
+                        )
+                    without_soak = deploy_command(
+                        deploy_step.stacks, [*deploy_step.deploy_args, *soak_args([], 0)]
+                    )
+                    deploy_commands = [without_soak]
+                    alarms = deploy_step.soak.alarm_names(name)
+                    if alarms:
+                        alarm_arns = [
+                            cdk.Stack.of(self).format_arn(
+                                service="cloudwatch",
+                                resource="alarm",
+                                resource_name=alarm,
+                                arn_format=cdk.ArnFormat.COLON_RESOURCE_NAME,
+                            )
+                            for alarm in alarms
+                        ]
+                        with_soak = deploy_command(
+                            deploy_step.stacks,
+                            [
+                                *deploy_step.deploy_args,
+                                *soak_args(alarm_arns, deploy_step.soak.minutes),
+                            ],
+                        )
+                        deploy_commands = [
+                            before_deploy_command(alarms),
+                            either_command(without_soak, with_soak),
+                        ]
+                        deploy_policies.append(read_alarms_statement(alarm_arns))
                 steps.append(
                     pipelines.CodeBuildStep(
                         f"Deploy-{deploy_step.name}",
@@ -790,7 +834,7 @@ class StandardPipeline(Construct):
                             snapshot_commands("."),
                             [check_command(SNAPSHOT_DIR)],
                             cdk_cli_install(cdk_cli_version),
-                            [deploy_command(deploy_step.stacks, deploy_step.deploy_args)],
+                            deploy_commands,
                         ),
                         # Nothing of the step's own env: it could steer the CLI (NODE_OPTIONS ...).
                         # The hash is CodePipeline's record of what Assemble built in this run.
@@ -798,7 +842,7 @@ class StandardPipeline(Construct):
                             **BASE_ENV,
                             ASSEMBLY_SHA256_VAR: assemble.exported_variable(ASSEMBLY_SHA256_VAR),
                         },
-                        role_policy_statements=[assume_bootstrap],
+                        role_policy_statements=deploy_policies,
                         build_environment=_environment(
                             Runtime.NODE, deploy_step.memory_gb, deploy_step.ec2, arch
                         ),
@@ -962,6 +1006,17 @@ class StandardPipeline(Construct):
                     "notification_topic is imported, so CDK cannot edit its policy: it must already "
                     f"allow {publishers} to sns:Publish, or notifications are silently dropped"
                 )
+        # --- what the deploy's soak watches (``DeployStep(soak=...)``) ----------
+        self.site_check: SiteCheck | None = None
+        if deploy_step is not None and deploy_step.soak is not None and deploy_step.soak.checks:
+            self.site_check = SiteCheck(
+                self,
+                "SiteCheck",
+                name=name,
+                checks=deploy_step.soak.checks,
+                topic=self.notification_topic,
+            )
+
         # --- cost: one tag on everything here, and an optional budget on it ---
         # The application stage is not a child, so this counts the pipeline's own costs only.
         cdk.Tags.of(self).add(COST_TAG_KEY, name)

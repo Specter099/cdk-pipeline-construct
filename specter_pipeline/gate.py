@@ -23,6 +23,7 @@ from aws_cdk import aws_iam as iam
 
 from .compute import Ec2, compute_type
 from .runtimes import NODE_HOME, Runtime
+from .soak import ALARMS_FLAG, DEPLOY_MINUTES, MINUTES_FLAG, Soak
 
 #: Environment every step gets. CI=true makes scripts such as ci-local.sh use
 #: the ambient interpreter instead of building their own .venv.
@@ -367,6 +368,10 @@ class DeployStep(_Step):
     whose environments must be bootstrapped to trust this account). ``install``/``commands``, if any,
     run before it in a separate ``PreDeploy-<name>`` action that holds ``policy_statements``
     but cannot assume the CDK deploy roles; they may not use the CDK CLI.
+
+    ``soak`` watches the application after the deploy and undoes the deploy if it breaks (see
+    ``soak.py``). The deploy action waits for it, once per stack that changed, so it needs
+    ``ec2=Ec2(timeout_minutes=...)`` with room for that.
     """
 
     commands: Sequence[str] = ()
@@ -375,6 +380,7 @@ class DeployStep(_Step):
     stacks: Sequence[str] = ()
     deploy_args: Sequence[str] = ()
     deploy_environments: Sequence[tuple[str, str]] = ()
+    soak: Soak | None = dataclasses.field(default=None, kw_only=True)
 
     _kind: ClassVar[str] = "deploy step"
 
@@ -407,6 +413,31 @@ class DeployStep(_Step):
                     f"deploy step {self.name!r}: {arg!r} sets --app, --build or --output, "
                     "which the construct sets, not deploy_args"
                 )
+        self._check_soak()
+
+    def _check_soak(self) -> None:
+        if self.soak is None:
+            return
+        what = f"deploy step {self.name!r}"
+        if not isinstance(self.soak, Soak):
+            raise TypeError(f"{what}: soak must be a Soak(...) or None")
+        if not self.stacks:
+            raise ValueError(f"{what}: a soak needs stacks=[...], the build-once deploy")
+        if any(_long_flag(a) in (ALARMS_FLAG, MINUTES_FLAG) for a in self.deploy_args):
+            raise ValueError(f"{what}: soak sets {ALARMS_FLAG} and {MINUTES_FLAG}, not deploy_args")
+        if self.soak.minutes == 0:
+            return
+        if self.deploy_environments:
+            raise ValueError(
+                f"{what}: CloudFormation can only watch alarms in a stack's own account and region, "
+                "so a soak cannot be combined with deploy_environments"
+            )
+        needed = DEPLOY_MINUTES + self.soak.minutes * len(self.stacks)
+        if self.ec2 is None or self.ec2.timeout_minutes < needed:
+            raise ValueError(
+                f"{what}: the deploy waits {self.soak.minutes} minutes for each stack that changed, "
+                f"which Lambda compute cannot. Use ec2=Ec2(timeout_minutes={needed}) or more"
+            )
 
     def _needs_commands(self) -> bool:
         return not self.stacks

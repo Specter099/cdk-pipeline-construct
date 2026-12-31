@@ -439,6 +439,45 @@ when the assembly has it, because it builds the assembly itself.
 
 Exactly one of the two is required.
 
+## Watch a deploy, and undo it if it breaks (`soak`)
+
+With a soak, a deploy is finished only after the application has stayed healthy for 10 minutes. If it
+breaks before that, CloudFormation puts the stack back as it was, without anyone being asked:
+
+```python
+DeployStep(
+    "site",
+    stacks=["MySite"],
+    ec2=Ec2(timeout_minutes=60),
+    soak=Soak([HealthCheck("https://app.example.com/health", contains="ok")]),
+)
+```
+
+* **What watches.** A function in the pipeline's stack asks each URL (at most four) once a minute.
+  Three bad minutes in a row set off the alarm `<name>-site-check`, and so does a check that stops
+  running. `alarms=["my-api-errors"]` adds metric alarms you already have, up to five in all.
+* **What undoes.** The deploy passes the alarms to CloudFormation as
+  [rollback triggers](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/using-cfn-rollback-triggers.html)
+  (`cdk deploy --rollback-trigger-alarm-arns`). The approval stays as it is, and a rollback does not
+  ask for another one.
+* **What is not undone.** Data that was written or deleted, stacks that finished earlier in the same
+  deploy, and post-deploy steps. A post-deploy step starts after the soak, so a frontend published
+  that way is not watched.
+* **Pick a URL no cache answers for.** CloudFront can keep serving a good copy of a broken page.
+* **Already broken?** If an alarm is on when the deploy starts, the deploy goes ahead without a soak:
+  there is nothing good to go back to, and it may be the repair. The build log says so. An alarm that
+  does not exist or cannot be read stops the deploy.
+* **It takes longer.** Each stack that changed waits its own `minutes`. Lambda compute stops after 15,
+  so the step needs `ec2=`, with room for every stack (synth checks this). For 10 minutes that is
+  about $0.02 of CodePipeline and $0.05 of CodeBuild (small, x86) per deploy, and the alarm costs
+  $0.10 a month.
+* **The alarm also emails** the pipeline's topic, whether or not a deploy is running. It can go off
+  once when it is created, before the first checks have run.
+* **To turn it off,** deploy once with `soak=Soak(minutes=0)` before removing it. CloudFormation
+  remembers a stack's triggers and fails every later update when their alarm is gone.
+
+A soak works with `stacks=[...]` and an `Assembly`, in the pipeline's own account and region.
+
 ## Presets: the shared CDK review checks as gates
 
 `python_cdk_gates()` reproduces `Specter099/.github`'s `cdk-review.yml` for a repo that leaves

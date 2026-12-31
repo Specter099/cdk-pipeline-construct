@@ -147,3 +147,59 @@ def test_the_shared_stack_has_the_queue_the_pipelines_name_and_an_alarm_someone_
 def test_the_shared_alarm_needs_someone_to_tell(emails):
     with pytest.raises(ValueError, match="notification_emails"):
         SharedDeadLettersStack(cdk.App(), "S", env=ENV, notification_emails=emails)
+
+
+def _depends_on(resources: dict, start: str) -> set[str]:
+    """Everything ``start`` is created after: DependsOn, Ref and Fn::GetAtt, followed all the way."""
+
+    def named(value) -> set[str]:
+        if isinstance(value, dict):
+            found = {v for k, v in value.items() if k == "Ref" and v in resources}
+            get = value.get("Fn::GetAtt")
+            if isinstance(get, list) and get[0] in resources:
+                found.add(get[0])
+            return found.union(*(named(v) for v in value.values()))
+        if isinstance(value, list):
+            return set().union(*(named(v) for v in value))
+        return set()
+
+    def direct(name: str) -> set[str]:
+        resource = resources[name]
+        depends = resource.get("DependsOn", [])
+        return set([depends] if isinstance(depends, str) else depends) | named(resource.get("Properties", {}))
+
+    seen: set[str] = set()
+    todo = [start]
+    while todo:
+        for name in direct(todo.pop()) - seen:
+            seen.add(name)
+            todo.append(name)
+    return seen
+
+
+@pytest.mark.parametrize("overrides", [{}, {"shared_dead_letters": False}, {"readable_emails": False}])
+def test_the_pipeline_is_created_after_what_reports_its_first_run(overrides):
+    """A new pipeline runs the moment it exists. An event of that run was once refused, and set
+    off the dead-letter alarm, because the rule existed two seconds before its permission."""
+    resources = build(**overrides).to_json()["Resources"]
+    ((pipeline, _),) = ((k, r) for k, r in resources.items() if r["Type"] == "AWS::CodePipeline::Pipeline")
+    before = _depends_on(resources, pipeline)
+    assert pipeline not in before  # no cycle, which CloudFormation would refuse
+    about_the_pipeline = {
+        name
+        for name, r in resources.items()
+        if r["Type"] == "AWS::Events::Rule"
+        and r["Properties"].get("EventPattern", {}).get("source") == ["aws.codepipeline"]
+        and any(t["Arn"].get("Fn::GetAtt", [None])[0] in resources
+                and resources[t["Arn"]["Fn::GetAtt"][0]]["Type"] == "AWS::Lambda::Function"
+                for t in r["Properties"]["Targets"])
+    }
+    assert about_the_pipeline
+    permissions = {
+        name
+        for name, r in resources.items()
+        if r["Type"] == "AWS::Lambda::Permission"
+        and r["Properties"].get("SourceArn", {}).get("Fn::GetAtt", [None])[0] in about_the_pipeline
+    }
+    assert len(permissions) == len(about_the_pipeline)
+    assert about_the_pipeline | permissions <= before

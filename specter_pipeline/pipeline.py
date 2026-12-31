@@ -1147,5 +1147,14 @@ class StandardPipeline(Construct):
                 dead_letters=self.dead_letters,
             )
 
+        # A new pipeline starts its first run the moment it exists. Create it only after the rules
+        # that report on it and their permission to invoke the functions. Otherwise an event of
+        # that first run can be refused, land in the dead-letter queue and set off its alarm
+        # (one did: the rule existed two seconds before its permission). A rule cannot wait for
+        # its own permission, which names the rule, so the pipeline waits for both.
+        for reporter in (self.emails, self.commit_statuses):
+            if reporter is not None:
+                cp_pipeline.node.find_child("Resource").node.add_dependency(reporter)
+
         # --- build logs that expire: every project above, CDK Pipelines' own included ---
         expire_build_logs(self, f"{name}-pipeline")

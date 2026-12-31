@@ -226,6 +226,27 @@ def compressed(event: dict, answer: dict) -> dict:
     }
 
 
+def timed(began: float, source: str, answer: dict) -> dict:
+    """Says how long the function took and what it read, for the page's own timings."""
+    took = round((time.monotonic() - began) * 1000)
+    return {**answer, "headers": {**answer["headers"], "server-timing": f"{source};dur={took}"}}
+
+
+#: What the page may say about a visit: numbers and fixed words, nothing else reaches the log.
+_VISIT = re.compile(
+    r"(?P<kind>first|again|open|back)~(?P<release>[0-9a-f]{0,12})~(?P<source>list|cache|codepipeline)"
+    + "".join(rf"~(?P<{n}>[0-9]{{1,6}})" for n in ("shown", "fresh", "start", "sign", "wait", "server", "draw", "pipelines"))
+)
+
+
+def log_visit(event: dict) -> None:
+    """One log line for each visit the page has timed; console/slow_visits.py reads them."""
+    visit = _VISIT.fullmatch((event.get("queryStringParameters") or {}).get("took", ""))
+    if visit:
+        fields = visit.groupdict()
+        print("visit " + json.dumps({k: int(v) if v.isdigit() and k != "release" else v for k, v in fields.items()}))
+
+
 def route(client, path: str) -> tuple[int, dict]:
     if path == "/api/overview":
         return 200, overview(client)
@@ -240,17 +261,28 @@ def route(client, path: str) -> tuple[int, dict]:
     return 404, {"error": "not found"}
 
 
-@through_cloudfront_only
 def handler(event: dict, context: object, client=None) -> dict:
+    # From feed.py, so that a visit does not have to wait for a copy of this function to start. API
+    # Gateway decides an event's top-level keys, so no request can look like this.
+    if event.get("warm") is True and "requestContext" not in event:
+        client or _codepipeline()
+        return {"warm": True}
+    return _answer(event, context, client=client)
+
+
+@through_cloudfront_only
+def _answer(event: dict, context: object, client=None) -> dict:
     who, why_not = caller(event)
     if who is None:
         return response(403, {"error": why_not})
+    began = time.monotonic()
+    log_visit(event)
     path = event.get("rawPath", "")
     if path == "/api/overview" and (body := _from_the_list(client or _codepipeline(), event)):
-        return compressed(event, response(200, {**body, "asOf": datetime.now(UTC).isoformat()}))
+        return timed(began, "list", compressed(event, response(200, {**body, "asOf": datetime.now(UTC).isoformat()})))
     cached = _cache.get(path)
     if cached and time.monotonic() - cached[0] < int(os.environ["CACHE_SECONDS"]):
-        return compressed(event, response(cached[1], cached[2]))
+        return timed(began, "cache", compressed(event, response(cached[1], cached[2])))
     try:
         status, body = route(client or _codepipeline(), path)
     except Exception:
@@ -259,4 +291,4 @@ def handler(event: dict, context: object, client=None) -> dict:
     body["asOf"] = datetime.now(UTC).isoformat()
     if status == 200:
         _cache[path] = (time.monotonic(), status, body)
-    return compressed(event, response(status, body))
+    return timed(began, "codepipeline", compressed(event, response(status, body)))

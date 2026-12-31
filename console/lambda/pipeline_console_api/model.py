@@ -10,6 +10,7 @@ import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from statistics import median
 
 #: CodePipeline's own timeout for an approval that sets none.
 DEFAULT_APPROVAL_MINUTES = 7 * 24 * 60
@@ -238,10 +239,48 @@ def build_view(
         "status": _headline(waiting, stages),
         "waiting": waiting,
         "live": live,
+        "expected": _expected(definition, executions, action_executions, waiting, repo),
         "stages": stages,
         "history": _history(executions, repo, merges, listed, final_live, _pending(waiting)),
         # pushes that change only filtered paths start no run, so they are missing from lists
         "pathFilters": _path_filtered(definition),
+    }
+
+
+#: Fewer earlier runs than this say nothing about the next one.
+MIN_SAMPLES = 3
+
+
+def _expected(
+    definition: Mapping, executions: Sequence[Mapping], action_executions: Sequence[Mapping],
+    waiting: Sequence[dict], repo: str | None,
+) -> dict | None:
+    """When the newest run should reach its first approval: its start plus what earlier runs took.
+
+    A guess from the runs listed, so it is None whenever something else decides the time: an approval
+    already waiting (the run is held behind it), a run that is past its first approval, or fewer than
+    ``MIN_SAMPLES`` earlier runs that got there. The approval of a pipeline update is not counted: a
+    run usually passes it by.
+    """
+    approvals = [(stage, action["name"]) for stage, action in approval_actions(definition) if stage != UPDATE_STAGE]
+    if waiting or not approvals or not executions or executions[0].get("status") != "InProgress":
+        return None
+    newest, started = executions[0], {e["pipelineExecutionId"]: e.get("startTime") for e in executions}
+    reached: dict[str, datetime] = {}
+    for a in action_executions:
+        if (a["stageName"], a["actionName"]) == approvals[0] and a.get("startTime"):
+            run = a["pipelineExecutionId"]
+            reached[run] = min(a["startTime"], reached.get(run, a["startTime"]))
+    if newest["pipelineExecutionId"] in reached or not newest.get("startTime"):
+        return None
+    took = [(at - started[run]).total_seconds() for run, at in reached.items() if started.get(run)]
+    if len(took) < MIN_SAMPLES:
+        return None
+    return {
+        "at": _iso(newest["startTime"] + timedelta(seconds=median(took))),
+        "stage": approvals[0][0],
+        "commit": commit_of(newest, repo),
+        "samples": len(took),
     }
 
 

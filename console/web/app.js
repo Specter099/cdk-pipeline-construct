@@ -415,6 +415,8 @@ function panel(pipeline, w, decision, r, live, close) {
       return;
     }
     submit.disabled = true;
+    asking.hidden = true;
+    sending.hidden = false;
     submit.textContent = decision === "ApproveLatest" ? "Closing the older run, then approving…" : "Working…";
     const result = await decide(pipeline, w, decision, comment.value, confirm ? confirm.value : "", latest);
     if (result.ok) {
@@ -430,6 +432,8 @@ function panel(pipeline, w, decision, r, live, close) {
       refresh();
       return;
     }
+    asking.hidden = false;
+    sending.hidden = true;
     submit.disabled = false;
     submit.textContent = label;
     error.textContent = result.error;
@@ -439,7 +443,7 @@ function panel(pipeline, w, decision, r, live, close) {
       refresh();
     }
   });
-  return el("div", { class: "panel" },
+  const asking = el("div", {},
     el("p", {}, question),
     confirm && el("label", { for: "confirm" }, `Type ${w.commit.short} to confirm.`),
     confirm,
@@ -448,6 +452,22 @@ function panel(pipeline, w, decision, r, live, close) {
     error,
     el("div", { class: "actions" }, el("button", { class: "ghost", onclick: close }, "Cancel"), submit),
   );
+  // what the tap leads to, ready before it: shown in the same frame, and never as done until AWS says so
+  const sending = el("div", { class: "sending", role: "status" },
+    el("div", { class: "row" }, el("strong", {}, {
+      ApproveLatest: `${updates ? "Updating the pipeline with" : "Deploying"} ${latest && prName(latest)}`,
+      Approved: updates ? `Updating the pipeline with ${prName(w.commit)}` : r.rollback.length ? `Rolling back to ${w.commit.short}` : `Deploying ${prName(w.commit)}`,
+      Wait: `Closing ${ref(w.commit)}'s run`,
+      Rejected: `Rejecting ${prName(w.commit)}`,
+    }[decision]), el("span", { class: "tag waiting" }, "Sending, not confirmed yet")),
+    el("p", { class: "small" }, {
+      ApproveLatest: updates ? "The deploy asks for its own approval afterwards." : shipsText(r.ships),
+      Approved: updates ? "The deploy asks for its own approval afterwards." : r.rollback.length ? `${names(r.rollback)} ${plural(r.rollback, "goes", "go")} off live.` : shipsText(upTo),
+      Wait: r.next ? `${prName(r.next)} is next at the approval.` : `${latest ? prName(latest) : "The newest run"} comes up once its checks pass.`,
+      Rejected: live ? `${live.short} stays live.` : "Nothing is deployed.",
+    }[decision]));
+  sending.hidden = true;
+  return el("div", { class: "panel" }, asking, sending);
 }
 
 // What a request needs to be let in, or null after starting a redirect to sign in. With the sign-in
@@ -675,6 +695,15 @@ function stripOf(p) {
     }));
 }
 
+// When a running pipeline should ask for approval, going by its earlier runs. Silent once overdue: the
+// guess was wrong, and repeating it would not help.
+function expected(p) {
+  const e = p.expected;
+  if (!e || new Date(e.at) <= Date.now()) return null;
+  return el("div", { class: "small expected", title: `The median of ${e.samples} earlier runs` },
+    `${e.commit ? prName(e.commit) : "This run"} should ask for approval ${until(e.at)}`);
+}
+
 function inbox(data) {
   const batch = loadBatch();
   // a running group speaks for its approvals; so does a group card
@@ -697,6 +726,7 @@ function inbox(data) {
         ...(p.error
           ? [el("p", { class: "mut small" }, "Could not read this pipeline right now.")]
           : [stripOf(p),
+             expected(p),
              el("div", { class: "small" }, p.live ? commitLine(p.live, `live ${ago(p.live.at)}`) : el("span", { class: "mut" }, "Nothing deployed yet"))]),
       ),
     );
@@ -747,6 +777,7 @@ function detail(p) {
     el("a", { class: "back", href: "#" }, "← All pipelines"),
     el("div", { class: "row" }, el("h1", {}, p.name), pill(p.status)),
     p.repo && el("div", { class: "mut small" }, link(`https://github.com/${p.repo}`, p.repo), ` · ${p.mode.toLowerCase()} mode`),
+    expected(p),
     ...p.waiting.map((w) => approval(p, w)),
     el("h2", {}, "Live"),
     el("div", { class: "card" }, p.live ? commitLine(p.live, `since ${ago(p.live.at)}`) : el("span", { class: "mut" }, "Nothing deployed yet")),
@@ -755,7 +786,7 @@ function detail(p) {
     el("h2", {}, "History"),
     el("div", { class: "card" }, history.length ? el("ul", { class: "history" }, ...history) : el("p", { class: "mut" }, p.history ? "No runs yet." : "Loading…")),
     link(consoleUrl(p.name), "Open in the AWS console", "button ghost"),
-  ];
+  ].filter(Boolean);
 }
 
 // --- refreshing --------------------------------------------------------------------------------
@@ -792,6 +823,10 @@ function drawKnown() {
     return false;
   }
   drawn = {};
+  if (visit) {
+    visit.shown = performance.now() - visit.at;
+    if (visit.kind === "first") visit.kind = "again";
+  }
   document.getElementById("asof").textContent = `from ${when(known.asOf)}, updating…`;
   return true;
 }
@@ -810,13 +845,21 @@ function overviewUrl() {
 
 // The answer to one read, or null when the page is on its way to the sign-in page.
 async function read(path, headers) {
-  const response = await fetch(path, { headers, cache: "no-store" });
+  const sent = performance.now();
+  const response = await fetch(took ? `${path}${path.includes("?") ? "&" : "?"}took=${took}` : path, { headers, cache: "no-store" });
+  took = null;
   if (response.status === 401 && config.signIn !== false) {
     forgetSignIn();
     await signIn(config); // the pool's session usually makes this silent
     return null;
   }
   const data = await response.json();
+  if (visit) {
+    const [, source, ms] = /^(\w+);dur=(\d+)/.exec((response.headers && response.headers.get("server-timing")) || "") || [];
+    visit.wait += performance.now() - sent;
+    visit.server += Number(ms || 0);
+    visit.source = source || visit.source;
+  }
   if (response.status === 403) { // no longer allowed in: nothing read before stays on this device
     known = listed = null;
     forgetView();
@@ -824,6 +867,22 @@ async function read(path, headers) {
   }
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
   return data;
+}
+
+// How long a visit took and where the time went. It goes with the next request as plain numbers, and
+// the function logs them (console/slow_visits.py). No names, commits or user.
+let visit = null;
+let took = null;
+function startVisit(kind, start = 0) {
+  visit = { kind, at: performance.now() - start, start, shown: 0, sign: 0, wait: 0, server: 0, source: "list" };
+}
+function endVisit(drawing) {
+  if (!visit || document.hidden) return void (visit = null);
+  const fresh = performance.now() - visit.at;
+  const numbers = [visit.shown || fresh, fresh, visit.start, visit.sign, visit.wait, visit.server, performance.now() - drawing,
+    known ? known.pipelines.length : 0].map((n) => Math.min(999999, Math.max(0, Math.round(n))));
+  took = [visit.kind, config.release || "", visit.source, ...numbers].join("~");
+  visit = null;
 }
 
 const listedEntry = (name) => JSON.stringify(((listed && listed.pipelines) || []).find((p) => p.name === name) || null);
@@ -842,8 +901,10 @@ async function refresh() {
   const mine = ++generation;
   let pause = config.pollSeconds;
   try {
+    const asked = performance.now();
     const headers = await credentials();
     if (!headers) return;
+    if (visit) visit.sign = performance.now() - asked;
     if (!lastGood && !known && (known = listed = savedView())) drawKnown();
     const name = openPipeline();
     let list = null;
@@ -861,6 +922,7 @@ async function refresh() {
     if (!data) return;
     if (mine !== generation || deciding) return; // the view changed, or a decision started, while loading
     if (list) known = list;
+    const drawing = performance.now();
     if (!current) {
       if (name && known) known = { ...known, pipelines: known.pipelines.map((p) => (p.name === name ? data : p)) };
       main.replaceChildren(...(name ? detail(data) : inbox(data)));
@@ -871,6 +933,7 @@ async function refresh() {
     lastGood = Date.now();
     banner.hidden = true;
     document.body.classList.remove("stale");
+    endVisit(drawing);
     if (loadBatch() && (await advance(list)) && !name && mine === generation && !deciding) {
       main.replaceChildren(...inbox(list));
     }
@@ -888,6 +951,7 @@ async function start() {
   addEventListener("hashchange", () => {
     deciding = false;
     drawn = {};
+    startVisit(openPipeline() ? "open" : "back");
     if (!drawKnown()) main.replaceChildren(el("div", { class: "loading" }, el("span", { class: "spinner" }), "Loading…"));
     scrollTo(0, 0);
     refresh();
@@ -898,6 +962,7 @@ async function start() {
     else refresh();
   });
   setInterval(showStale, 5000);
+  if (!document.hidden) startVisit("first", performance.now());
   refresh();
 }
 

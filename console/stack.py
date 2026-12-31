@@ -14,6 +14,8 @@ again in both functions, is the only way in.
 
 from __future__ import annotations
 
+import re
+import subprocess
 from pathlib import Path
 
 import aws_cdk as cdk
@@ -69,6 +71,18 @@ ORIGIN_HEADER = "X-Origin-Verify"
 
 #: How often the open page looks for changes with live_updates on.
 LIVE_POLL_SECONDS = 2
+
+
+def _release() -> str:
+    """The last commit that changed the console, so a slow visit can be traced to it. "" outside git."""
+    try:
+        found = subprocess.run(
+            ["git", "log", "-1", "--format=%h", "--abbrev=12", "--", "."],
+            cwd=HERE, capture_output=True, text=True, timeout=10, check=False,
+        ).stdout.strip()
+    except OSError:
+        return ""
+    return found if re.fullmatch("[0-9a-f]{7,12}", found) else ""
 
 
 def _retention(days: int) -> logs.RetentionDays:
@@ -351,6 +365,7 @@ class PipelineConsoleStack(cdk.Stack):
                         "region": self.region,
                         "pollSeconds": LIVE_POLL_SECONDS if config.live_updates else config.poll_seconds,
                         "live": config.live_updates,
+                        "release": _release(),
                         "staleSeconds": config.stale_seconds,
                         "approvable": list(config.approvable_pipelines),
                         "freshSignInMinutes": config.fresh_sign_in_minutes,
@@ -363,6 +378,7 @@ class PipelineConsoleStack(cdk.Stack):
         )
 
         cdk.CfnOutput(self, "Url", value=url)
+        cdk.CfnOutput(self, "ReadLogGroup", value=function.log_group.log_group_name)
         cdk.CfnOutput(self, "ClientId", value=client.user_pool_client_id)
 
     def _check_origin(self, config: Settings, function: lambda_.Function) -> None:
@@ -461,6 +477,9 @@ class PipelineConsoleStack(cdk.Stack):
             schedule=events.Schedule.rate(cdk.Duration.minutes(5)),
             targets=[events_targets.LambdaFunction(feed)],
         )
+        # every five minutes, with the full read: opening the console then finds it running
+        feed.add_environment("READ_FUNCTION", read.function_name)
+        read.grant_invoke(feed)
         read.add_environment("FEED_TABLE", table.table_name)
         read.add_to_role_policy(
             iam.PolicyStatement(actions=["dynamodb:Scan"], resources=[table.table_arn])

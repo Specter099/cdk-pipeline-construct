@@ -47,11 +47,23 @@ def sweep(client, table, now) -> None:
     store.swept(table, began, {p["name"] for p in pipelines})
 
 
+def keep_warm() -> None:
+    """Keep a copy of the read function running, so that opening the console never waits for one."""
+    if not os.environ.get("READ_FUNCTION"):
+        return
+    import boto3  # provided by the Lambda runtime
+
+    boto3.client("lambda").invoke(
+        FunctionName=os.environ["READ_FUNCTION"], InvocationType="Event", Payload=json.dumps({"warm": True})
+    )
+
+
 def handler(event: dict, context: object, client=None, table=None, queue=None, now=time.time_ns) -> None:
     client = client or _codepipeline()
     table = table or store.table_at(os.environ["FEED_TABLE"])
     if "Records" not in event:
         sweep(client, table, now)
+        keep_warm()
         return
     every, later = names_in(event["Records"])
     if later:  # first: if a read below fails, the retry still comes with its second look

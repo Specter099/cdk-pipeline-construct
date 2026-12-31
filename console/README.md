@@ -124,6 +124,24 @@ Approving goes through a separate function and role, never the read API:
   approved or rejected until the current answer has arrived. With the sign-in on, it is drawn only after
   the sign-in has been renewed, and deleted when the sign-in is over or the API refuses you.
 
+A running pipeline's card says when it **should ask for approval**: its start plus the median time that at
+least three earlier runs took to get there. It is a guess, and disappears once it is overdue. A decision
+shows what it leads to as soon as you tap, marked **not confirmed yet** until AWS has answered.
+
+### Why was it slow?
+
+The page times each visit and sends the numbers with its next request; the read function logs them. They
+hold no pipeline, commit or user. This names the cause of every slow visit, and marks one that first
+appears with a release (the last commit that had changed the console when it was deployed):
+
+```bash
+python3 console/slow_visits.py --days 7
+```
+
+[`bench/`](bench) measures the read API without AWS (`python3 console/bench/run.py --against main`), and a
+test holds its calls and download size to a budget. [`bench/NIGHTLY.md`](bench/NIGHTLY.md) is what a scheduled
+Claude session follows to look for a faster version each night. Nothing runs it until you schedule it.
+
 ### Live updates
 
 With `live_updates = true` the console no longer asks CodePipeline about every pipeline to draw the
@@ -136,6 +154,7 @@ looks at that list every 2 seconds and is told "same" when nothing changed.
 - If the last full read is more than 15 minutes old, or the table cannot be read, the console asks
   CodePipeline itself, as without this setting. So it does until the first full read after you turn it on.
 - **Approving does not use the list**: the approve function still reads CodePipeline before every decision.
+- The feed also keeps a copy of the read function running, so that a visit does not wait for one to start.
 - Cost, estimated at on-demand prices in us-east-1 without the free tier: about $2 a month for 25
   pipelines, 300 runs and one page open 8 hours each working day. A page in a hidden tab does not ask.
 - Undo: `live_updates = false` and deploy. The table holds only copies and is deleted.

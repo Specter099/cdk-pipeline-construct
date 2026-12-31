@@ -296,8 +296,10 @@ def test_off_by_default():
 def test_the_feed_reads_codepipeline_and_writes_only_the_list(live):
     actions = {a for st in _statements(live, "FeedServiceRole") for a in _as_list(st["Action"])}
     assert {a for a in actions if a.startswith("codepipeline:")} and all(
-        re.match("codepipeline:(Get|List)|sqs:|dynamodb:(PutItem|DeleteItem|Scan)$", a) for a in actions)
+        re.match("codepipeline:(Get|List)|sqs:|lambda:InvokeFunction$|dynamodb:(PutItem|DeleteItem|Scan)$", a) for a in actions)
     tables = [st["Resource"] for st in _statements(live, "FeedServiceRole") if "dynamodb:Scan" in _as_list(st["Action"])]
+    (invoked,) = [st["Resource"] for st in _statements(live, "FeedServiceRole") if st["Action"] == "lambda:InvokeFunction"]
+    assert "Read" in json.dumps(invoked) and "Approve" not in json.dumps(invoked)  # it can wake the read function, not decide
     assert "Views" in json.dumps(tables) and "Audit" not in json.dumps(tables)
 
 

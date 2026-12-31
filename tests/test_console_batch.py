@@ -3,6 +3,7 @@ the group card itself (the page's real scripts, run in Node by ``console_page.mj
 
 import copy
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -387,3 +388,37 @@ def test_a_group_works_with_live_updates_too(page):
     shown = page([listed(frame), listed(after(frame, one="InProgress")), listed(after(frame, one="InProgress")),
                   listed(after(frame, one="Succeeded"))], [*START, POLL, POLL, POLL], config=LIVE_PAGE)
     assert [name for name, *_ in sent(shown)] == list(NAMES)
+
+
+# --- timings, predictions and the tap itself ------------------------------------------------------------
+
+
+def test_the_page_sends_one_timing_per_visit_and_nothing_that_names_anyone(page):
+    shown = page([waiting()], [POLL, POLL], config=LIVE_PAGE)
+    (visit,) = shown["visits"]
+    assert re.fullmatch(r"first~~list(~\d+){8}", visit)
+    again = page([waiting()], [{"answer": True}, POLL], hold=True, kept=saved(waiting()), config=LIVE_PAGE)
+    assert again["visits"][0].startswith("again~")
+
+
+def test_a_tap_shows_its_outcome_at_once_as_not_yet_confirmed(page):
+    frame = [bump(7, name="one-pipeline")]
+    steps = [{"press": "Deploy PR #7"}, {"press": "Yes, deploy aaaaaaa"}]
+    tapped = page([frame], steps, slowApproval=True)
+    assert "Deploying PR #7 Sending, not confirmed yet It ships #7." in tapped["page"]
+    assert "Yes, deploy aaaaaaa" not in tapped["buttons"]  # no second tap
+
+
+def test_a_tap_that_is_refused_goes_back_to_the_question(page):
+    frame = [bump(7, name="one-pipeline")]
+    steps = [{"press": "Deploy PR #7"}, {"press": "Yes, deploy aaaaaaa"}]
+    refused = page([frame], steps, replies={"one-pipeline": [{"status": 502, "error": "Could not reach CodePipeline."}]})
+    assert "Could not reach CodePipeline." in refused["page"] and "Sending" not in refused["page"]
+    assert "Yes, deploy aaaaaaa" in refused["buttons"]
+
+
+def test_an_approval_that_is_on_its_way_is_announced_until_it_is_overdue(page):
+    frame = [bump(7, name="one-pipeline", answered=True)]
+    for at, said in (("2999-01-01T00:00:00+00:00", True), ("2020-01-01T00:00:00+00:00", False)):
+        frame[0]["expected"] = {"at": at, "stage": "Deploy", "commit": frame[0]["history"][0]["commit"], "samples": 5}
+        assert ("PR #7 should ask for approval in" in page([frame])["page"]) is said

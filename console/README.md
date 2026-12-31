@@ -124,6 +124,22 @@ Approving goes through a separate function and role, never the read API:
   approved or rejected until the current answer has arrived. With the sign-in on, it is drawn only after
   the sign-in has been renewed, and deleted when the sign-in is over or the API refuses you.
 
+### Live updates
+
+With `live_updates = true` the console no longer asks CodePipeline about every pipeline to draw the
+list. CodePipeline announces each change on EventBridge; a queue gathers a second's worth, and the feed
+function (`feed.py`) reads the pipelines named there and keeps a ready-made list in a table. An open page
+looks at that list every 2 seconds and is told "same" when nothing changed.
+
+- An event only means "read this pipeline again", so a late, repeated or out-of-order one does no harm.
+  Each pipeline is read a second time ten seconds later, and all of them every five minutes.
+- If the last full read is more than 15 minutes old, or the table cannot be read, the console asks
+  CodePipeline itself, as without this setting. So it does until the first full read after you turn it on.
+- **Approving does not use the list**: the approve function still reads CodePipeline before every decision.
+- Cost, estimated at on-demand prices in us-east-1 without the free tier: about $2 a month for 25
+  pipelines, 300 runs and one page open 8 hours each working day. A page in a hidden tab does not ask.
+- Undo: `live_updates = false` and deploy. The table holds only copies and is deleted.
+
 ## Staying signed in
 
 This section and the point above do not apply with `sign_in = false`.
@@ -241,7 +257,7 @@ aws cognito-idp admin-add-user-to-group --user-pool-id <pool id> --username <ema
 
 ```
 web/      static page (plain HTML, CSS, JavaScript; no build step)
-lambda/   read API (handler.py, model.py) and the approve function (approve.py)
+lambda/   read API (handler.py, model.py), the approve function (approve.py), live updates (feed.py, store.py)
 claude_mcp/  MCP server for Claude, a separate CDK app
 client_certs.py  the certificate check in front of the page
 stack.py  S3 + CloudFront + HTTP API + Lambdas, signing in through an existing Cognito user pool

@@ -32,6 +32,7 @@ class Settings:
     cache_seconds: int = 10
     poll_seconds: int = 15
     stale_seconds: int = 30
+    live_updates: bool = False
     approvable_pipelines: tuple[str, ...] = ()
     fresh_sign_in_minutes: int = 10
     notification_emails: tuple[str, ...] = ()

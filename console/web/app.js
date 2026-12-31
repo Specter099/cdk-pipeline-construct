@@ -9,6 +9,7 @@ let config;
 let lastGood = 0;
 let timer;
 let generation = 0;
+let drawn = {}; // the view on screen: which page, of which version, since when
 let deciding = false; // an open decision panel pauses refreshing, so it is not redrawn away
 
 function el(tag, attributes = {}, ...children) {
@@ -481,7 +482,11 @@ async function send(pipeline, w, decision, { comment = "", confirm = "", latest 
       }),
     });
     const data = await response.json().catch(() => ({}));
-    if (response.ok) return { ok: true, ...data };
+    if (response.ok) {
+      decided.set(pipeline.name, Date.now());
+      drawn = {};
+      return { ok: true, ...data };
+    }
     const old = data.code === "sign-in-again" || response.status === 401;
     const code = !old ? data.code : config.signIn === false ? "refused" : "sign-in-again";
     return { ok: false, code, error: data.error || `Request failed (${response.status})` };
@@ -569,7 +574,7 @@ function groupCard(key, items) {
   });
 
   const choices = el("div", { class: "choices" }, go,
-    el("button", { class: "ghost", onclick: () => { apart.add(key); refresh(); } }, "Show separate cards"));
+    el("button", { class: "ghost", onclick: () => { apart.add(key); drawn = {}; refresh(); } }, "Show separate cards"));
   const setup = el("div", {}, el("label", { for: "goes-first" }, "Goes first"), first, choices);
   go.addEventListener("click", () => {
     const list = chosen();
@@ -586,6 +591,7 @@ function groupCard(key, items) {
         el("button", { class: "approve", onclick: async () => {
           close();
           saveBatch(newBatch(plainTitle(lead.w.commit), lead, list.filter((i) => i !== lead)));
+          drawn = {};
           await refresh();
         } }, `Yes, deploy ${list.length}`))));
   });
@@ -619,7 +625,7 @@ function batchCard(batch, data) {
     if (item.sent) return item.sent;
     return over ? "not approved" : "waiting its turn";
   };
-  const end = () => { clearBatch(); refresh(); };
+  const end = () => { clearBatch(); drawn = {}; refresh(); };
   return el("section", { class: "card approval group" },
     el("div", { class: "eyebrow" }, `${batch.items.length} pipelines`),
     el("h3", { class: "ask" }, batch.title),
@@ -766,6 +772,7 @@ function showStale() {
 // What the page read last, from this visit or (once signed in) from the one before. It is drawn at once
 // and replaced when the current answer arrives. Until then nothing on it can be approved or rejected.
 let known = null;
+let listed = null; // the last list exactly as the server sent it; `known` may hold newer pipelines
 
 const openPipeline = () =>
   location.hash.startsWith("#pipeline/") ? decodeURIComponent(location.hash.slice("#pipeline/".length)) : null;
@@ -780,69 +787,99 @@ function drawKnown() {
     for (const node of nodes) if (/\bapproval\b/.test(node.className)) node.inert = true;
     main.replaceChildren(...nodes);
   } catch { // saved by another version of this page
-    known = null;
+    known = listed = null;
     forgetView();
     return false;
   }
+  drawn = {};
   document.getElementById("asof").textContent = `from ${when(known.asOf)}, updating…`;
   return true;
 }
 
-function remember(name, data) {
-  if (!name) {
-    known = data;
-    saveView(data);
-  } else if (known) { // so that going back does not show this pipeline as it was before
-    known = { ...known, pipelines: known.pipelines.map((p) => (p.name === name ? data : p)) };
-  }
+// After a decision the ready-made list lags CodePipeline by a moment: have the server read that
+// pipeline itself meanwhile.
+const decided = new Map();
+function overviewUrl() {
+  if (!config.live) return "/api/overview";
+  const fresh = [...decided].filter(([, at]) => Date.now() - at < 15000).map(([name]) => name);
+  const query = new URLSearchParams();
+  if (listed && listed.version) query.set("seen", listed.version);
+  if (fresh.length) query.set("fresh", fresh.join(","));
+  return query.size ? `/api/overview?${query}` : "/api/overview";
 }
 
+// The answer to one read, or null when the page is on its way to the sign-in page.
 async function read(path, headers) {
   const response = await fetch(path, { headers, cache: "no-store" });
-  return { response, data: response.status === 401 && config.signIn !== false ? null : await response.json() };
+  if (response.status === 401 && config.signIn !== false) {
+    forgetSignIn();
+    await signIn(config); // the pool's session usually makes this silent
+    return null;
+  }
+  const data = await response.json();
+  if (response.status === 403) { // no longer allowed in: nothing read before stays on this device
+    known = listed = null;
+    forgetView();
+    main.replaceChildren();
+  }
+  if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+  return data;
+}
+
+const listedEntry = (name) => JSON.stringify(((listed && listed.pipelines) || []).find((p) => p.name === name) || null);
+
+// The current list. With live updates the server says "same" when the page already has it.
+async function readList(headers) {
+  const data = await read(overviewUrl(), headers);
+  if (data && data.same) return { ...listed, asOf: data.asOf };
+  if (data) saveView(data);
+  return data;
 }
 
 async function refresh() {
   clearTimeout(timer);
   if (deciding) return;
   const mine = ++generation;
+  let pause = config.pollSeconds;
   try {
     const headers = await credentials();
     if (!headers) return;
-    if (!lastGood && !known && (known = savedView())) drawKnown();
+    if (!lastGood && !known && (known = listed = savedView())) drawKnown();
     const name = openPipeline();
-    const { response, data } = await read(name ? `/api/pipelines/${encodeURIComponent(name)}` : "/api/overview", headers);
-    if (response.status === 401 && config.signIn !== false) {
-      forgetSignIn();
-      await signIn(config); // the pool's session usually makes this silent
-      return;
+    let list = null;
+    // a pipeline's page is read again only when the list says that something changed there
+    if (!name || config.live || loadBatch()) {
+      list = await readList(headers);
+      if (!list) return;
+      listed = list;
+      // no version: the server is asking CodePipeline itself, so do not make it do that every moment
+      if (config.live && !list.version) pause = Math.max(pause, 15);
     }
-    if (response.status === 403) { // no longer allowed in: nothing read before stays on this device
-      known = null;
-      forgetView();
-      main.replaceChildren();
-    }
-    if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+    const entry = name ? listedEntry(name) : list.version;
+    const current = config.live && list.version && drawn.name === name && drawn.entry === entry && Date.now() - drawn.at < 60000;
+    const data = name && !current ? await read(`/api/pipelines/${encodeURIComponent(name)}`, headers) : list;
+    if (!data) return;
     if (mine !== generation || deciding) return; // the view changed, or a decision started, while loading
-    remember(name, data);
-    main.replaceChildren(...(name ? detail(data) : inbox(data)));
+    if (list) known = list;
+    if (!current) {
+      if (name && known) known = { ...known, pipelines: known.pipelines.map((p) => (p.name === name ? data : p)) };
+      main.replaceChildren(...(name ? detail(data) : inbox(data)));
+      drawn = { name, entry, at: Date.now() };
+    }
     document.title = name ? `${name} · Pipelines` : "Pipelines";
     document.getElementById("asof").textContent = `updated ${clock(data.asOf)}`;
     lastGood = Date.now();
     banner.hidden = true;
     document.body.classList.remove("stale");
-    if (loadBatch()) {
-      const all = name ? await read("/api/overview", headers) : { response, data };
-      if (all.response.ok && (await advance(all.data)) && !name && mine === generation && !deciding) {
-        main.replaceChildren(...inbox(all.data));
-      }
+    if (loadBatch() && (await advance(list)) && !name && mine === generation && !deciding) {
+      main.replaceChildren(...inbox(list));
     }
   } catch (error) {
     banner.hidden = false;
     banner.textContent = error.message;
     showStale();
   }
-  if (!document.hidden) timer = setTimeout(refresh, config.pollSeconds * 1000);
+  if (!document.hidden) timer = setTimeout(refresh, pause * 1000);
 }
 
 async function start() {
@@ -850,6 +887,7 @@ async function start() {
   if (config.signIn === false) forgetSignIn({ keepView: true }); // left over from when this console had one
   addEventListener("hashchange", () => {
     deciding = false;
+    drawn = {};
     if (!drawKnown()) main.replaceChildren(el("div", { class: "loading" }, el("span", { class: "spinner" }), "Loading…"));
     scrollTo(0, 0);
     refresh();

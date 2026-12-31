@@ -141,8 +141,8 @@ def page(tmp_path):
         shutil.copy(script, tmp_path)
     (tmp_path / "package.json").write_text('{"type": "module"}')
 
-    def run(frames, script=(), replies=None, approvable=("*",), sign_in=True, **more):
-        given = {**more, "frames": frames, "signIn": sign_in, "script": list(script), "replies": replies or {}, "config": {"approvable": list(approvable)}}
+    def run(frames, script=(), replies=None, approvable=("*",), sign_in=True, config=(), **more):
+        given = {**more, "frames": frames, "signIn": sign_in, "script": list(script), "replies": replies or {}, "config": {"approvable": list(approvable), **dict(config)}}
         done = subprocess.run(["node", str(HERE / "console_page.mjs"), str(tmp_path)],
                               input=json.dumps(given, default=str), capture_output=True, text=True, timeout=60, check=False)
         assert done.returncode == 0, done.stderr
@@ -345,4 +345,45 @@ def test_a_group_goes_on_from_the_overviews_run_statuses(page):
     frame = waiting()
     shown = page([listed(frame), listed(after(frame, one="InProgress")), listed(after(frame, one="Succeeded"))],
                  [*START, POLL, POLL])
+    assert [name for name, *_ in sent(shown)] == list(NAMES)
+
+
+# --- live updates -------------------------------------------------------------------------------------
+
+LIVE_PAGE = {"live": True, "pollSeconds": 2}
+
+
+def test_with_live_updates_the_page_asks_only_for_what_it_does_not_have(page):
+    frame = waiting()
+    shown = page([listed(frame), listed(frame), listed(after(frame, one="Succeeded"))], [POLL, POLL], config=LIVE_PAGE)
+    assert shown["reads"] == ["/api/overview", "/api/overview?seen=v0", "/api/overview?seen=v1"]
+    assert "2 waiting for you" in shown["page"] and shown["pause"] == 2
+
+
+def test_an_open_pipeline_is_read_again_only_when_it_changed(page):
+    frame = waiting()
+    changed = listed(after(frame, one="Succeeded"))
+    steps = [{"go": "#pipeline/one-pipeline"}]
+    own = "/api/pipelines/one-pipeline"
+    still = page([listed(frame)], [*steps, POLL, POLL], config=LIVE_PAGE)
+    assert still["reads"].count(own) == 1
+    moved = page([listed(frame), changed, changed], [*steps, POLL, POLL], config=LIVE_PAGE)
+    assert moved["reads"].count(own) == 2
+
+
+def test_after_a_decision_the_page_has_that_pipeline_read_itself(page):
+    frame = [bump(7, name="one-pipeline")]
+    shown = page([listed(frame)], [{"press": "Deploy PR #7"}, {"press": "Yes, deploy aaaaaaa"}, POLL], config=LIVE_PAGE)
+    assert len(shown["posts"]) == 1
+    assert shown["reads"][-1] == "/api/overview?seen=v0&fresh=one-pipeline"
+
+
+def test_when_the_server_has_no_ready_made_list_the_page_asks_less_often(page):
+    assert page([waiting()], config=LIVE_PAGE, noVersion=True)["pause"] == 15
+
+
+def test_a_group_works_with_live_updates_too(page):
+    frame = waiting()
+    shown = page([listed(frame), listed(after(frame, one="InProgress")), listed(after(frame, one="InProgress")),
+                  listed(after(frame, one="Succeeded"))], [*START, POLL, POLL, POLL], config=LIVE_PAGE)
     assert [name for name, *_ in sent(shown)] == list(NAMES)

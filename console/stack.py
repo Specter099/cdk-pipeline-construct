@@ -29,6 +29,7 @@ from aws_cdk import aws_events as events
 from aws_cdk import aws_events_targets as events_targets
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
+from aws_cdk import aws_lambda_event_sources as sources
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_route53 as route53
 from aws_cdk import aws_route53_targets as targets
@@ -37,6 +38,7 @@ from aws_cdk import aws_s3_deployment as s3deploy
 from aws_cdk import aws_secretsmanager as secretsmanager
 from aws_cdk import aws_sns as sns
 from aws_cdk import aws_sns_subscriptions as subscriptions
+from aws_cdk import aws_sqs as sqs
 from constructs import Construct
 
 from console.client_certs import ClientCertificates
@@ -63,6 +65,10 @@ CHECK_ACTIONS = [
 
 #: What CloudFront adds to API requests; lambda/pipeline_console_api/origin.py checks it.
 ORIGIN_HEADER = "X-Origin-Verify"
+
+
+#: How often the open page looks for changes with live_updates on.
+LIVE_POLL_SECONDS = 2
 
 
 def _retention(days: int) -> logs.RetentionDays:
@@ -323,6 +329,8 @@ class PipelineConsoleStack(cdk.Stack):
         function.add_environment("APPROVERS_GROUP", approvers_group)
         function.add_environment("CACHE_SECONDS", str(config.cache_seconds))
         self._devices_instead_of_sign_in(config, function)
+        if config.live_updates:
+            self._live_updates(config, function)
 
         if config.approvable_pipelines:
             self._approving(config, api, authorizer, client, url)
@@ -341,7 +349,8 @@ class PipelineConsoleStack(cdk.Stack):
                         "clientId": client.user_pool_client_id,
                         "authDomain": auth_domain,
                         "region": self.region,
-                        "pollSeconds": config.poll_seconds,
+                        "pollSeconds": LIVE_POLL_SECONDS if config.live_updates else config.poll_seconds,
+                        "live": config.live_updates,
                         "staleSeconds": config.stale_seconds,
                         "approvable": list(config.approvable_pipelines),
                         "freshSignInMinutes": config.fresh_sign_in_minutes,
@@ -374,6 +383,88 @@ class PipelineConsoleStack(cdk.Stack):
             return
         function.add_environment("SIGN_IN", "off")
         function.add_environment("APPROVED_DEVICES", ",".join(sorted(set(config.approved_certificates))))
+
+    # --- live updates ---------------------------------------------------------
+    def _live_updates(self, config: Settings, read: lambda_.Function) -> None:
+        """A ready-made list of pipelines, kept current by CodePipeline's own events (feed.py)."""
+        table = dynamodb.Table(
+            self,
+            "Views",
+            partition_key=dynamodb.Attribute(name="name", type=dynamodb.AttributeType.STRING),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            encryption=dynamodb.TableEncryption.AWS_MANAGED,
+            removal_policy=cdk.RemovalPolicy.DESTROY,  # a copy: the next full read makes it again
+        )
+        changes = sqs.Queue(
+            self,
+            "Changes",
+            encryption=sqs.QueueEncryption.SQS_MANAGED,
+            enforce_ssl=True,
+            visibility_timeout=cdk.Duration.seconds(360),
+            # a change this old has been covered by a full read
+            retention_period=cdk.Duration.minutes(10),
+        )
+        feed = lambda_.Function(
+            self,
+            "Feed",
+            runtime=lambda_.Runtime.PYTHON_3_13,
+            architecture=lambda_.Architecture.ARM_64,
+            handler="pipeline_console_api.feed.handler",
+            code=lambda_.Code.from_asset(str(HERE / "lambda"), exclude=["**/__pycache__"]),
+            memory_size=512,
+            timeout=cdk.Duration.seconds(60),
+            log_group=logs.LogGroup(
+                self,
+                "FeedLogs",
+                retention=_retention(config.log_retention_days),
+                removal_policy=cdk.RemovalPolicy.DESTROY,
+            ),
+            environment={"FEED_TABLE": table.table_name, "FEED_QUEUE": changes.queue_url},
+        )
+        feed.add_event_source(
+            sources.SqsEventSource(
+                changes,
+                batch_size=100,
+                max_batching_window=cdk.Duration.seconds(1),
+                max_concurrency=2,
+            )
+        )
+        pipelines = self.format_arn(service="codepipeline", resource="*")
+        for statement in (
+            iam.PolicyStatement(actions=["codepipeline:ListPipelines"], resources=["*"]),
+            iam.PolicyStatement(actions=READ_ACTIONS, resources=[pipelines]),
+            iam.PolicyStatement(
+                actions=["dynamodb:DeleteItem", "dynamodb:PutItem", "dynamodb:Scan"],
+                resources=[table.table_arn],
+            ),
+            iam.PolicyStatement(actions=["sqs:SendMessage"], resources=[changes.queue_arn]),
+        ):
+            feed.add_to_role_policy(statement)
+        events.Rule(
+            self,
+            "PipelineChanged",
+            description="A pipeline changed: the console reads it again",
+            event_pattern=events.EventPattern(
+                source=["aws.codepipeline"],
+                detail_type=[
+                    "CodePipeline Pipeline Execution State Change",
+                    "CodePipeline Stage Execution State Change",
+                    "CodePipeline Action Execution State Change",
+                ],
+            ),
+            targets=[events_targets.SqsQueue(changes)],
+        )
+        events.Rule(
+            self,
+            "FullRead",
+            description="The console reads every pipeline, in case an event was missed",
+            schedule=events.Schedule.rate(cdk.Duration.minutes(5)),
+            targets=[events_targets.LambdaFunction(feed)],
+        )
+        read.add_environment("FEED_TABLE", table.table_name)
+        read.add_to_role_policy(
+            iam.PolicyStatement(actions=["dynamodb:Scan"], resources=[table.table_arn])
+        )
 
     # --- approving ------------------------------------------------------------
     def _approving(self, config: Settings, api, authorizer, client, url: str) -> None:

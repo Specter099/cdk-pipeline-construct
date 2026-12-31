@@ -61,3 +61,7 @@ log_retention_days = 30             # 1, 3, 5, 7, 14, 30, 60, 90, 180 or 365
 cache_seconds = 10                  # the API reuses an answer this long
 poll_seconds = 15                   # how often the open page refreshes
 stale_seconds = 30                  # when the page says it is out of date
+# true: AWS tells the console about every change, and the open page shows it within seconds instead of
+# asking about every pipeline each time. Adds a small table, a queue and a function. poll_seconds then
+# no longer applies: the page looks every 2 seconds. See "Live updates" in README.md for the cost.
+live_updates = false

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
 import json
 import logging
 import os
@@ -18,7 +19,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime
 
-from . import model
+from . import model, store
 from .devices import device
 from .origin import through_cloudfront_only
 
@@ -28,6 +29,10 @@ _NAME = re.compile(r"^[A-Za-z0-9.@_-]{1,100}$")
 _IDENTITY = re.compile(r"[^\w+=,.@-]", re.ASCII)
 _cache: dict[str, tuple[float, int, dict]] = {}
 _client = None
+_table = None
+
+#: Without a full read for this long, the ready-made list may have missed something: ask CodePipeline.
+LIST_TOO_OLD_SECONDS = 15 * 60
 
 #: CodePipeline calls under way at once. AWS publishes no limit for them; the client slows down when
 #: it is throttled.
@@ -149,6 +154,42 @@ def _summary(view: dict) -> dict:
     return {**{key: value for key, value in view.items() if key != "history"}, "runs": runs}
 
 
+def read_summary(client, name: str) -> dict:
+    return _summary(pipeline_view(client, name))
+
+
+def ready_made(client, table, query: dict) -> dict | None:
+    """The overview from the list feed.py keeps, or None when that list cannot be relied on.
+
+    ``fresh`` names pipelines to read from CodePipeline all the same: the page has just decided
+    something there. ``seen`` is the version the page has: if it is still current, only that is said.
+    """
+    pipelines, swept = store.load(table)
+    if time.time() - swept / 1e9 > LIST_TOO_OLD_SECONDS:
+        log.warning("the ready-made list is too old: reading CodePipeline instead")
+        return None
+    fresh = [n for n in query.get("fresh", "").split(",")[:10] if any(p["name"] == n for p in pipelines)]
+    if fresh:
+        now = {n: read_summary(client, n) for n in fresh}
+        pipelines = [now.get(p["name"], p) for p in pipelines]
+    version = hashlib.sha256(json.dumps(pipelines, sort_keys=True).encode()).hexdigest()[:16]
+    if query.get("seen") == version:
+        return {"same": True, "version": version}
+    return {"pipelines": pipelines, "version": version}
+
+
+def _from_the_list(client, event: dict) -> dict | None:
+    global _table
+    if not os.environ.get("FEED_TABLE"):
+        return None
+    try:
+        _table = _table or store.table_at(os.environ["FEED_TABLE"])
+        return ready_made(client, _table, event.get("queryStringParameters") or {})
+    except Exception:  # the list only saves time: without it the page still works
+        log.exception("could not read the ready-made list")
+        return None
+
+
 def overview(client) -> dict:
     def read(name: str) -> dict:
         try:
@@ -205,6 +246,8 @@ def handler(event: dict, context: object, client=None) -> dict:
     if who is None:
         return response(403, {"error": why_not})
     path = event.get("rawPath", "")
+    if path == "/api/overview" and (body := _from_the_list(client or _codepipeline(), event)):
+        return compressed(event, response(200, {**body, "asOf": datetime.now(UTC).isoformat()}))
     cached = _cache.get(path)
     if cached and time.monotonic() - cached[0] < int(os.environ["CACHE_SECONDS"]):
         return compressed(event, response(cached[1], cached[2]))

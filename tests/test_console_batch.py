@@ -317,7 +317,7 @@ def test_the_last_view_is_drawn_at_once_and_cannot_be_approved_until_the_answer_
 def test_nothing_saved_is_shown_before_the_sign_in_is_known_to_be_valid(page):
     # the page left for the sign-in page: no token, so nothing is drawn
     kept = {**saved(waiting()), "refreshToken": "r"}
-    shown = page([waiting()], hold=True, kept=kept, tokenStatus=400, noCode=True)
+    shown = page([waiting()], [{"leave": True}], hold=True, kept=kept, tokenStatus=400, noCode=True)
     assert shown["left"] and "waiting for you" not in shown["page"]
     assert "savedView" not in shown["kept"] and "refreshToken" not in shown["kept"]
 

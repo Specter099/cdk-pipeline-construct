@@ -117,6 +117,8 @@ for (const step of input.script || []) {
   }
   if (step.answer) held = false;
   if (step.answer) await new Promise((resolve) => setTimeoutReal(resolve, 20));
+  // hashing for the sign-in link runs on another thread, so it can outlast idle()
+  for (let i = 0; step.leave && !left && i < 2000; i += 1) await new Promise((resolve) => setTimeoutReal(resolve, 1));
   if (step.hold) held = true;
   if (step.go !== undefined) {
     location.hash = step.go;

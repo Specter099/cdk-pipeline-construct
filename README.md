@@ -363,7 +363,8 @@ python3 scripts/fit_memory.py --days 14          # add --aws "cloud-aws run -- a
 
 It lists each check with the size it runs on, its highest peak, its cores, and the smallest size
 that holds the peak with 40% to spare and still has a full core (2 GB). A check that uses several
-cores is left alone: smaller would only be slower for the same money. Change one gate's
+cores is left alone: smaller would only be slower for the same money. A size is called too small
+only when the peak passes 85% of it. Change one gate's
 `memory_gb`, watch a few builds, then change the rest. Off by default.
 
 ### No `make` on Lambda compute

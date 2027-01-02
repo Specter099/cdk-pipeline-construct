@@ -93,7 +93,9 @@ def test_hints():
     assert size_hint(700, 1.0, 4) == "try 2 GB: about one core and 700 MB used of 4 GB"
     assert "smaller would be slower" in size_hint(700, 3.5, 8)
     assert size_hint(700, 1.0, 2) == ""
-    assert size_hint(3000, 1.0, 4) == "peak is close to 4 GB: 8 GB is safer"
+    assert size_hint(3000, 1.0, 4) == "", "works, with less room than a new size would get: left alone"
+    assert size_hint(3600, 1.0, 4) == "peak is 3600 MB of 4 GB: 8 GB is safer"
+    assert size_hint(9500, 5.0, 10) == "peak is 9500 MB of 10 GB: nothing larger on Lambda"
     assert size_hint(300, 0.4, 1) == "", "a step put below a full core on purpose is left alone"
     assert "2 GB is safer" in size_hint(900, 0.4, 1)
     assert size_hint(700, 1.0, None) == "", "EC2 has no Lambda size"
@@ -160,8 +162,13 @@ def test_a_build_that_uses_its_cores_stays():
 
 
 def test_a_build_near_its_limit_is_flagged_not_shrunk():
-    row = fit_memory.summarize("demo-pr-synth", [_build(1700, total=1950)])
+    row = fit_memory.summarize("demo-pr-synth", [_build(1800, total=1950)])
     assert (row["now_gb"], row["fit_gb"]) == (2, 4) and "safer" in row["note"]
+
+
+def test_a_build_that_works_with_modest_room_is_left_alone():
+    row = fit_memory.summarize("demo-pr-tests", [_build(1400, total=1950)])
+    assert (row["now_gb"], row["fit_gb"], row["note"], row["usd_saved_per_100_builds"]) == (2, 2, "", 0)
 
 
 @pytest.mark.parametrize(("total", "size"), [(950, 1), (1950, 2), (3884, 4), (7900, 8), (10100, 10)])

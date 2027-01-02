@@ -35,6 +35,9 @@ LAMBDA_SIZES_GB = (1, 2, 4, 8, 10)
 FULL_CORE_GB = 2
 #: A suggested size leaves this much room above the measured peak.
 HEADROOM = 0.6
+#: A step is told to grow only when its peak passes this share of its size. Between the two a
+#: size is left alone: it works, and the numbers give no reason to change it.
+TIGHT = 0.85
 #: Above this many cores in use on average, a step profits from the vCPUs of a larger size.
 ONE_CORE = 1.3
 
@@ -98,12 +101,13 @@ def size_hint(peak_mb: int, cores: float, memory_gb: int | None) -> str:
     an EC2 step, or a size that already fits."""
     if memory_gb is None:
         return ""
+    if peak_mb > memory_gb * 1024 * TIGHT:
+        larger = next((x for x in LAMBDA_SIZES_GB if x > memory_gb), None)
+        return f"peak is {peak_mb} MB of {memory_gb} GB: " + (
+            f"{larger} GB is safer" if larger else "nothing larger on Lambda"
+        )
     fit = fitted_size(peak_mb)
-    if memory_gb < FULL_CORE_GB and peak_mb <= memory_gb * 1024 * HEADROOM:
-        return ""  # deliberately below a full core, and it fits
-    if fit > memory_gb:
-        return f"peak is close to {memory_gb} GB: {fit} GB is safer"
-    if fit == memory_gb:
+    if fit >= memory_gb:
         return ""
     if cores > ONE_CORE:
         return f"memory fits {fit} GB, but it uses {cores:.1f} cores: smaller would be slower"

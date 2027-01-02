@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from specter_pipeline.usage import (
     LAMBDA_SIZES_GB,
     ONE_CORE,
+    TIGHT,
     USAGE_MARK,
     fitted_size,
     parse_usage,
@@ -53,15 +54,14 @@ def summarize(project: str, builds: list[dict[str, int]]) -> dict:
     peak = max(b["peak_mb"] for b in builds)
     cores = statistics.median(b["cpu_s"] / b["wall_s"] if b["wall_s"] else 0.0 for b in builds)
     seconds = statistics.mean(b["wall_s"] for b in builds)
-    fit = fitted_size(peak)
-    if fit < now and cores > ONE_CORE:
+    fit, note = min(fitted_size(peak), now), ""
+    if peak > now * 1024 * TIGHT:
+        fit = next((x for x in LAMBDA_SIZES_GB if x > now), now)
+        note = f"peak is {peak} MB of {now} GB: {fit} GB is safer" if fit > now else "at Lambda's largest size"
+    elif fit < now and cores > ONE_CORE:
         fit, note = now, f"uses {cores:.1f} cores: smaller would be slower"
     elif fit < now:
         note = f"try {fit} GB"
-    elif fit > now:
-        note = f"peak is close to {now} GB: {fit} GB is safer"
-    else:
-        note = ""
     saved = max(0, now - fit) * seconds * USD_PER_GB_SECOND * 100
     return {"project": project, "builds": len(builds), "now_gb": now, "peak_mb": peak,
             "cores": round(cores, 2), "seconds": round(seconds), "fit_gb": fit,

@@ -20,6 +20,7 @@ Standard library and the AWS CLI only. It needs logs:DescribeLogGroups and logs:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import shlex
 import statistics
@@ -28,24 +29,25 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from specter_pipeline.usage import (
-    LAMBDA_SIZES_GB,
-    ONE_CORE,
-    TIGHT,
-    USAGE_MARK,
-    fitted_size,
-    parse_usage,
+# Loaded by path: importing the specter_pipeline package would need aws-cdk-lib, and this script
+# must run with nothing installed.
+_spec = importlib.util.spec_from_file_location(
+    "specter_usage", Path(__file__).resolve().parent.parent / "specter_pipeline" / "usage.py"
 )
+_usage = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_usage)
+LAMBDA_SIZES_GB, ONE_CORE, TIGHT = _usage.LAMBDA_SIZES_GB, _usage.ONE_CORE, _usage.TIGHT
+USAGE_MARK, fitted_size, parse_usage = _usage.USAGE_MARK, _usage.fitted_size, _usage.parse_usage
 
 #: ARM Lambda compute in us-east-1, per GB-second (x86 is twice this).
 USD_PER_GB_SECOND = 0.00001
 
 
 def size_of(total_mb: int) -> int:
-    """The Lambda size a build ran on, from the memory it saw (a little under the nominal size)."""
-    return next((s for s in LAMBDA_SIZES_GB if total_mb <= s * 1024), LAMBDA_SIZES_GB[-1])
+    """The Lambda size a build ran on, from the memory it saw. A build sees a little more than
+    its nominal size (measured January 2027: 2,231 MB on 2 GB, 4,404 MB on 4 GB), so this is the
+    largest size that is not more than what it saw."""
+    return max((s for s in LAMBDA_SIZES_GB if s * 1024 <= total_mb), default=LAMBDA_SIZES_GB[0])
 
 
 def summarize(project: str, builds: list[dict[str, int]]) -> dict:

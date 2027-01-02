@@ -9,6 +9,9 @@ With ``usage_report=True`` a build measures itself and ends its log with one lin
 
     SPECTER_USAGE peak_mb=612 total_mb=3884 cpu_s=41 wall_s=63 cpus=2
 
+Measured on real Lambda compute (weekend-planner, January 2027): a 2 GB build sees 2,231 MB and
+two CPUs, a 4 GB build 4,404 MB and three, and a build that does nothing peaks near 230 MB.
+
 ``peak_mb`` is the most memory in use at once (``MemTotal - MemAvailable``, sampled every two
 seconds, so file cache that the kernel would give back does not count), ``total_mb`` what the
 build had, ``cpu_s`` the CPU seconds spent and ``wall_s`` the seconds it took. ``cpu_s / wall_s``

@@ -277,6 +277,7 @@ class StandardPipeline(Construct):
         name: str | None = None,
         shared_dead_letters: bool = True,
         use_change_sets: bool = True,
+        usage_report: bool = False,
     ) -> None:
         super().__init__(scope, construct_id)
         if not isinstance(use_change_sets, bool):
@@ -1151,6 +1152,7 @@ class StandardPipeline(Construct):
                 assembly_memory_gb=assembly.memory_gb if assembly else synth_memory_gb,
                 assembly_ec2=assembly.ec2 if assembly else None,
                 assembly_go=assembly.go if assembly else False,
+                usage_report=usage_report,
             )
 
         # --- results on GitHub: every stage, the whole deploy, each PR check --

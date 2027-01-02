@@ -231,6 +231,8 @@ activation. Then group Cost Explorer by tag `specter:pipeline`, or filter one pi
 | Lambda instead of EC2 | on | Billed per second, not per started minute. Use `ec2=` only for Docker or steps over 15 minutes |
 | Shared dead-letter alarm | on | Saves $0.10 a month per pipeline. The account needs the shared queue first (see "Results on GitHub") |
 | Cost alert | off: `monthly_budget_usd=5` | Emails the pipeline's topic when its cost climbs |
+| Rehearse before pushing | by choice: `python -m specter_pipeline.rehearse` | A push that fails its checks is paid for in full. The same commands run free on the machine at hand (below) |
+| Memory fitted to what a check uses | off: `usage_report=True`, then `scripts/fit_memory.py` | Lambda compute is priced by memory: 4 GB costs twice what 2 GB does (below) |
 
 A repo's pipeline also runs on every merge, so batch dependency updates (Dependabot `interval:
 monthly` with `groups`). Dependabot security updates ignore the interval and still open at once.
@@ -296,6 +298,73 @@ does the install. The presets and the Terraform plan check use it; use it for `s
 ```python
 synth_install=pip_install("-r requirements-pipeline.txt")
 ```
+
+### Rehearse the checks before pushing (`specter_pipeline.rehearse`)
+
+Every push to a pull request starts one build per gate, and a push that fails is paid for in full.
+A session that already has a machine (a Claude session's container, a laptop) can run the same
+commands there first and push once:
+
+```bash
+python -m specter_pipeline.rehearse pipeline.gates:GATES --assembly pipeline.gates:ASSEMBLY
+```
+
+The arguments are `module:ATTRIBUTE` of the repo's list of gates and, for gates that read
+`cdk.out`, of its `Assembly`. Each gate that runs on pull requests gets what its PR check gets: the
+runtime set-up (the pinned Node, Terraform and Go, a fresh venv), the assembly commands if it reads
+the assembly, then its `install` and `commands`, stopping at the first failing command. The exit
+code is 1 if any check failed.
+
+```text
+check             result  time   cores  peak     size   hint
+lint              passed  3 s    0.9    67 MB    2 GB
+tests             passed  152 s  2.6    4968 MB  10 GB
+dependency-audit  passed  48 s   0.8    584 MB   2 GB
+```
+
+* The source is a fresh clone of `HEAD`, what a push would send. `--working-tree` adds
+  uncommitted changes (never ignored files).
+* Each gate gets a private, empty `/tmp` and `HOME=/tmp`, as on Lambda compute. That needs Linux
+  with user namespaces (`unshare`); elsewhere `--no-isolate` runs in the real `/tmp` and overwrites
+  `/tmp/venv`, `/tmp/nodejs` and the other paths the checks use.
+* AWS credentials are taken out of the environment. A gate with AWS permissions is listed as
+  skipped, with the reason.
+* `--only` and `--skip` choose checks, `--json FILE` writes the results, `--logs DIR` keeps each
+  check's output.
+
+The machine is not Lambda: another CPU, operating system and Python, and an EC2 gate runs without
+pyenv. A pass is strong evidence, not proof, and the PR checks still run. Nothing about the
+pipeline changes.
+
+The table also shows what each check used. `hint` speaks up when a check stays near one core and
+far below its memory, which is what the next section is about.
+
+### Fit a check's memory to what it uses (`usage_report`, `scripts/fit_memory.py`)
+
+Lambda compute is billed per second at a price that grows with memory, and it gets CPU in
+proportion: one full vCPU at about 1.8 GB, more above. A check that stays near one core and far
+below its memory pays for size it does not use: the same work at 2 GB costs half of 4 GB.
+CodeBuild publishes memory and CPU metrics for EC2 builds only, so for Lambda builds nobody can
+see this. `StandardPipeline(usage_report=True)` (also on `PullRequestChecks`) makes every PR
+check on Lambda end its log with one line:
+
+```text
+SPECTER_USAGE peak_mb=612 total_mb=3884 cpu_s=41 wall_s=63 cpus=2
+```
+
+`peak_mb` is the most memory in use at once (sampled every two seconds), `total_mb` what the
+build had, and `cpu_s / wall_s` the cores in use on average. The commands cannot fail a build,
+and a failed build prints no line. Only PR checks report: a gate runs the same commands in the
+pipeline, so a size that fits the check fits the gate. Then, read-only:
+
+```bash
+python3 scripts/fit_memory.py --days 14          # add --aws "cloud-aws run -- aws" where that is the CLI
+```
+
+It lists each check with the size it runs on, its highest peak, its cores, and the smallest size
+that holds the peak with 40% to spare and still has a full core (2 GB). A check that uses several
+cores is left alone: smaller would only be slower for the same money. Change one gate's
+`memory_gb`, watch a few builds, then change the rest. Off by default.
 
 ### No `make` on Lambda compute
 

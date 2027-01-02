@@ -46,6 +46,7 @@ from .runtimes import (
     join,
     prelude,
 )
+from .usage import usage_end, usage_start
 
 
 class PullRequestChecks(Construct):
@@ -68,8 +69,13 @@ class PullRequestChecks(Construct):
         assembly_go: bool = False,
         arch: Arch = Arch.ARM64,
         report_build_status: bool = True,
+        usage_report: bool = False,
     ) -> None:
+        """``usage_report`` makes every check on Lambda compute end its log with a line saying how
+        much memory and CPU it used (see ``usage.py``), for fitting ``memory_gb``."""
         super().__init__(scope, construct_id)
+        if not isinstance(usage_report, bool):
+            raise TypeError(f"usage_report must be True or False, got {usage_report!r}")
         owner, _, repo_name = repo.partition("/")
         if not owner or not repo_name:
             raise ValueError(f"repo must be 'owner/name', got {repo!r}")
@@ -103,6 +109,8 @@ class PullRequestChecks(Construct):
             else:
                 ec2 = gate.ec2
             pre = list(assembly_commands) if gate.uses_assembly else []
+            # EC2 builds already have memory and CPU metrics in CloudWatch.
+            measured = usage_report and ec2 is None
             env = (
                 {**BASE_ENV, **(assembly_env or {}), **gate.env}
                 if gate.uses_assembly
@@ -154,9 +162,11 @@ class PullRequestChecks(Construct):
                                         arch=arch,
                                         go=gate.go or (gate.uses_assembly and assembly_go),
                                     ),
+                                    usage_start() if measured else [],
                                     pre,
                                     gate.install,
                                     gate.commands,
+                                    usage_end() if measured else [],
                                 )
                             }
                         },

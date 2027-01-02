@@ -144,7 +144,7 @@ def test_usage_report_must_be_a_bool():
 # --- scripts/fit_memory.py -----------------------------------------------------------------------
 
 
-def _build(peak, total=3884, cpu=50, wall=60):
+def _build(peak, total=4404, cpu=50, wall=60):
     return {"peak_mb": peak, "total_mb": total, "cpu_s": cpu, "wall_s": wall, "cpus": 2}
 
 
@@ -156,21 +156,30 @@ def test_a_one_core_build_far_below_its_memory_can_halve():
 
 
 def test_a_build_that_uses_its_cores_stays():
-    row = fit_memory.summarize("demo-pr-tests", [_build(900, total=7900, cpu=200, wall=60)])
+    row = fit_memory.summarize("demo-pr-tests", [_build(900, total=8700, cpu=200, wall=60)])
     assert (row["now_gb"], row["fit_gb"], row["usd_saved_per_100_builds"]) == (8, 8, 0)
     assert "smaller would be slower" in row["note"]
 
 
 def test_a_build_near_its_limit_is_flagged_not_shrunk():
-    row = fit_memory.summarize("demo-pr-synth", [_build(1800, total=1950)])
+    row = fit_memory.summarize("demo-pr-synth", [_build(1800, total=2231)])
     assert (row["now_gb"], row["fit_gb"]) == (2, 4) and "safer" in row["note"]
 
 
 def test_a_build_that_works_with_modest_room_is_left_alone():
-    row = fit_memory.summarize("demo-pr-tests", [_build(1400, total=1950)])
+    row = fit_memory.summarize("demo-pr-tests", [_build(1400, total=2231)])
     assert (row["now_gb"], row["fit_gb"], row["note"], row["usd_saved_per_100_builds"]) == (2, 2, "", 0)
 
 
-@pytest.mark.parametrize(("total", "size"), [(950, 1), (1950, 2), (3884, 4), (7900, 8), (10100, 10)])
+def test_the_script_needs_nothing_installed():
+    source = (Path(__file__).resolve().parent.parent / "scripts" / "fit_memory.py").read_text()
+    assert "from specter_pipeline" not in source and "import specter_pipeline" not in source
+    done = subprocess.run(["python3", "-I", "-S", str(Path(fit_memory.__file__)), "--help"],
+                          capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr
+
+
+# 2231 and 4404 were read from real builds on 2 GB and 4 GB, on 2027-01-02.
+@pytest.mark.parametrize(("total", "size"), [(900, 1), (1100, 1), (2231, 2), (4404, 4), (8700, 8), (10900, 10)])
 def test_the_size_is_read_from_the_memory_the_build_saw(total, size):
     assert fit_memory.size_of(total) == size
